@@ -43,7 +43,7 @@ constexpr size_t kIoBuf = 1 << 20;
 
 void arm_buffer(std::ios& stream, std::vector<char>& buf);
 
-// NFS reports EBUSY when renaming a file that has just been closed.
+// NFS reports EBUSY or ENOENT when renaming a file that has just been closed.
 void publish_rename(const fs::path& from, const fs::path& to) {
     std::error_code ec;
     for (int attempt = 0; attempt < 5; ++attempt) {
@@ -56,6 +56,14 @@ void publish_rename(const fs::path& from, const fs::path& to) {
         }
     }
     throw std::filesystem::filesystem_error("combine_annotations rename", to, ec);
+}
+
+void require_nonempty(const fs::path& path) {
+    std::error_code ec;
+    auto size = fs::file_size(path, ec);
+    if (ec || size == 0) {
+        throw std::runtime_error("Sorted annotator is empty: " + path.string());
+    }
 }
 
 enum class ToolKind { Kaiju, Kraken, Kraken2, Custom };
@@ -979,6 +987,7 @@ fs::path write_run(const fs::path& dir, size_t idx, std::vector<Record>& recs, c
     if (!out) {
         throw std::runtime_error("Cannot write sorted run " + path.string());
     }
+    require_nonempty(path);
     return path;
 }
 
@@ -1023,6 +1032,7 @@ fs::path merge_runs(const std::vector<fs::path>& runs, const fs::path& out_path,
     if (!out) {
         throw std::runtime_error("Cannot write merged annotator " + out_path.string());
     }
+    require_nonempty(out_path);
     return out_path;
 }
 
@@ -1078,13 +1088,16 @@ fs::path sort_annotator(const fs::path& input, ToolKind kind, const fs::path& tm
     if (runs.empty()) {
         std::ofstream out(sorted, std::ios::trunc);
         write_schema(out, sch);
-        return sorted;
-    }
-    if (runs.size() == 1) {
+        out.flush();
+        if (!out) {
+            throw std::runtime_error("Cannot write sorted annotator " + sorted.string());
+        }
+    } else if (runs.size() == 1) {
         publish_rename(runs[0], sorted);
-        return sorted;
+    } else {
+        merge_runs(runs, sorted, sch);
     }
-    merge_runs(runs, sorted, sch);
+    require_nonempty(sorted);
     return sorted;
 }
 

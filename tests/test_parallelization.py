@@ -116,6 +116,39 @@ def test_kaiju_multi_starts_at_two_samples():
     assert use_kaiju_multi(2) is True
 
 
+def test_kaiju_batch_skips_ingested_and_nonempty_outputs(tmp_path):
+    from samovar.annotators_wrapper import KaijuAnnotator
+
+    reads = tmp_path / "reads"
+    reports = tmp_path / "initial_reports"
+    ann = tmp_path / "initial_annotations"
+    reads.mkdir()
+    reports.mkdir()
+    ann.mkdir()
+    for sample in ("S003", "S010", "S017", "S018"):
+        (reads / f"{sample}_R1.fastq").write_text("@a\nA\n+\nI\n", encoding="utf-8")
+        (reads / f"{sample}_R2.fastq").write_text("@a\nT\n+\nI\n", encoding="utf-8")
+    kept = reports / "S017_kaiju-refseq.kaiju.out"
+    kept.write_text("C\tr1\t562\n", encoding="utf-8")
+    (reports / "S018_kaiju-refseq.kaiju.out").write_text("", encoding="utf-8")
+    (ann / "S010.annotation.csv.tools").write_text(
+        "S010_kaiju-refseq.kaiju.out\tkaiju\t1\t0\t562\t\n",
+        encoding="utf-8",
+    )
+    kaiju = KaijuAnnotator(
+        {"run_name": "kaiju-refseq", "cmd": "kaiju", "db_path": "/db/kaiju.fmi", "threads": 2},
+        {},
+    )
+    script = kaiju.batch_shell(
+        ["S003", "S010", "S017", "S018"], str(reads), str(reads), str(reports)
+    )
+    assert "S003_kaiju-refseq.kaiju.out" in script
+    assert "S018_kaiju-refseq.kaiju.out" in script
+    assert "S010_kaiju-refseq.kaiju.out" not in script
+    assert "S017_kaiju-refseq.kaiju.out" not in script
+    assert script.count("kaiju-multi") == 1
+
+
 def test_kaiju_multi_script_is_one_process():
     script = kaiju_multi_script(
         binary="kaiju-multi",

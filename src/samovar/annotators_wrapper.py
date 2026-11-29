@@ -410,6 +410,32 @@ def use_kaiju_multi(n_samples: int) -> bool:
     return int(n_samples or 0) >= KAIJU_MULTI_MIN_SAMPLES
 
 
+def _annotation_dir_for_reports(output_dir: str, config: Optional[Dict] = None) -> str:
+    explicit = str((config or {}).get("annotation_dir") or "").strip()
+    if explicit:
+        return explicit
+    reports = str(output_dir).rstrip("/")
+    parent, name = os.path.split(reports)
+    if name.endswith("_reports"):
+        return os.path.join(parent, name[: -len("_reports")] + "_annotations")
+    return ""
+
+
+def _kaiju_output_settled(annotation_dir: str, sample: str, out_path: str) -> bool:
+    """Skip kaiju-multi when this sample is already ingested or its output is kept."""
+    if annotation_dir:
+        from samovar.combine_tables import _tool_already_ingested, annotation_csv_path
+
+        if _tool_already_ingested(
+            annotation_csv_path(annotation_dir, sample), os.path.basename(out_path)
+        ):
+            return True
+    try:
+        return os.path.isfile(out_path) and os.path.getsize(out_path) > 0
+    except OSError:
+        return False
+
+
 def _comma_paths(paths: Sequence[str]) -> str:
     return ",".join(shlex.quote(str(path)) for path in paths)
 
@@ -529,6 +555,7 @@ class KaijuAnnotator(BaseAnnotator):
 
         database, nodes = self._database_and_nodes()
         binary = command_argv(resolve_executable("kaiju-multi") or "kaiju-multi")[0]
+        ann_dir = _annotation_dir_for_reports(output_dir, self.config)
         active_r1: List[str] = []
         active_r2: List[str] = []
         active_out: List[str] = []
@@ -538,6 +565,8 @@ class KaijuAnnotator(BaseAnnotator):
             r1 = find_fastq_mate(r1_dir, sample, "R1")
             r2 = find_fastq_mate(r2_dir, sample, "R2")
             out = os.path.join(output_dir, f"{sample}_{self.run_name}.kaiju.out")
+            if _kaiju_output_settled(ann_dir, sample, out):
+                continue
             if r1 is None or not fastq_has_reads(str(r1)):
                 empty.append(out)
                 continue
