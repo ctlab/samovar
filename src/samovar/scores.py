@@ -29,10 +29,17 @@ def profile_scores(predicted, reference, predicted_metadata, reference_metadata)
     compatible(pm, rm)
     if set(n_sample_columns(predicted)) != set(n_sample_columns(reference)):
         raise ValueError("Profile and gold standard sample identities differ")
-    pred = predicted.set_index("taxid").drop(index="0", errors="ignore")
-    ref = reference.set_index("taxid").drop(index="0", errors="ignore")
-    if any(str(t).startswith("unmapped:") for t in set(pred.index) | set(ref.index)):
-        raise ValueError("Profile contains unresolved taxa; supply a taxonomy mapping before benchmarking")
+    # Unresolved native labels are not false species calls. Presence drops
+    # them with taxid 0. Quantitative fractions keep their mass.
+    pred_full = predicted.set_index("taxid")
+    ref_full = reference.set_index("taxid")
+    unresolved = [
+        idx
+        for idx in pred_full.index.union(ref_full.index)
+        if str(idx).startswith("unmapped:")
+    ]
+    pred = pred_full.drop(index=["0", *unresolved], errors="ignore")
+    ref = ref_full.drop(index=["0", *unresolved], errors="ignore")
     ids = pred.index.union(ref.index)
     pred, ref = pred.reindex(ids, fill_value=0), ref.reindex(ids, fill_value=0)
     quantitative = rm["kind"] == "abundance"
@@ -56,6 +63,14 @@ def profile_scores(predicted, reference, predicted_metadata, reference_metadata)
                    jaccard=ratio(tp, tp + fp + fn), r2=float("nan"), l1_norm=float("nan"), bray_curtis=float("nan"),
                    reason="")
         reasons = []
+        held_unresolved = False
+        for frame in (pred_full, ref_full):
+            held = frame.index.intersection(unresolved)
+            if len(held) and float(frame.loc[list(held), col].fillna(0).sum()) > 0:
+                held_unresolved = True
+                break
+        if held_unresolved:
+            reasons.append("unresolved taxa excluded from presence")
         if any(pd.isna(row[key]) for key in ("precision", "recall", "f1", "jaccard")):
             reasons.append("presence metric undefined: zero denominator")
         if quantitative and ry[col].sum() > 0:
