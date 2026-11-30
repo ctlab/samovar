@@ -1107,8 +1107,8 @@ def _anchor_manifest_rows(manifest: Path, anchor: Path) -> list:
     return located
 
 
-def manifest_sample_rows(r1: Path) -> Optional[list]:
-    """Rows for this file's sample, or None when no manifest names the file."""
+def _manifest_table(r1: Path) -> Optional[list]:
+    """Every manifest row, or None when this run has no manifest."""
     run = r1.parent.parent if r1.parent.name == "initial" else r1.parent
     manifest = next(
         (
@@ -1123,11 +1123,18 @@ def manifest_sample_rows(r1: Path) -> Optional[list]:
     from samovar.config import load_reads_manifest
 
     try:
-        rows = load_reads_manifest(str(manifest))
+        return load_reads_manifest(str(manifest))
     except ValueError as exc:
         if "file not found" not in str(exc):
             raise
-        rows = _anchor_manifest_rows(manifest, r1)
+        return _anchor_manifest_rows(manifest, r1)
+
+
+def manifest_sample_rows(r1: Path) -> Optional[list]:
+    """Rows for this file's sample, or None when no manifest names the file."""
+    rows = _manifest_table(r1)
+    if not rows:
+        return None
     resolved = r1.resolve()
     sample = next(
         (row["sample_id"] for row in rows if Path(row["path"]).resolve() == resolved),
@@ -1148,8 +1155,106 @@ def manifest_sample_rows(r1: Path) -> Optional[list]:
     return chosen
 
 
+def _pool_members(r1: Path, chosen: list) -> Optional[list]:
+    """Rows that share this sample's pool, or None when the sample is unpooled."""
+    pool_ids = {str(row.get("pool") or "").strip() for row in chosen}
+    pool_ids.discard("")
+    if not pool_ids:
+        return None
+    if len(pool_ids) != 1:
+        raise ValueError("a sample cannot belong to two pools")
+    pool_id = next(iter(pool_ids))
+    members = [
+        row
+        for row in (_manifest_table(r1) or [])
+        if str(row.get("pool") or "").strip() == pool_id
+    ]
+    if any(str(row.get("hybrid") or "").strip() for row in members):
+        members = [
+            row
+            for row in members
+            if str(row.get("hybrid") or "").strip().lower() not in {"", "na"}
+        ]
+    return members
+
+
+def _pooled_fastq(sources: list, dest: Path, mate: str) -> str:
+    """Concatenate one mate. A single source keeps its path and read ids."""
+    if len(sources) == 1:
+        return sources[0]["path"]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    membership = dest.with_name(dest.name + ".membership.tsv")
+    with dest.open("w", encoding="utf-8") as out, membership.open("w", encoding="utf-8") as table:
+        table.write("pooled_read_id\tread_id\tsample_id\tlibrary_id\tsource\tmate\n")
+        for row in sources:
+            sample = row.get("sample_id") or ""
+            library = row.get("library_id") or ""
+            for header, seq, plus, qual in iter_fastq_records(row["path"]):
+                text = header[1:].rstrip("\n")
+                ident = text.split()[0]
+                pooled = f"{sample}__{library}__{ident}"
+                out.write(f"@{pooled}{text[len(ident):]}\n")
+                out.write(seq)
+                out.write(plus)
+                out.write(qual)
+                table.write(
+                    f"{pooled}\t{ident}\t{sample}\t{library}\t{row['path']}\t{mate}\n"
+                )
+    return str(dest)
+
+
+def _assemble_pool(anchor: Path, rows: list):
+    """One short pair and one long file for a single pool."""
+    groups: dict = {}
+    for row in rows:
+        role = _manifest_role(row)
+        if role not in _SHORT_ROLES and role not in _LONG_ROLES:
+            raise ValueError(f"unknown hybrid role: {role}")
+        layout = str(row.get("layout") or "").strip().lower()
+        groups.setdefault((role, layout), []).append(row)
+    shorts = [key for key in groups if key[0] in _SHORT_ROLES]
+    longs = [key for key in groups if key[0] in _LONG_ROLES]
+    if len(shorts) > 1 or len(longs) > 1:
+        raise ValueError("Hybrid assembly requires one short-read and one ONT library")
+    pool_id = str(rows[0].get("pool") or "").strip()
+    if not pool_id or pool_id in {".", ".."} or "/" in pool_id or "\\" in pool_id:
+        raise ValueError(f"pool id {pool_id!r} must be a single path segment")
+    run = anchor.parent.parent if anchor.parent.name == "initial" else anchor.parent
+    folder = run / ".pools" / pool_id
+
+    def mates(key):
+        if key is None:
+            return "", ""
+        role, layout = key
+        libs: dict = {}
+        for row in groups[key]:
+            libs.setdefault((row.get("sample_id") or "", row.get("library_id") or ""), []).append(row)
+        r1_rows = []
+        r2_rows = []
+        for lib in sorted(libs):
+            by_mate = {}
+            for row in libs[lib]:
+                by_mate[(row.get("mate") or "").strip() or "R1"] = row
+            if "R1" not in by_mate:
+                raise ValueError(f"pool library {lib[1]!r} has no R1")
+            r1_rows.append(by_mate["R1"])
+            if layout == "pe":
+                if "R2" not in by_mate:
+                    raise ValueError(f"pool library {lib[1]!r} has no R2")
+                r2_rows.append(by_mate["R2"])
+        stem = folder / f"{role}_{layout}"
+        return (
+            _pooled_fastq(r1_rows, stem.with_name(stem.name + "_R1.fastq"), "R1"),
+            _pooled_fastq(r2_rows, stem.with_name(stem.name + "_R2.fastq"), "R2") if r2_rows else "",
+        )
+
+    short_r1, short_r2 = mates(shorts[0] if shorts else None)
+    ont, _long_r2 = mates(longs[0] if longs else None)
+    return short_r1, short_r2, ont, True
+
+
 @contextmanager
-def assembly_read_libraries(r1: PathLike, r2: PathLike = ""):
+def assembly_read_libraries(r1: PathLike, r2: PathLike = "", *, pool: bool = False):
     """Yield (short R1, short R2, ONT, typed) without guessing lost pairing.
 
     Generated hybrids retain libraries beside the canonical classifier input.
@@ -1160,6 +1265,11 @@ def assembly_read_libraries(r1: PathLike, r2: PathLike = ""):
     r1 = as_path(r1)
     chosen = manifest_sample_rows(r1)
     if chosen is not None:
+        if pool:
+            members = _pool_members(r1, chosen)
+            if members is not None:
+                yield _assemble_pool(r1, members)
+                return
         shorts: dict = {}
         longs = []
         for row in chosen:

@@ -593,7 +593,7 @@ def run_assembler(
         _main(["-i", str(r1), "-I", str(r2 or ""), "-o", str(dest_path), "-t", str(int(threads))])
         return dest_path
     if key in {"megahit", "assembler", "", "metaflye", "flye", "meta-flye", "spades"}:
-        with assembly_read_libraries(r1, r2) as (short, mate, ont, typed):
+        with assembly_read_libraries(r1, r2, pool=True) as (short, mate, ont, typed):
             if key == "spades":
                 return run_spades(short, mate, ont, dest, threads=threads, extra=extra)
             if key in {"metaflye", "flye", "meta-flye"}:

@@ -306,3 +306,87 @@ def test_manifest_rejects_mixed_pool_and_two_long_types(tmp_path):
     with pytest.raises(ValueError, match="one short-read and one ONT"):
         with assembly_read_libraries(one):
             pytest.fail("two long types must fail")
+
+
+def _record(path, ident, seq):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"@{ident}\n{seq}\n+\n{'I' * len(seq)}\n")
+    return path
+
+
+def test_pool_keeps_mates_and_pools_apart(tmp_path, monkeypatch):
+    from samovar.config import write_reads_manifest
+
+    reads = tmp_path / "initial"
+
+    def add(path, sample, library, technology, layout, mate, pool, hybrid):
+        return _row(
+            path, sample_id=sample, library_id=library, technology=technology,
+            layout=layout, mate=mate, pool=pool, hybrid=hybrid,
+        )
+
+    a1 = _record(reads / "a_R1.fastq", "a", "AC")
+    a2 = _record(reads / "a_R2.fastq", "a", "TG")
+    b1 = _record(reads / "b_R1.fastq", "a", "GG")
+    b2 = _record(reads / "b_R2.fastq", "a", "CC")
+    c1 = _record(reads / "c_R1.fastq", "c", "TT")
+    c2 = _record(reads / "c_R2.fastq", "c", "AA")
+    d1 = _record(reads / "d_R1.fastq", "d", "AT")
+    d2 = _record(reads / "d_R2.fastq", "d", "TA")
+    ont_a = _record(reads / "a_ont.fastq", "ont", "AAAA")
+    ont_b = _record(reads / "b_ont.fastq", "ont", "CCCC")
+    ont_c = _record(reads / "c_ont.fastq", "ont", "GGGG")
+    dropped = _record(reads / "drop.fastq", "x", "NN")
+    write_reads_manifest(tmp_path / "reads_manifest.tsv", [
+        add(a1, "s1", "ill", "illumina", "pe", "R1", "p1", "illumina"),
+        add(a2, "s1", "ill", "illumina", "pe", "R2", "p1", "illumina"),
+        add(b1, "s2", "ill", "illumina", "pe", "R1", "p1", "illumina"),
+        add(b2, "s2", "ill", "illumina", "pe", "R2", "p1", "illumina"),
+        add(ont_a, "s1", "ont", "ont", "se", "", "p1", "ont"),
+        add(ont_b, "s2", "ont", "ont", "se", "", "p1", "ont"),
+        add(dropped, "s1", "skip", "illumina", "se", "", "p1", ""),
+        add(c1, "s3", "ill", "illumina", "pe", "R1", "p2", "illumina"),
+        add(c2, "s3", "ill", "illumina", "pe", "R2", "p2", "illumina"),
+        add(d1, "s4", "ill", "illumina", "pe", "R1", "p2", "illumina"),
+        add(d2, "s4", "ill", "illumina", "pe", "R2", "p2", "illumina"),
+        add(ont_c, "s3", "ont", "ont", "se", "", "p2", "ont"),
+    ])
+    with assembly_read_libraries(a1, pool=True) as (r1, r2, ont, typed):
+        assert typed
+        assert [item[1].strip() for item in iter_fastq_records(r1)] == ["AC", "GG"]
+        assert [item[1].strip() for item in iter_fastq_records(r2)] == ["TG", "CC"]
+        assert [item[0].strip() for item in iter_fastq_records(r1)] == ["@s1__ill__a", "@s2__ill__a"]
+        assert [item[1].strip() for item in iter_fastq_records(ont)] == ["AAAA", "CCCC"]
+        membership = Path(str(r1) + ".membership.tsv").read_text(encoding="utf-8")
+        assert membership.count("\ts1\t") == 1
+        assert membership.count("\ts2\t") == 1
+        assert "s3" not in membership
+        assert "NN" not in Path(r1).read_text(encoding="utf-8")
+    with assembly_read_libraries(c1, pool=True) as (r1, r2, ont, typed):
+        assert [item[1].strip() for item in iter_fastq_records(r1)] == ["TT", "AT"]
+        assert [item[1].strip() for item in iter_fastq_records(ont)] == ["GGGG"]
+        assert "AC" not in Path(r1).read_text(encoding="utf-8")
+    with assembly_read_libraries(a1) as (r1, r2, ont, typed):
+        assert Path(r1).resolve() == a1.resolve()
+        assert Path(ont).resolve() == ont_a.resolve()
+    seen = {}
+
+    def fake_megahit(short, mate, dest, threads=1, extra=None):
+        seen["short"] = Path(short).read_text(encoding="utf-8")
+        seen["mate"] = Path(mate).read_text(encoding="utf-8")
+        Path(dest).write_text(">c\nAC\n", encoding="utf-8")
+        return Path(dest)
+
+    monkeypatch.setattr(ap, "run_megahit", fake_megahit)
+    ap.run_assembler(str(a1), dest=str(tmp_path / "contigs.fa"), name="megahit")
+    assert "s1__ill__a" in seen["short"] and "s2__ill__a" in seen["short"]
+    assert "TG" in seen["mate"] and "AAAA" not in seen["short"]
+    write_reads_manifest(tmp_path / "reads_manifest.tsv", [
+        add(a1, "s1", "ill", "illumina", "pe", "R1", "p1", "illumina"),
+        add(a2, "s1", "ill", "illumina", "pe", "R2", "p1", "illumina"),
+        add(b1, "s2", "bgi", "bgi", "pe", "R1", "p1", "bgi"),
+        add(b2, "s2", "bgi", "bgi", "pe", "R2", "p1", "bgi"),
+    ])
+    with pytest.raises(ValueError, match="one short-read and one ONT"):
+        with assembly_read_libraries(a1, pool=True):
+            pytest.fail("two short technologies must stay apart")
