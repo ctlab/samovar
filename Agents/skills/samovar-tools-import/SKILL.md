@@ -5,6 +5,9 @@ description: Turn a plain-language description of an external program into a SAM
 
 # Import a program into SAMOVAR
 
+Apply the SAMOVAR rules for [scientific integrity](references/rules/scientific-integrity-samovar.md)
+and [code reuse](references/rules/code-usage.md).
+
 Use this skill when someone describes a program that should become a
 `samovar tools import` tool. The public command is `samovar tools import`
 (`samovar import` is the same command). `--pytest` runs the shipped contract
@@ -62,7 +65,17 @@ Use an adapter plus a manifest when the program does not speak the stage
 contract. The adapter is a Python file in the user's project, with a
 documented entry point. The manifest records `name`, `type`, `exec-path`,
 `flags`, `flags-translate`, and `bibtex` when present. Show the exact
-`samovar tools import` command as a dry run. Do not run it yet.
+`samovar tools import` command and use an isolated config for validation.
+
+For native hybrid inputs, confirm the program's actual supported combinations
+and map manifest roles to input slots with `--hybrid`, for example
+`--hybrid illumina=short:pe --hybrid ont=long:ont`. Supported slots are
+`short:pe`, `short:se`, `long:ont`, and `long:pacbio`; role aliases can refer
+to a defined role. The dictionary is data, not shell code. Empty or `NA`
+roles filter rows; they do not enable native hybrid input. A bare `--hybrid`
+prompts interactively; noninteractive imports must provide the mapping.
+Do not infer mixed-read support merely because a program accepts multiple
+files. Test the selected tool's actual combinations in its consuming stage.
 
 A CLI-only ML program that has no `reprofile()` will fail `--pytest` for
 `--type ml` / `reprofiler`. Say that, and offer a Python wrapper that
@@ -71,10 +84,10 @@ explicitly accepts it, and label the result "not contract-certified".
 
 ## 4. Tests, then the stage
 
-Create the tool-specific pytest beside the adapter in the user's project, not
-under SAMOVAR `tests/`. On a small fixture it must call the real program or
-adapter and check non-empty, meaningful output (columns, taxids, row or read
-counts), not only the exit code. Include negative cases: empty or corrupt
+Create the tool-specific pytest in the user's project, beside the adapter if
+one is needed, not under SAMOVAR `tests/`. On a small fixture it must call the
+real program or adapter and check non-empty, meaningful output (columns,
+taxids, row or read counts), not only the exit code. Include negative cases: empty or corrupt
 input, wrong columns, and a missing database when the tool needs one. Those
 must fail with the expected error, not an empty success.
 
@@ -103,11 +116,14 @@ uses:
 logistic classifier described as an ML program is `--type ml` and must provide
 `reprofile()` before it is called contract-certified.
 
-## 5. Write the config only after yes
+## 5. Respect the user's authorization
 
 Reading `--help` and running pytest against a temporary config do not need
-confirmation. Writing the install config and installing packages do. Run the
-import command only after the user confirms that exact command.
+confirmation. A request to import a specified tool authorizes its registration;
+use existing authorization and user preferences rather than asking again.
+Ask only when the intended registration, installation, or scientific choice
+remains unclear. Do not install packages or replace an existing registration
+unless the request authorizes that action.
 
 If the work is blocked (no executable, wrong group, contract failed, native
 path unsupported, or the user said no), report that and stop. Do not swap in
@@ -119,4 +135,5 @@ Keep the session in the user's project so it can be repeated with
 `bash commands.sh` on the same SAMOVAR version: `description.md`,
 `questions.md`, `manifest.yaml`, `adapter.py` when needed, `test_<tool>.py`,
 `fixtures/`, `commands.sh`, `pytest.log`, `contract_pytest.log`, `smoke.log`,
-and `approval.txt`. Do not put secrets or machine-local trees in those files.
+and a record of the user's authorization. Do not put secrets or machine-local
+trees in those files.

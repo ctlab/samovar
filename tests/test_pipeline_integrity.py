@@ -138,8 +138,6 @@ def _prepare_exec(
             "dummy",
             "--N_reads",
             "40",
-            "--N",
-            "2",
             "--autoimport",
             "0",
             "--no-feature-importance",

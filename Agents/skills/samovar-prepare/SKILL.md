@@ -50,15 +50,13 @@ endpoint from the agreed request. Preserve the selected read generator/type from
 generation, including ONT/hybrid. Obtain exact flag spellings from current help.
 Record input audit, scientific choices, argv and any warnings in `audit.md`.
 
-Verify actual read counts rather than treating `N_reads` as a hard cap. With
-`rescale_abundance=false`, tables retain their observed mass; pooled modes such
-as `concat_weighted` can exceed that number. Current `concat_weighted` also
-ignores `rescale_abundance=true`; setting it does not enforce a fixed depth.
-If exact regenerated depth is required, establish whether the selected method
-supports it and ask about an unsupported combination; do not silently substitute
-another method. For methods that support rescaling, use the public
-`--input_config` YAML interface and verify resulting tables/FASTQs. Do not patch
-generated configuration or silently change abundance policy to pass a count check.
+`concat` and `concat_weighted` combine all selected tool/sample profiles into
+one synthetic community. When `N_reads` is set, its table totals that number;
+`N` must be omitted or set to 1. Other modes have their own sample-count and
+rescaling semantics. Verify the selected generator's actual output tables and
+FASTQ counts, since simulation and filtering can change realized reads. Do not
+patch generated configuration or silently substitute another mode to meet a
+requested depth.
 
 A successful prepare produces configuration and `.log/samovar.sh` in the run;
 it does not mean analysis has run. Inspect the generated config/script and
