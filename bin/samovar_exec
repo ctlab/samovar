@@ -125,8 +125,8 @@ if [ -d "$OUTPUT_DIR/.generate" ] && [ -f "$OUTPUT_DIR/.generate/generate.sh" ];
         "$PYTHON" -m samovar.exec_control active setup_reads; then
         echo "Skipping generate: startpoint ${SAMOVAR_START} is after setup_reads"
     elif [ "${SAMOVAR_REDO:-0}" = "0" ] && PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
-        "$PYTHON" -c "from samovar.seqio import has_r1_reads; raise SystemExit(0 if has_r1_reads(r'''$OUTPUT_DIR/initial''') else 1)"; then
-        echo "Skipping generate: $OUTPUT_DIR/initial already has reads (use --redo to regenerate)"
+        "$PYTHON" -c "from samovar.exec_control import generate_pending; raise SystemExit(0 if not generate_pending(r'''$OUTPUT_DIR''') else 1)"; then
+        echo "Skipping generate: recorded reads are complete (use --redo to regenerate)"
     else
         echo "Running generate pipeline..."
         bash "$OUTPUT_DIR/.generate/generate.sh" --directory "$OUTPUT_DIR"

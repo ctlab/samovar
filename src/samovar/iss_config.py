@@ -171,6 +171,16 @@ def _genomes_from_generate_yaml(config_path: Optional[str]) -> Dict[str, Any]:
 
 
 def _finish_generate(args, result):
+    identity = getattr(args, "_generation_identity", None)
+    if identity and not getattr(args, "_repeat_count", None):
+        _retain_generation_script(getattr(args, "output_dir", "") or "", identity["name"])
+        from samovar.config import commit_generation
+
+        commit_generation(
+            getattr(args, "output_dir", "") or "",
+            identity,
+            str((result or {}).get("config") or (result or {}).get("yaml") or ""),
+        )
     repeat = getattr(args, "_repeat_count", None)
     if repeat:
         from samovar.repeats import generated_identity, publish_package
@@ -272,6 +282,9 @@ class ISSTestConfig:
     genome_skip_list: str = ""
     max_genomes: float = 100.0
     locked_genomes: Optional[List[str]] = None
+    reads_dir: str = ""
+    config_name: str = ""
+    generation: str = ""
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> 'ISSTestConfig':
@@ -318,6 +331,13 @@ class ISSTestConfig:
             genome_skip_list=skip_text,
             max_genomes=max_g,
             locked_genomes=parse_genome_tokens(getattr(args, "genomes", None)),
+            reads_dir=(
+                str(Path(absolute_path(args.output_dir)) / "generations" / name)
+                if (name := str(getattr(args, "generation", None) or "").strip()) not in {"", "default"}
+                else ""
+            ),
+            config_name=f"{name}.yaml" if name not in {"", "default"} else "",
+            generation=name or "default",
         )
 
     def generate_config(self, base_dir: str) -> str:
@@ -328,11 +348,12 @@ class ISSTestConfig:
         configs_dir = base_path / '.generate' / 'configs'
         configs_dir.mkdir(parents=True, exist_ok=True)
         
-        config_path = configs_dir / 'iss_config.yaml'
+        config_path = configs_dir / (self.config_name or "iss_config.yaml")
         
         config = {
             'genome_dir': self.genome_dir,
-            'output_dir': str(base_path / 'initial'),
+            'output_dir': self.reads_dir or str(base_path / 'initial'),
+            'generation': self.generation or "default",
             'host_genome': self.host_genome,
             'n_samples': self.n_samples,
             'total_reads': self.total_reads,
@@ -415,7 +436,7 @@ export SAMOVAR_MEM_MB="$MEM_MB"
     --directory "$out_dir" \\
     --cores {self.cores} \\
     --resources mem_mb=$MEM_MB
-"$PYTHON_PATH" -c "import sys; from samovar.config import write_generated_reads_manifest; write_generated_reads_manifest(sys.argv[1], type('A', (), {{'reads_generator': {self.reads_generator!r}, 'simulator': {getattr(self, 'simulator', 'iss')!r}, 'seed': {self.seed!r}, 'model': {self.model!r}}})())" "$out_dir"
+"$PYTHON_PATH" -c "import sys; from samovar.config import write_generated_reads_manifest; write_generated_reads_manifest(sys.argv[1], type('A', (), {{'reads_generator': {self.reads_generator!r}, 'simulator': {getattr(self, 'simulator', 'iss')!r}, 'seed': {self.seed!r}, 'model': {self.model!r}, 'generation': {(self.generation or 'default')!r}}})())" "$out_dir"
 """
         
         with open(pipeline_path, 'w') as f:
@@ -470,6 +491,16 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                        help='Fraction of host reads')
     parser.add_argument('--seed', type=int, default=42,
                        help='Random seed for reproducibility')
+    parser.add_argument(
+        '--generation',
+        default=None,
+        help=(
+            'Name of this library. Omit it for the single initial/ generation. '
+            'The same name and the same effective configuration resumes; '
+            'a different configuration under that name is an error. '
+            'A new name adds a library without replacing earlier FASTQ.'
+        ),
+    )
     parser.add_argument(
         '--repeat',
         default=None,
@@ -617,6 +648,105 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     args.extra_flags = extra
     return args
 
+def _resume_if_complete(args):
+    """Admit this name before download. A finished match does not rewrite the script."""
+    if getattr(args, "_repeat_count", None):
+        return None
+    from samovar.config import (
+        admit_generation,
+        effective_generation,
+        generation_complete,
+        generation_record,
+    )
+
+    identity = effective_generation(args)
+    admit_generation(args.output_dir, identity)
+    if generation_complete(args.output_dir, identity["name"]):
+        record = generation_record(Path(args.output_dir), identity["name"]) or {}
+        args._generation_identity = None
+        return _finish_generate(
+            args,
+            {
+                "config": record.get("config") or "",
+                "pipeline": str(Path(args.output_dir) / ".generate" / "generate.sh"),
+            },
+        )
+    args._generation_identity = identity
+    return None
+
+
+def _retain_generation_script(output_dir: str, name: str) -> None:
+    """Keep each generation's script. A second name becomes a dispatcher."""
+    root = Path(output_dir)
+    script = root / ".generate" / "generate.sh"
+    if not script.is_file():
+        return
+    folder = root / ".generate" / "generations"
+    folder.mkdir(parents=True, exist_ok=True)
+    saved = folder / f"{name}.sh"
+    text = script.read_text(encoding="utf-8")
+    saved.write_text(text, encoding="utf-8")
+    saved.chmod(0o755)
+    children = sorted(folder.glob("*.sh"))
+    if len(children) < 2:
+        return
+    from samovar.paths import repo_root, shell_outdir_override_snippet
+
+    calls = []
+    for child in children:
+        calls.append(
+            "if [ \"${SAMOVAR_REDO:-0}\" = \"0\" ] && "
+            "\"$PYTHON_PATH\" -c 'from samovar.config import generation_complete; import sys; "
+            "raise SystemExit(0 if generation_complete(sys.argv[1], sys.argv[2]) else 1)' "
+            f"\"$out_dir\" {shlex.quote(child.stem)}; then\n"
+            f"  echo \"generation {child.stem} is complete\"\n"
+            "else\n"
+            f"  bash {shlex.quote(str(child))} --directory \"$out_dir\"\n"
+            "fi"
+        )
+    script.write_text(
+        "\n".join(
+            [
+                "# Setup",
+                "set -e",
+                f'export SAMOVAR_ROOT="{repo_root()}"',
+                'PYTHON_PATH="${PYTHON_PATH:-python3}"',
+                f'out_dir="{root.resolve()}"',
+                shell_outdir_override_snippet().rstrip("\n"),
+                *calls,
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+
+def _place_named_reads(args, result) -> None:
+    identity = getattr(args, "_generation_identity", None)
+    if not identity or identity["name"] == "default":
+        return
+    config = (result or {}).get("config") or (result or {}).get("yaml")
+    if not config:
+        return
+    path = Path(config)
+    if not path.is_file():
+        return
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    reads = Path(args.output_dir).resolve() / "generations" / identity["name"]
+    named = path.with_name(f"{identity['name']}.yaml")
+    data["output_dir"] = str(reads)
+    data["generation"] = identity["name"]
+    named.write_text(yaml.safe_dump(data), encoding="utf-8")
+    script = Path(args.output_dir) / ".generate" / "generate.sh"
+    if script.is_file() and str(path) != str(named):
+        script.write_text(
+            script.read_text(encoding="utf-8").replace(str(path), str(named)),
+            encoding="utf-8",
+        )
+    result["config"] = str(named)
+
+
 def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
     """Main function to set up the ISS or CAMISIM generate configuration"""
     if args is None:
@@ -664,6 +794,9 @@ def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
             mcanon, {"extra_flags": merge_flag_strings(*flag_parts)}
         )
         args.extra_flags = merged.get("extra_flags") or ""
+        resumed = _checked_resume(args)
+        if resumed:
+            return resumed
         _materialize_generate_accessions(args)
         if not getattr(args, "genome_dir", None):
             raise SystemExit("generate: --genome_dir or --accessions is required")
@@ -684,13 +817,16 @@ def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
                     data["metagenome_generator_flags"] = args.extra_flags
                 data["metagenome_generator"] = mcanon
                 Path(yaml_path).write_text(yaml.dump(data), encoding="utf-8")
+            _place_named_reads(args, result)
             return _finish_generate(args, result)
         config = ISSTestConfig.from_args(args)
         config_path = config.generate_config(config.output_dir)
         pipeline_path = write_custom_generate_script(
             config.output_dir, config_path, cores=config.cores
         )
-        return _finish_generate(args, {"config": config_path, "pipeline": pipeline_path})
+        result = {"config": config_path, "pipeline": pipeline_path}
+        _place_named_reads(args, result)
+        return _finish_generate(args, result)
 
     raw_name = getattr(args, "reads_generator", None)
     simulator = str(getattr(args, "simulator", None) or "iss").strip().lower()
@@ -732,6 +868,9 @@ def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
     merged = attach_reads_flags(canon, {"extra_flags": merge_flag_strings(*flag_parts)})
     args.extra_flags = merged.get("extra_flags") or ""
 
+    resumed = _checked_resume(args)
+    if resumed:
+        return resumed
     _materialize_generate_accessions(args)
     if not getattr(args, "genome_dir", None):
         raise SystemExit("generate: --genome_dir or --accessions is required")
@@ -742,7 +881,9 @@ def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
         pipeline_path = write_custom_generate_script(
             config.output_dir, config_path, cores=config.cores
         )
-        return _finish_generate(args, {"config": config_path, "pipeline": pipeline_path})
+        result = {"config": config_path, "pipeline": pipeline_path}
+        _place_named_reads(args, result)
+        return _finish_generate(args, result)
 
     mapped_mode = camisim_mode_for_reads_generator(canon, camisim_mode)
     if mapped_mode is not None:
@@ -767,6 +908,7 @@ def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
 
                 data["abundance_table"] = absolute_path(args.abundance_table)
             Path(yaml_path).write_text(yaml.dump(data), encoding="utf-8")
+        _place_named_reads(args, result)
         return _finish_generate(args, result)
 
     config = ISSTestConfig.from_args(args)
@@ -778,10 +920,16 @@ def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
     else:
         pipeline_path = config.generate_pipeline(config.output_dir)
 
-    return _finish_generate(
-        args,
-        {
-            "config": config_path,
-            "pipeline": pipeline_path,
-        },
-    ) 
+    result = {
+        "config": config_path,
+        "pipeline": pipeline_path,
+    }
+    _place_named_reads(args, result)
+    return _finish_generate(args, result)
+
+
+def _checked_resume(args):
+    try:
+        return _resume_if_complete(args)
+    except ValueError as exc:
+        raise SystemExit(f"Error: {exc}") from exc 

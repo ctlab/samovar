@@ -403,3 +403,96 @@ def test_table_reads_generator_is_recorded_and_requires_the_table(tmp_path):
     ])
     with pytest.raises(SystemExit, match="requires -i"):
         setup_iss_test(bare)
+
+
+def _named_generate_args(tmp_path, **extra):
+    genomes = tmp_path / "genomes"
+    genomes.mkdir(exist_ok=True)
+    fasta = genomes / "562.fna"
+    if not fasta.exists():
+        fasta.write_text(">562\nACGT\n", encoding="utf-8")
+    fields = dict(
+        genome_dir=str(genomes),
+        output_dir=str(tmp_path / "run"),
+        host_genome="",
+        n_samples=1,
+        total_reads=20,
+        host_fraction="0",
+        seed=7,
+        model="hiseq",
+        autoimport=0,
+        reads_generator="iss",
+        generation="illumina",
+    )
+    fields.update(extra)
+    return argparse.Namespace(**fields)
+
+
+def test_named_generate_adds_resumes_and_refuses_a_conflict(tmp_path, monkeypatch):
+    from samovar.config import generation_complete, write_generated_reads_manifest
+    from samovar.exec_control import generate_pending
+
+    def fastq(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    args = _named_generate_args(tmp_path)
+    setup_iss_test(args)
+    root = Path(args.output_dir)
+    illumina = root / "generations" / "illumina"
+    r1 = illumina / "1_full_R1.fastq"
+    r2 = illumina / "1_full_R2.fastq"
+    fastq(r1, "@illumina\nAC\n+\nII\n")
+    truth = illumina / "truth.tsv"
+    truth.write_text("562\t1\n", encoding="utf-8")
+    checkpoint = root / ".log" / "checkpoints" / "setup_reads.done"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text("kept\n", encoding="utf-8")
+    assert write_generated_reads_manifest(str(root), args) is None
+    assert not (root / "reads_manifest.tsv").exists()
+    kept = r1.read_bytes()
+    setup_iss_test(args)
+    assert r1.read_bytes() == kept
+    assert truth.read_bytes() == b"562\t1\n"
+    assert checkpoint.read_bytes() == b"kept\n"
+
+    fastq(r2, "@illumina\nTG\n+\nII\n")
+    write_generated_reads_manifest(str(root), args)
+    manifest = (root / "reads_manifest.tsv").read_text(encoding="utf-8")
+    script = (root / ".generate" / "generate.sh").read_text(encoding="utf-8")
+    assert "illumina" in manifest
+    assert generation_complete(root, "illumina")
+
+    def _boom(_args):
+        raise AssertionError("resume downloaded again")
+
+    monkeypatch.setattr("samovar.iss_config._materialize_generate_accessions", _boom)
+    setup_iss_test(args)
+    assert (root / ".generate" / "generate.sh").read_text(encoding="utf-8") == script
+    monkeypatch.undo()
+
+    with pytest.raises(SystemExit, match="refusing to overwrite"):
+        setup_iss_test(_named_generate_args(tmp_path, seed=8))
+    assert r1.read_bytes() == kept
+    assert r2.read_bytes() == b"@illumina\nTG\n+\nII\n"
+    assert truth.read_bytes() == b"562\t1\n"
+    assert checkpoint.read_bytes() == b"kept\n"
+    assert (root / "reads_manifest.tsv").read_text(encoding="utf-8") == manifest
+
+    ont_args = _named_generate_args(tmp_path, generation="ont", reads_generator="ont", model="nanosim")
+    setup_iss_test(ont_args)
+    assert r1.read_bytes() == kept
+    assert truth.read_bytes() == b"562\t1\n"
+    assert checkpoint.read_bytes() == b"kept\n"
+    assert (root / "reads_manifest.tsv").read_text(encoding="utf-8") == manifest
+    ont_r1 = root / "generations" / "ont" / "1_full_R1.fastq"
+    fastq(ont_r1, "@ont\nGGG\n+\nIII\n")
+    write_generated_reads_manifest(str(root), ont_args)
+    text = (root / "reads_manifest.tsv").read_text(encoding="utf-8")
+    assert "illumina" in text and "\tont\t" in text
+    assert generate_pending(root) is False
+    ont_r1.unlink()
+    assert generate_pending(root) is True
+    dispatcher = (root / ".generate" / "generate.sh").read_text(encoding="utf-8")
+    assert "generation illumina is complete" in dispatcher
+    assert "illumina.sh" in dispatcher and "ont.sh" in dispatcher

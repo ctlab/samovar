@@ -1,3 +1,4 @@
+import json
 import os
 import shlex
 import re
@@ -6,7 +7,7 @@ import sys
 import warnings
 import yaml
 import argparse
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Union
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -457,8 +458,185 @@ def write_reads_manifest(path: str, rows: List[Dict[str, str]]) -> str:
     return str(dest)
 
 
+DEFAULT_GENERATION = "default"
+_FASTQ_READY = (".fastq", ".fastq.gz", ".fq", ".fq.gz")
+
+
+def generation_name_of(args: Any) -> str:
+    name = str(getattr(args, "generation", None) or "").strip() or DEFAULT_GENERATION
+    if name in {".", ".."} or "/" in name or "\\" in name:
+        raise ValueError(f"generation name {name!r} must be a single path segment")
+    return name
+
+
+def _generation_folder(root: Path) -> Path:
+    return root / ".generate" / "generations"
+
+
+def generation_record_path(root: Path, name: str) -> Path:
+    return _generation_folder(root) / f"{name}.json"
+
+
+def generation_record(root: Path, name: str) -> Optional[Dict[str, Any]]:
+    path = generation_record_path(root, name)
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def iter_generations(root: Path) -> List[Dict[str, Any]]:
+    folder = _generation_folder(root)
+    if not folder.is_dir():
+        return []
+    records = []
+    for path in sorted(folder.glob("*.json")):
+        record = generation_record(root, path.stem)
+        if record:
+            records.append(record)
+    return records
+
+
+def effective_generation(args: Any) -> Dict[str, Any]:
+    """Configuration a later generate must match. This is not the raw CLI string."""
+    from samovar.metagenome_generators import library_template
+    from samovar.paths import absolute_path
+
+    name = generation_name_of(args)
+    reads = str(getattr(args, "reads_generator", None) or "").strip().lower()
+    meta = str(getattr(args, "metagenome_generator", None) or "").strip().lower()
+    simulator = str(getattr(args, "simulator", None) or "iss").strip().lower()
+    generator = meta or reads or simulator or "iss"
+    abundance = str(getattr(args, "abundance_table", None) or "").strip()
+    abundance_text = str(Path(abundance).resolve()) if abundance else ""
+    n_samples = getattr(args, "n_samples", None)
+    if abundance_text:
+        from samovar.abundance import generation_sample_names
+
+        samples = [str(sample) for sample in generation_sample_names(abundance_text, n_samples)]
+        n_samples = len(samples)
+    else:
+        n_samples = 10 if n_samples is None else int(n_samples)
+        samples = [str(index) for index in range(1, n_samples + 1)]
+    genome = str(getattr(args, "genome_dir", None) or "").strip()
+    host = str(getattr(args, "host_genome", None) or "").strip()
+    accessions = sorted(str(item) for item in (getattr(args, "accessions", None) or []))
+    locked = getattr(args, "genomes", None) or []
+    if isinstance(locked, str):
+        locked = [locked]
+
+    def _num(value: Any) -> Optional[float]:
+        if value in (None, ""):
+            return None
+        return float(value)
+
+    return {
+        "name": name,
+        "reads_generator": reads or ("" if meta else "iss"),
+        "metagenome_generator": meta,
+        "simulator": simulator,
+        "model": str(getattr(args, "model", None) or "hiseq"),
+        "seed": int(42 if getattr(args, "seed", None) is None else args.seed),
+        "n_samples": int(n_samples),
+        "samples": samples,
+        "total_reads": int(2000 if getattr(args, "total_reads", None) is None else args.total_reads),
+        "host_fraction": str(
+            "RANDOM" if getattr(args, "host_fraction", None) is None else args.host_fraction
+        ),
+        "abundance_table": abundance_text,
+        "table_reads_generator": str(getattr(args, "table_reads_generator", None) or ""),
+        "extra_flags": str(getattr(args, "extra_flags", None) or "").strip(),
+        "genome_dir": absolute_path(genome) if genome else "",
+        "accessions": accessions,
+        "host_genome": absolute_path(host) if host else "",
+        "locked_genomes": sorted(str(Path(item).resolve()) if str(item) else "" for item in locked),
+        "max_genomes": _num(getattr(args, "max_genomes", None)),
+        "max_genome_mb": _num(getattr(args, "max_genome_mb", None)),
+        "genome_skip_list": str(getattr(args, "genome_skip_list", None) or ""),
+        "library": library_template(generator),
+    }
+
+
+def generation_reads_dir(identity: Mapping[str, Any]) -> str:
+    name = str(identity["name"])
+    if name == DEFAULT_GENERATION:
+        return "initial"
+    return str(Path("generations") / name)
+
+
+def _expected_fastq(identity: Mapping[str, Any]) -> List[str]:
+    layout = str((identity.get("library") or {}).get("layout") or "pe")
+    names = []
+    for sample in identity.get("samples") or []:
+        if layout == "pe":
+            names.extend((f"{sample}_full_R1.fastq", f"{sample}_full_R2.fastq"))
+        else:
+            names.append(f"{sample}_full_R1.fastq")
+    return names
+
+
+def _fastq_ready(path: Path) -> bool:
+    if path.is_file() and path.stat().st_size > 0:
+        return True
+    gzipped = Path(str(path) + ".gz")
+    return gzipped.is_file() and gzipped.stat().st_size > 0
+
+
+def generation_complete(output_dir, name: str) -> bool:
+    root = Path(output_dir)
+    record = generation_record(root, name)
+    if not record:
+        return False
+    directory = root / str(record.get("reads_dir") or "")
+    expected = list(record.get("expected") or [])
+    return bool(expected) and all(_fastq_ready(directory / filename) for filename in expected)
+
+
+def admit_generation(output_dir, identity: Mapping[str, Any]) -> str:
+    """Return ``add`` or ``resume``. A conflicting name raises before any write."""
+    root = Path(output_dir)
+    name = str(identity["name"])
+    stored = generation_record(root, name)
+    if not stored:
+        return "add"
+    if stored.get("identity") != dict(identity):
+        raise ValueError(
+            f"generation {name!r} already exists with a different configuration; "
+            "refusing to overwrite"
+        )
+    return "resume"
+
+
+def commit_generation(output_dir, identity: Mapping[str, Any], config_path: str = "") -> Path:
+    root = Path(output_dir)
+    name = str(identity["name"])
+    destination = generation_record_path(root, name)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "identity": dict(identity),
+        "reads_dir": generation_reads_dir(identity),
+        "config": config_path,
+        "expected": _expected_fastq(identity),
+    }
+    destination.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return destination
+
+
+def _manifest_rows(path: Path) -> List[Dict[str, str]]:
+    import csv
+
+    if not path.is_file():
+        return []
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        return [{key: value or "" for key, value in row.items()} for row in reader]
+
+
 def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
-    """Record FASTQ this generate has already produced. Leave an existing file."""
+    """Append FASTQ this generate has already produced. Skip unfinished files."""
     from samovar.seqio import (
         FASTQ_R1_SUFFIXES,
         _CAMISIM_TECH_TAIL,
@@ -469,11 +647,19 @@ def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
 
     root = Path(output_dir)
     dest = root / "reads_manifest.tsv"
-    if dest.is_file():
-        return None
-    directory = root / "initial"
-    if not directory.is_dir() or not list_r1_files(directory):
-        directory = root
+    try:
+        name = generation_name_of(args)
+    except ValueError:
+        name = DEFAULT_GENERATION
+    record = generation_record(root, name)
+    if record and record.get("reads_dir"):
+        directory = root / str(record["reads_dir"])
+    elif name != DEFAULT_GENERATION:
+        directory = root / "generations" / name
+    else:
+        directory = root / "initial"
+        if not directory.is_dir() or not list_r1_files(directory):
+            directory = root
     if not directory.is_dir():
         return None
     generator = str(
@@ -507,15 +693,27 @@ def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
             technology = tail.group(1).lower()
             library = technology
             sample = sample[: tail.start()]
-        mate = find_fastq_mate(directory, sample_name_from_r1(path), "R2")
-        paired = path.name.endswith(FASTQ_R1_SUFFIXES)
-        if paired and mate is None:
+        stem = sample_name_from_r1(path)
+        layout = str((record or {}).get("identity", {}).get("library", {}).get("layout") or "")
+        mate = find_fastq_mate(directory, stem, "R2")
+        paired = layout != "se" and path.name.endswith(FASTQ_R1_SUFFIXES)
+        if paired and (mate is None or not _fastq_ready(mate)):
             continue
+        if not _fastq_ready(path):
+            continue
+        if stem.endswith("_full"):
+            sample = stem[: -len("_full")]
+        if name != DEFAULT_GENERATION:
+            library = name
+            technology = str((record or {}).get("identity", {}).get("library", {}).get("technology") or technology)
+            generation_id = name
+        else:
+            generation_id = generator or "iss"
         common = {
             "sample_id": sample,
             "library_id": library,
             "technology": technology,
-            "generation_id": generator or "iss",
+            "generation_id": generation_id,
             "repeat_id": "",
             "pool": "",
             "hybrid": technology if technology != default_tech else "",
@@ -533,6 +731,13 @@ def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
             })
     if not rows:
         return None
+    previous = _manifest_rows(dest)
+    if previous:
+        known = {str(Path(row.get("path") or "").resolve()) for row in previous if row.get("path")}
+        added = [row for row in rows if row["path"] not in known]
+        if not added:
+            return None
+        return write_reads_manifest(str(dest), previous + added)
     return write_reads_manifest(str(dest), rows)
 
 

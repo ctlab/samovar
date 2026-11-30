@@ -564,6 +564,26 @@ def _has_csv_tables(directory: Path) -> bool:
     return any(path.is_file() and path.suffix == ".csv" for path in directory.glob("*.csv"))
 
 
+def generate_pending(output_dir: PathLike) -> bool:
+    """True when exec should run generate.sh.
+
+    A run with no named-generation record keeps the old rule: skip once
+    ``initial/`` already has reads. A recorded generation that is missing a
+    FASTQ still runs, even if another library is already on disk.
+    """
+    from samovar.config import generation_complete, iter_generations
+    from samovar.seqio import has_r1_reads
+
+    root = as_path(output_dir)
+    records = iter_generations(root)
+    if not records:
+        return not has_r1_reads(root / "initial")
+    return any(
+        not generation_complete(root, str((record.get("identity") or {}).get("name") or ""))
+        for record in records
+    )
+
+
 def startpoint_gaps(
     output_dir: PathLike,
     start: Optional[str] = None,

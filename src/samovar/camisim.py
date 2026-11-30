@@ -1167,6 +1167,7 @@ mkdir -p "$out_dir"
 
 # CAMISIM community / reads (table mode continues with ISS)
 "$PYTHON_PATH" -m samovar.camisim --config "{yaml_path}"
+"$PYTHON_PATH" -c "import sys; from samovar.config import write_generated_reads_manifest; write_generated_reads_manifest(sys.argv[1], type('A', (), {{'generation': {str(cfg.get('generation') or 'default')!r}, 'reads_generator': {str(cfg.get('reads_generator') or cfg.get('mode') or 'camisim')!r}, 'seed': {cfg.get('seed', 42)!r}, 'model': {str(cfg.get('iss_model') or 'hiseq')!r}}})())" "$out_dir"
 """,
         encoding="utf-8",
     )
@@ -1219,6 +1220,7 @@ def setup_camisim_generate(args: argparse.Namespace) -> Dict[str, str]:
             cam_type: float(args.size_gbp)
             for cam_type in (merged.get("camisim_types") or [])
         }
+    merged["generation"] = str(getattr(args, "generation", None) or "").strip() or "default"
     paths = write_camisim_configs(merged, args.output_dir)
     pipeline = write_generate_pipeline(args.output_dir, merged)
     return {"config": paths["yaml"], "pipeline": pipeline, **paths}
