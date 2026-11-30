@@ -415,7 +415,7 @@ export SAMOVAR_MEM_MB="$MEM_MB"
     --directory "$out_dir" \\
     --cores {self.cores} \\
     --resources mem_mb=$MEM_MB
-"$PYTHON_PATH" -c 'import sys; from samovar.config import write_generated_reads_manifest; write_generated_reads_manifest(sys.argv[1], type("A", (), {{"reads_generator": {self.reads_generator!r}, "simulator": {getattr(self, "simulator", "iss")!r}, "seed": {self.seed!r}, "model": {self.model!r}}})())' "$out_dir"
+"$PYTHON_PATH" -c "import sys; from samovar.config import write_generated_reads_manifest; write_generated_reads_manifest(sys.argv[1], type('A', (), {{'reads_generator': {self.reads_generator!r}, 'simulator': {getattr(self, 'simulator', 'iss')!r}, 'seed': {self.seed!r}, 'model': {self.model!r}}})())" "$out_dir"
 """
         
         with open(pipeline_path, 'w') as f:

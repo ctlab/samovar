@@ -1,4 +1,7 @@
 import os
+import shlex
+import subprocess
+import sys
 import pytest
 import argparse
 from pathlib import Path
@@ -868,6 +871,33 @@ def test_generated_manifest_roundtrip_and_stage(tmp_path):
         genome_dir="", output_dir=str(tmp_path / "iss"), host_genome="", n_samples=1,
     ).generate_pipeline(str(tmp_path / "iss"))
     assert "write_generated_reads_manifest" in Path(iss).read_text()
+
+
+def test_generate_pipeline_manifest_command_survives_the_shell(tmp_path):
+    from samovar.iss_config import ISSTestConfig
+
+    out = tmp_path / "run"
+    out.mkdir()
+    (out / "1_illumina_R1.fastq").write_text("@a/1\nAA\n+\nII\n", encoding="utf-8")
+    (out / "1_illumina_R2.fastq").write_text("@a/2\nTT\n+\nII\n", encoding="utf-8")
+    script = Path(ISSTestConfig(
+        genome_dir="", output_dir=str(out), host_genome="", n_samples=1,
+        reads_generator="iss", seed=7, model="hiseq",
+    ).generate_pipeline(str(out)))
+    line = next(
+        row for row in script.read_text(encoding="utf-8").splitlines()
+        if "write_generated_reads_manifest" in row
+    )
+    assert "-c \"" in line
+    subprocess.run(
+        ["bash", "-c", f'out_dir={shlex.quote(str(out))}\nPYTHON_PATH={shlex.quote(sys.executable)}\n{line}'],
+        check=True,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    manifest = (out / "reads_manifest.tsv").read_text(encoding="utf-8")
+    assert "iss" in manifest
+    assert "seed=7;model=hiseq" in manifest
 
 
 def test_directory_input_without_a_manifest_is_unchanged(tmp_path, monkeypatch):
