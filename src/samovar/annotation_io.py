@@ -7,10 +7,87 @@ do not depend on the R package.
 from __future__ import annotations
 
 import re
+import csv
+import sqlite3
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Union
 
 import pandas as pd
+
+
+@contextmanager
+def pool_membership(paths, directory, *, repeated_tools=False):
+    """Disk-backed fragment identities shared by depooling and CAT publication."""
+    from samovar.seqio import strip_mate_suffix
+
+    paths = list(paths)
+    if not paths:
+        raise ValueError("pooled annotation requires membership files")
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="membership_", dir=directory) as scratch:
+        db = sqlite3.connect(str(Path(scratch) / "members.sqlite"))
+        try:
+            db.execute("CREATE TABLE fragments(seq TEXT PRIMARY KEY, sample TEXT, library TEXT, original TEXT)")
+            db.execute("CREATE TABLE mates(seq TEXT, mate TEXT, PRIMARY KEY(seq,mate))")
+            db.execute("CREATE TEMP TABLE file_mates(seq TEXT, mate TEXT, PRIMARY KEY(seq,mate))")
+            for path in paths:
+                db.execute("DELETE FROM file_mates")
+                with Path(path).open(newline="", encoding="utf-8") as handle:
+                    reader = csv.DictReader(handle, delimiter="\t")
+                    required = {"pooled_read_id", "read_id", "sample_id", "library_id", "mate"}
+                    if not required.issubset(reader.fieldnames or []):
+                        raise ValueError(f"membership {path} is missing required columns")
+                    for row in reader:
+                        if any(not row[key] for key in required):
+                            raise ValueError(f"membership {path} contains empty identifiers")
+                        seq = strip_mate_suffix(row["pooled_read_id"])
+                        try:
+                            db.execute("INSERT INTO file_mates VALUES(?,?)", (seq, row["mate"]))
+                        except sqlite3.IntegrityError:
+                            raise ValueError(f"duplicate pooled read membership in {path}: {seq}") from None
+                        identity = (row["sample_id"], row["library_id"], strip_mate_suffix(row["read_id"]))
+                        previous = db.execute("SELECT sample,library,original FROM fragments WHERE seq=?", (seq,)).fetchone()
+                        if previous and previous != identity:
+                            raise ValueError(f"conflicting pooled read membership: {seq}")
+                        db.execute("INSERT OR IGNORE INTO fragments VALUES(?,?,?,?)", (seq, *identity))
+                        try:
+                            db.execute("INSERT INTO mates VALUES(?,?)", (seq, row["mate"]))
+                        except sqlite3.IntegrityError:
+                            if not repeated_tools:
+                                raise ValueError(f"duplicate pooled read membership: {seq}") from None
+            db.commit()
+            yield db
+        finally:
+            db.close()
+
+
+def depool_annotations(data: pd.DataFrame, membership_paths: Iterable[Union[str, Path]]) -> Dict[str, pd.DataFrame]:
+    """Restore sample and library identities for a combined pooled annotation.
+
+    Keep the pooled ``seq`` as the unique fragment key; ``read_id`` holds the
+    original fragment ID. This avoids collisions between libraries of a sample.
+    """
+    from samovar.seqio import strip_mate_suffix
+
+    with pool_membership(membership_paths, tempfile.gettempdir()) as db:
+        unique = pd.read_sql_query(
+            "SELECT seq AS pooled_read_id, sample AS sample_id, library AS library_id, original AS read_id FROM fragments",
+            db,
+        )
+    if "seq" not in data or {"sample_id", "library_id", "read_id"} & set(data.columns):
+        raise ValueError("pooled annotation requires seq and must not contain membership columns")
+    frame = data.copy()
+    frame["seq"] = frame["seq"].astype(str).map(strip_mate_suffix)
+    if frame["seq"].duplicated().any():
+        raise ValueError("duplicate pooled fragment in annotation")
+    merged = frame.merge(unique, left_on="seq", right_on="pooled_read_id", how="outer", indicator=True)
+    if (merged["_merge"] != "both").any():
+        raise ValueError("pooled annotation and membership contain different read IDs")
+    merged = merged.drop(columns=["pooled_read_id", "_merge"])
+    return {sample: group.drop(columns="sample_id").reset_index(drop=True)
+            for sample, group in merged.groupby("sample_id", sort=True)}
 
 
 def _normalize_colnames(columns: Iterable) -> list:

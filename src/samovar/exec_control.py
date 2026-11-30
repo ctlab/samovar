@@ -214,6 +214,7 @@ def _reports_dir(root: Path) -> Path:
 def _expected_read_outputs(root: Path) -> List[Path]:
     """Per-read targets for samples that contain reads."""
     from samovar.annotators_wrapper import get_annotator_instance
+    from samovar.seqio import annotation_pool_rows, _manifest_role
 
     init = _init_config(root)
     reports = _reports_dir(root)
@@ -221,6 +222,23 @@ def _expected_read_outputs(root: Path) -> List[Path]:
     expected = []
     for run in _read_runs(root):
         ann = get_annotator_instance(str(run.get("type") or ""), run, init)
+        groups = annotation_pool_rows(init, run)
+        if groups:
+            marker = reports / f"{run['run_name']}.routed.ingested"
+            expected.append(marker)
+            provenance = Path(init.get("annotation_dir") or root / "initial_annotations") / ".membership" / marker.stem
+            count = sum(2 if any(row["mate"] == "R2" for row in group) else 1 for group in groups)
+            if type(ann).__name__ == "AssemblyAnnotator":
+                count = sum(len({(_manifest_role(row), row['layout'], row['mate'] or 'R1') for row in group}) for group in groups)
+            expected.extend(provenance / f"{index}.tsv" for index in range(count))
+            if not incremental:
+                kind = next(Path(path).name.split('.')[-2] for path in ann.get_expected_outputs("pool", str(reports)) if path.endswith('.out'))
+                samples = {row['sample_id'] for group in groups for row in group}
+                expected.extend(reports / f"{sample}_routed_{run['run_name']}.{kind}.out" for sample in sorted(samples))
+            for index in range(len(groups)):
+                expected.extend(Path(path) for path in ann.get_expected_outputs("pool", str(reports / "pools" / run['run_name'] / str(index)))
+                                if not path.endswith(".out"))
+            continue
         for sample in _samples_with_reads(root):
             for raw in ann.get_expected_outputs(sample, str(reports)):
                 path = Path(raw)

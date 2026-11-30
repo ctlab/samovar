@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from samovar.parse_annotators import Annotation, extract_true_taxid
-from samovar.annotation_io import read_annotation_dir
+from samovar.annotation_io import depool_annotations, read_annotation_dir
 from samovar.combine_tables import (
     ambiguous_sample_run_stems,
     apply_rank_level_csv,
@@ -19,10 +19,102 @@ from samovar.combine_tables import (
     ensure_combine_binary,
     finalize_annotations,
     ingest_annotator,
+    ingest_pooled_annotators,
 )
 
 
 REPO = Path(__file__).resolve().parents[1]
+
+
+def test_depool_keeps_fragments_and_annotation_columns(tmp_path):
+    membership = tmp_path / "members.tsv"
+    membership.write_text(
+        "pooled_read_id\tread_id\tsample_id\tlibrary_id\tmate\n"
+        "p1/1\tr/1\ts1\tshort\tR1\n"
+        "p1/2\tr/2\ts1\tshort\tR2\n"
+        "p2\tr\ts2\tont\tR1\n"
+    )
+    data = pd.DataFrame({"seq": ["p1", "p2"], "taxID_tool": [562, 0],
+                         "feat_confidence": [0.8, 0.0], "true": [562, 9606]})
+    result = depool_annotations(data, [membership])
+    assert set(result) == {"s1", "s2"}
+    assert result["s1"].iloc[0].to_dict() == {
+        "seq": "p1", "taxID_tool": 562, "feat_confidence": 0.8,
+        "true": 562, "library_id": "short", "read_id": "r",
+    }
+    assert result["s2"].iloc[0]["taxID_tool"] == 0
+    assert result["s2"].iloc[0]["read_id"] == "r"
+    with pytest.raises(ValueError, match="different read IDs"):
+        depool_annotations(data.iloc[:1], [membership])
+    membership.write_text(membership.read_text() + "p2\tr\ts2\tont\tR1\n")
+    with pytest.raises(ValueError, match="duplicate"):
+        depool_annotations(data, [membership])
+
+
+@pytest.mark.parametrize("incremental", (True, False))
+def test_pooled_outputs_reach_per_sample_cat_and_resume(tmp_path, incremental):
+    from samovar.seqio import _pooled_fastq, iter_fastq_records, fastq_record_id
+
+    outputs = []
+    for index, samples in enumerate((("s1", "s2"), ("s3", "s4"))):
+        folder = tmp_path / f"pool{index}"
+        folder.mkdir()
+        members = []
+        ids = []
+        for mate in (("R1", "R2") if index == 0 else ("R1",)):
+            rows = []
+            for sample in samples:
+                src = folder / f"{sample}_{mate}.fastq"
+                suffix = ("/1" if mate == "R1" else "/2") if index == 0 else ""
+                src.write_text(f"@r{suffix}\nACGT\n+\nIIII\n")
+                rows.append({"path": str(src), "sample_id": sample, "library_id": "short" if index == 0 else "ont"})
+            pooled = _pooled_fastq(rows, folder / f"reads_{mate}.fastq", mate)
+            members.append(Path(pooled + ".membership.tsv"))
+            if mate == "R1":
+                ids = [fastq_record_id(record[0]) for record in iter_fastq_records(pooled)]
+        output = folder / "pool_test.custom_test.out"
+        output.write_text("seq\ttaxID_A\ttaxID_B\tfeat_confidence\n" + "".join(
+            f"{seq}{mate}\t{562 if i == 0 else 0}\t9606\t{'0.8' if i == 0 else ''}\n"
+            for i, seq in enumerate(ids) for mate in (("/1", "/2") if index == 0 else ("",))))
+        outputs.append((output, members))
+    truth = tmp_path / "truth.tsv"
+    truth.write_text("seq\ttaxid\nr/1\t562\nr/2\t562\n")
+    annotation_dir = tmp_path / "ann"
+    sentinel = tmp_path / "test.routed.ingested"
+    for _ in range(2):
+        reports = tmp_path / "batch_reports"
+        ingest_pooled_annotators(outputs, annotation_dir, sentinel, truth_table=truth,
+                                 reports_dir=None if incremental else reports)
+        # A second tool returns real rows in one pool and a schema-only result
+        # in the other. Both samples must keep the same tool column identities.
+        assembly = []
+        for index, (source, members) in enumerate(outputs):
+            out = source.with_name('pool_assembly.assembly.out')
+            ids = [line.split('\t')[0].removesuffix('/1') for line in source.read_text().splitlines()[1::2]] if index == 0 else []
+            out.write_text('seq\ttaxID\tMAG_ID\n' + ''.join(f'{seq}\t562\tM0001\n' for seq in ids))
+            assembly.append((out, members))
+        ingest_pooled_annotators(assembly, annotation_dir, tmp_path / 'assembly.routed.ingested',
+                                 require_complete=False, logical_name='routed_assembly.assembly.out',
+                                 reports_dir=None if incremental else reports)
+        if not incremental:
+            combine_with_cpp(str(reports), str(annotation_dir), 1, truth_table=str(truth))
+        finalize_annotations(annotation_dir, truth_table=truth)
+        cat = pd.read_csv(annotation_dir / "combined_annotation_table.csv")
+        assert len(cat) == 4
+        assert set(cat["sample"]) == {"s1", "s2", "s3", "s4"}
+        assert cat["seq"].is_unique
+        assert set(cat["read_id"]) == {"r"}
+        assert set(cat["library_id"]) == {"short", "ont"}
+        assert set(cat["true"].astype(int)) == {562}
+        tax = next(column for column in cat if column.startswith("taxID_") and column.endswith("_A"))
+        tax_b = next(column for column in cat if column.startswith("taxID_") and column.endswith("_B"))
+        confidence = next(column for column in cat if "confidence" in column)
+        assert cat.set_index("sample").loc["s2", tax] == 0
+        assert (cat[tax_b] == 9606).all()
+        assert len([column for column in cat if column.startswith('taxID_')]) == 3
+        assert cat.set_index("sample").loc["s1", confidence] == 0.8
+        assert pd.isna(cat.set_index("sample").loc["s2", confidence])
+        assert sentinel.is_file()
 
 
 @pytest.fixture(scope="module")

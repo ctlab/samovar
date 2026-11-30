@@ -1797,15 +1797,25 @@ def run_read_assigner(
     """
     tax = load_mag_taxonomy(as_path(taxonomy))
     mapping = contig_to_mag_map(as_path(mag_dir)) if mag_dir else {}
+    from .seqio import strip_mate_suffix
+
     dest_path = as_path(dest)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    rows = [f"seq\ttaxID\t{feature}"]
+    assignments = {}
     for seq, rname in _iter_sam_alignments(as_path(bam)):
         if rname in {"*", ""}:
             continue
         mag = mapping.get(rname, rname.split("~", 1)[0])
         taxid = tax.get(mag, tax.get(rname, "0"))
-        rows.append(f"{seq}\t{taxid}\t{mag}")
+        seq = strip_mate_suffix(seq)
+        if seq in assignments:
+            previous_taxid, previous_mag = assignments[seq]
+            # Mates form one fragment; conflicting MAGs remain unresolved.
+            taxid = taxid if previous_taxid == taxid else "0"
+            mag = mag if previous_mag == mag else ""
+        assignments[seq] = (taxid, mag)
+    rows = [f"seq\ttaxID\t{feature}"]
+    rows.extend(f"{seq}\t{taxid}\t{mag}" for seq, (taxid, mag) in sorted(assignments.items()))
     dest_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
     return dest_path
 

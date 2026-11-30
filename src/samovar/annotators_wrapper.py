@@ -1208,6 +1208,89 @@ class KmerClusterAnnotator(KmerEncoderAnnotator):
         return skip_empty_reads_cmd(input_r1, outputs, run)
 
 
+def run_pooled_annotation(run_config, config, groups, sentinel, log_path, *, environment=""):
+    """Execute planned pools with the existing adapter and ingest per sample."""
+    import subprocess
+    import tempfile
+    from itertools import zip_longest
+    from samovar.seqio import _pooled_fastq, _assemble_pool, _manifest_role, _LONG_ROLES, iter_fastq_records, fastq_record_id
+    from samovar.annotation_io import pool_membership
+    from samovar.combine_tables import ingest_pooled_annotators
+
+    ann = get_annotator_instance(run_config["type"], run_config, config)
+    annotation_dir = Path(config["annotation_dir"])
+    scratch = Path(config["output_dir"]) / ".tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    outputs = []
+    with tempfile.TemporaryDirectory(prefix="pooling_", dir=scratch) as workspace:
+        workspace = Path(workspace)
+        for index, rows in enumerate(groups):
+            rows = sorted(rows, key=lambda row: (row["sample_id"], row["library_id"], row["mate"]))
+            left = [row for row in rows if row["mate"] == "R1"]
+            right = [row for row in rows if row["mate"] == "R2"]
+            if not left:
+                raise ValueError("pooled library has no R1")
+            if right:
+                paired_left = [row for row in left if row["layout"] == "pe"]
+                if [(r["sample_id"], r["library_id"]) for r in paired_left] != [(r["sample_id"], r["library_id"]) for r in right]:
+                    raise ValueError("pooled paired libraries do not match")
+                for one, two in zip(paired_left, right):
+                    for a, b in zip_longest(iter_fastq_records(one["path"]), iter_fastq_records(two["path"])):
+                        if a is None or b is None or fastq_record_id(a[0]) != fastq_record_id(b[0]):
+                            raise ValueError(f"pooled paired FASTQ IDs/order differ for {one['sample_id']}/{one['library_id']}")
+            folder = workspace / str(index)
+            library_rows = []
+            if isinstance(ann, AssemblyAnnotator):
+                short, mate, long, _ = _assemble_pool(Path(rows[0]["path"]), rows, folder=folder)
+                for path, label, is_long in ((short, "R1", False), (mate, "R2", False), (long, "", True)):
+                    if path:
+                        template = next(row for row in rows if (_manifest_role(row) in _LONG_ROLES) == is_long)
+                        library_rows.append({**template, "path": path, "mate": label, "library_id": "long" if is_long else "short"})
+                r1, r2 = short or long, mate
+            else:
+                r1 = _pooled_fastq(left, folder / "reads_R1.fastq", "R1")
+                r2 = _pooled_fastq(right, folder / "reads_R2.fastq", "R2") if right else ""
+                library_rows = [{**rows[0], "path": path, "mate": mate, "library_id": "input"}
+                                for path, mate in ((r1, "R1"), (r2, "R2")) if path]
+            from samovar.config import write_reads_manifest
+
+            # Preserve technology/layout for nested assembly and mapping adapters.
+            write_reads_manifest(str(folder / "reads_manifest.tsv"), [
+                {**row, "sample_id": "pool", "pool": "", "hybrid": ""} for row in library_rows
+            ])
+            members = [Path(row["path"] + ".membership.tsv") for row in library_rows]
+            with pool_membership(members, workspace):
+                pass  # Validate identities before spending time in the external tool.
+            report_folder = Path(config["output_dir"]) / "pools" / run_config["run_name"] / str(index)
+            if isinstance(ann, AssemblyAnnotator):
+                report_folder.mkdir(parents=True, exist_ok=True)
+            expected = ann.get_expected_outputs(rows[0]["sample_id"] if isinstance(ann, AssemblyAnnotator) else "pool",
+                                                str(report_folder if isinstance(ann, AssemblyAnnotator) else folder))
+            command = environment + ann.get_snakemake_shell_cmd(r1, r2, expected)
+            Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+            with Path(log_path).open("a", encoding="utf-8") as log:
+                print(f"pool {rows[0]['pool']}: {command}", file=log, flush=True)
+                subprocess.run(command, shell=True, executable="/bin/bash", check=True,
+                               stdout=log, stderr=subprocess.STDOUT)
+            raw = [Path(path) for path in expected if path.endswith(".out")]
+            if len(raw) != 1:
+                raise ValueError("pooled binning requires exactly one per-read output, not a native profile")
+            for path in map(Path, expected):
+                if not str(path).endswith(".out"):
+                    import shutil
+                    report = report_folder / path.name
+                    report.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, report)
+            outputs.append((raw[0], members))
+        ingest_pooled_annotators(outputs, annotation_dir, sentinel, truth_table=config.get("truth_table") or None,
+                                 require_complete=not isinstance(ann, AssemblyAnnotator),
+                                 logical_name=f"routed_{run_config['run_name']}.{outputs[0][0].name.split('.')[-2]}.out",
+                                 reports_dir=(config["output_dir"] if str(config.get("incremental_annotations", True)).lower()
+                                              in {"0", "false", "no", "off"} else None))
+        for source, _ in outputs:
+            source.unlink()
+
+
 def get_annotator_instance(
     tool_type: str, run_config: Dict, config: Dict
 ) -> BaseAnnotator:

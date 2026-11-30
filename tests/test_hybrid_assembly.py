@@ -314,6 +314,31 @@ def _record(path, ident, seq):
     return path
 
 
+def test_pool_read_ids_escape_sample_and_library_separators(tmp_path):
+    import csv
+    from samovar.seqio import _pooled_fastq
+
+    rows = []
+    for index, (sample, library) in enumerate((("a__b", "x"), ("a", "b__x"))):
+        source = tmp_path / f"{index}.fastq"
+        source.write_text("@c\nACGT\n+\nIIII\n")
+        rows.append({"path": str(source), "sample_id": sample, "library_id": library})
+    pooled = Path(_pooled_fastq(rows, tmp_path / "pool.fastq", "R1"))
+    with Path(str(pooled) + ".membership.tsv").open() as handle:
+        membership = list(csv.DictReader(handle, delimiter="\t"))
+    assert len({row["pooled_read_id"] for row in membership}) == 2
+    assert [(row["sample_id"], row["library_id"], row["read_id"]) for row in membership] == [
+        ("a__b", "x", "c"), ("a", "b__x", "c")
+    ]
+    single = Path(_pooled_fastq(rows[:1], tmp_path / "single.fastq", "R1"))
+    assert single != Path(rows[0]["path"])
+    with Path(str(single) + ".membership.tsv").open() as handle:
+        single_membership = list(csv.DictReader(handle, delimiter="\t"))
+    assert len(single_membership) == 1
+    assert single_membership[0]["sample_id"] == "a__b"
+    assert single_membership[0]["read_id"] == "c"
+
+
 def test_pool_keeps_mates_and_pools_apart(tmp_path, monkeypatch):
     from samovar.config import write_reads_manifest
 
@@ -390,3 +415,98 @@ def test_pool_keeps_mates_and_pools_apart(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="one short-read and one ONT"):
         with assembly_read_libraries(a1, pool=True):
             pytest.fail("two short technologies must stay apart")
+
+
+def test_routed_binning_uses_qc_inputs_and_restores_samples(tmp_path):
+    import pandas as pd
+    from samovar.config import write_reads_manifest
+    from samovar.seqio import annotation_pool_rows
+    from samovar.annotators_wrapper import run_pooled_annotation
+    from samovar.combine_tables import finalize_annotations
+
+    rows = []
+    working = tmp_path / 'initial_trimmed'
+    for sample in ('s1', 's2'):
+        source = _fastq(tmp_path / 'source' / f'{sample}.fastq')
+        _fastq(working / f'{sample}__lib.fastq')
+        rows.append(_row(source, sample_id=sample, pool='p'))
+    manifest = write_reads_manifest(tmp_path / 'manifest.tsv', rows)
+    cfg = {'reads_manifest': manifest, 'r1_dir': str(working),
+           'routing': {'constant_taxid': {'pool': 'pool'}},
+           'annotation_dir': str(tmp_path / 'initial_annotations'),
+           'output_dir': str(tmp_path / 'reports')}
+    run = {'run_name': 'named_constant', 'type': 'constant_taxid', 'threads': 1}
+    groups = annotation_pool_rows(cfg, run)
+    assert len(groups) == 1
+    assert all(Path(row['path']).parent == working for row in groups[0])
+    sentinel = tmp_path / 'reports' / 'named_constant.routed.ingested'
+    run_pooled_annotation(run, cfg, groups, sentinel, tmp_path / 'logs' / 'pool.log')
+    finalize_annotations(cfg['annotation_dir'])
+    cat = pd.read_csv(Path(cfg['annotation_dir']) / 'combined_annotation_table.csv')
+    assert set(cat['sample']) == {'s1', 's2'}
+    assert len(cat) == 2 and cat['seq'].is_unique
+    assert set(cat['read_id']) == {'a'}
+    assert set(cat['library_id']) == {'lib'}
+    tax = next(column for column in cat if column.startswith('taxID_'))
+    assert set(cat[tax]) == {9606}
+    import yaml
+    from samovar.profile_pipeline import profile_from_truth_table
+
+    saved = tmp_path / '.log' / 'configs' / 'config_init.yaml'
+    saved.parent.mkdir(parents=True)
+    saved.write_text(yaml.safe_dump({**cfg, 'run_config': [run]}))
+    truth = tmp_path / 'truth.tsv'
+    truth.write_text('seq\ttaxid\na\t562\n')
+    profile, _ = profile_from_truth_table(tmp_path, truth)
+    assert list(profile.columns) == ['taxid', 'N_s1', 'N_s2']
+    assert profile[['N_s1', 'N_s2']].sum().to_dict() == {'N_s1': 1, 'N_s2': 1}
+    from samovar.exec_control import mark_done, should_skip
+
+    mark_done(tmp_path, 'annotate_initial')
+    assert should_skip(tmp_path, 'annotate_initial')
+    next((Path(cfg['annotation_dir']) / '.membership').glob('*/*.tsv')).unlink()
+    assert not should_skip(tmp_path, 'annotate_initial')
+    cfg['routing'] = {'named_constant': {'pool': 'pool'}}
+    with pytest.raises(ValueError, match='profiler depooling'):
+        annotation_pool_rows(cfg, {**run, 'output_level': 'profile'})
+    write_reads_manifest(tmp_path / 'manifest.tsv', [rows[0], {**rows[1], 'pool': ''}])
+    with pytest.raises(ValueError, match='mixed pooled and unpooled'):
+        annotation_pool_rows(cfg, run)
+
+
+def test_pool_groups_validate_samples_and_defer_generation(tmp_path):
+    from types import SimpleNamespace
+    from samovar.seqio import configure_pool_groups, stage_pool_groups
+    from samovar.config import write_reads_manifest, load_reads_manifest
+
+    generated = tmp_path / '.generate' / 'generate.sh'
+    generated.parent.mkdir()
+    generated.touch()
+    cfg = SimpleNamespace(output_dir=str(tmp_path), reads_rows=None)
+    groups = {'p': ['s1', 's2']}
+    configure_pool_groups(cfg, groups)
+    rows = [_row(_fastq(tmp_path / 'source' / f'{s}.fastq'), sample_id=s) for s in ('s1', 's2')]
+    manifest = write_reads_manifest(tmp_path / 'reads_manifest.tsv', rows)
+    stage_pool_groups(manifest, str(tmp_path), groups)
+    routed = load_reads_manifest(tmp_path / '.log' / 'inputs' / 'pooled_reads_manifest.tsv')
+    assert {row['pool'] for row in routed} == {'p'}
+    cfg.reads_rows = rows
+    with pytest.raises(ValueError, match='mixed pooled and unpooled'):
+        configure_pool_groups(cfg, {'p': ['s1']})
+    with pytest.raises(ValueError, match='unknown or repeated'):
+        configure_pool_groups(cfg, {'p': ['s1', 's1', 's2']})
+    import yaml
+    from samovar.seqio import validate_routing_resume
+
+    cfg.pool_groups = groups
+    cfg.routing = {'initial': {'constant_taxid': {'pool': 'pool'}}}
+    saved = tmp_path / '.log' / 'configs' / 'config_init.yaml'
+    saved.parent.mkdir(parents=True)
+    saved.write_text(yaml.safe_dump({'routing': cfg.routing['initial'], 'pool_groups': groups}))
+    ann = tmp_path / 'initial_annotations'
+    ann.mkdir()
+    (ann / 'combined_annotation_table.csv').write_text('seq,sample\n')
+    validate_routing_resume(cfg)
+    cfg.routing = {}
+    with pytest.raises(ValueError, match='routing changed'):
+        validate_routing_resume(cfg)

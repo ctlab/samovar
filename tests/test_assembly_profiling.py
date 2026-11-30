@@ -130,7 +130,8 @@ def test_taxon_quantifier_joins_mag_counts_and_taxonomy(tmp_path):
 
     sam = tmp_path / "hits.bam"
     sam.write_text(
-        "r1\t0\tmagA~c1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n"
+        "r1/1\t0\tmagA~c1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n"
+        "r1/2\t0\tmagA~c1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n"
         "r2\t0\tmagB~c1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n",
         encoding="utf-8",
     )
@@ -146,6 +147,7 @@ def test_taxon_quantifier_joins_mag_counts_and_taxonomy(tmp_path):
     assert set(parsed.DataFrame[mag_col].astype(str)) == {"magA", "magB"}
     header = dest.read_text(encoding="utf-8").splitlines()[0]
     assert header == "seq\ttaxID\tMAG_ID"
+    assert len(parsed.DataFrame) == 2
 
 
 def test_identity_composite_emits_mag_id_feature(tmp_path):

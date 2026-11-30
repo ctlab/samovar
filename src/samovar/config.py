@@ -643,6 +643,7 @@ def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
         find_fastq_mate,
         list_r1_files,
         sample_name_from_r1,
+        _library_scope,
     )
 
     root = Path(output_dir)
@@ -683,8 +684,16 @@ def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
     if model not in (None, ""):
         parts.append(f"model={model}")
     settings = ";".join(parts)
+    previous = _manifest_rows(dest)
+    staged_names = {
+        f"{_library_scope(row['sample_id'], row['library_id'])}{suffix}"
+        for row in previous
+        for suffix in ("_R1.fastq", "_R1.fastq.gz", ".fastq", ".fastq.gz")
+    }
     rows: List[Dict[str, str]] = []
     for path in list_r1_files(directory):
+        if path.name in staged_names:
+            continue  # QC may replace staged symlinks with ordinary working copies.
         sample = sample_name_from_r1(path)
         technology = default_tech
         library = default_tech
@@ -731,7 +740,6 @@ def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
             })
     if not rows:
         return None
-    previous = _manifest_rows(dest)
     if previous:
         known = {str(Path(row.get("path") or "").resolve()) for row in previous if row.get("path")}
         added = [row for row in rows if row["path"] not in known]
@@ -797,6 +805,8 @@ class PipelineConfig:
     input_dir: Optional[str] = None
     reads_manifest: Optional[str] = None
     reads_rows: Optional[List[Dict[str, str]]] = None
+    routing: Optional[Dict] = None
+    pool_groups: Optional[Dict] = None
     output_dir: str = DEFAULT_OUTPUT_DIR
     annotators: List[AnnotatorConfig] = None
     profile_inputs: Optional[Dict] = None
@@ -982,6 +992,8 @@ class PipelineConfig:
                     refs.update({key: value for key, value in vars(args).items() if value is not None})
                     offer_prepare_imports(argparse.Namespace(**refs))
                 config.input_dir = input_config.get('input_dir')
+                config.routing = input_config.get('routing') or {}
+                config.pool_groups = input_config.get('pool_groups')
                 raw_manifest = str(input_config.get("reads_manifest") or "").strip()
                 if raw_manifest:
                     manifest_path = Path(raw_manifest)
@@ -1383,6 +1395,11 @@ class PipelineConfig:
                 config.reads_manifest = str(generated)
         if config.reads_manifest:
             config.reads_rows = load_reads_manifest(config.reads_manifest)
+        from samovar.seqio import configure_pool_groups, validate_annotation_routing, validate_routing_resume
+
+        validate_annotation_routing(config.routing)
+        validate_routing_resume(config)
+        configure_pool_groups(config, input_config.get('pool_groups'))
         if config.input_dir and not config.reads_rows:
             from samovar.seqio import link_or_copy_reads
 
@@ -2113,6 +2130,15 @@ class PipelineConfig:
                 config.regeneration_modes = filtered
                 config.regeneration_mode = filtered[0]
         config._reject_unused_initial_ground_truth()
+        if config.routing:
+            known = {"annotator"} | {ann.run_name for ann in config.annotators} | {ann.type for ann in config.annotators}
+            for stage, routes in config.routing.items():
+                unknown = set(routes) - known
+                if unknown:
+                    raise ValueError(f"routing {stage} refers to unknown tools: {', '.join(sorted(unknown))}")
+                for ann in config.annotators:
+                    if ann.output_level == "profile" and routes:
+                        raise ValueError("native profiler depooling is not supported in a routed per-read stage; run native profiles separately")
         return config
 
     def _fastq_for_ground_truth(self) -> bool:
@@ -2167,6 +2193,9 @@ class PipelineConfig:
 
         # Generate initial annotator config
         init_annotator_config = {
+            'pool_groups': self.pool_groups,
+            'reads_manifest': str(base_path / '.log' / 'inputs' / 'pooled_reads_manifest.tsv') if self.pool_groups else (self.reads_manifest or ''),
+            'routing': (self.routing or {}).get('initial', {}),
             'mag_catalog_root': str(base_path / 'MAG'),
             'mag_catalog_phase': 'initial',
             'r1_dir': init_trimmed,
@@ -2348,6 +2377,7 @@ class PipelineConfig:
 
         # Generate reannotate config
         reannotate_config = {
+            'routing': (self.routing or {}).get('regenerated', {}),
             'mag_catalog_root': str(base_path / 'MAG'),
             'mag_catalog_phase': 'regenerated',
             'r1_dir': regen_trimmed,
@@ -2456,6 +2486,16 @@ class PipelineConfig:
         )
 
     def _stage_reads_line(self) -> str:
+        if self.pool_groups:
+            import json
+
+            source = shlex.quote(str(self.reads_manifest)) if self.reads_manifest else '"$out_dir/reads_manifest.tsv"'
+            groups = shlex.quote(json.dumps(self.pool_groups))
+            return (
+                '"$PYTHON_PATH" -c \'import sys,json; from samovar.seqio import stage_pool_groups; '
+                'stage_pool_groups(sys.argv[1],sys.argv[2],json.loads(sys.argv[3]))\' '
+                f'{source} "$out_dir" {groups}\n'
+            )
         if self.reads_rows and self.reads_manifest:
             quoted = shlex.quote(str(self.reads_manifest))
             return (
@@ -3027,8 +3067,10 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
         if config.reads_rows:
             record_reads_manifest(config.output_dir, config.reads_manifest, config.reads_rows)
             from samovar.seqio import stage_manifest_rows
+            from samovar.exec_control import should_skip
 
-            stage_manifest_rows(config.reads_rows, Path(config.output_dir) / "initial")
+            if not should_skip(config.output_dir, "setup_reads"):
+                stage_manifest_rows(config.reads_rows, Path(config.output_dir) / "initial")
         from samovar.repeats import prepare_package
 
         repeat_manifest = prepare_package(config)
@@ -3116,6 +3158,8 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
                 "viz": config.viz,
                 "multiqc": config.multiqc,
                 "reads_manifest": config.reads_manifest,
+                "routing": config.routing or {},
+                "pool_groups": config.pool_groups,
             },
         )
     except Exception as exc:
@@ -3124,4 +3168,4 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
     return {
         'configs': configs,
         'pipeline': pipeline_path
-    } 
+    }

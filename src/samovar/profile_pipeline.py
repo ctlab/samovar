@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from samovar.ground_truth import truth_lookup as _truth_lookup
+
 from samovar.abundance import n_sample_columns
 from samovar.profiles import (at_rank, change_basis, load_profile, metadata, read_counts,
                               read_profiles, reference_lengths, retain_pinned_genome_rows, write_profiles)
@@ -115,15 +117,12 @@ def _read_folder(root, stage):
 
 def empty_read_samples(root, stage):
     """FASTQ samples with no records. A missing per-read column is an empty profile."""
-    from samovar.seqio import fastq_has_reads, find_fastq_mate, list_fastq_samples
+    from samovar.seqio import fastq_has_reads
 
-    folder = _read_folder(root, stage)
-    found = []
-    for sample in list_fastq_samples(folder):
-        path = find_fastq_mate(folder, sample)
-        if path is None or not fastq_has_reads(path):
-            found.append(sample)
-    return found
+    present = {}
+    for sample, path in _sample_reads(root, stage):
+        present[sample] = present.get(sample, False) or (path is not None and fastq_has_reads(path))
+    return [sample for sample, has_reads in present.items() if not has_reads]
 
 
 def _fill_empty_read_samples(table, samples):
@@ -140,13 +139,11 @@ def truth_from_reads(root, stage):
     """Aggregate actual simulator truth, not the requested pre-simulation mass."""
     from collections import Counter
     from samovar.parse_annotators import extract_true_taxid
-    from samovar.seqio import list_fastq_samples, find_fastq_mate, iter_fastq_records
+    from samovar.seqio import iter_fastq_records
     root = Path(root)
-    folder = _read_folder(root, stage)
     columns = {}
-    for sample in list_fastq_samples(folder):
-        path = find_fastq_mate(folder, sample)
-        counts = Counter()
+    for sample, path in _sample_reads(root, stage):
+        counts = columns.setdefault("N_" + sample, Counter())
         for rec in iter_fastq_records(path):
             tax = extract_true_taxid(rec[0])
             if not tax or tax == "0":
@@ -154,7 +151,6 @@ def truth_from_reads(root, stage):
                     return None  # real reads do not imply an empty gold standard
                 raise ValueError(f"Regenerated read has missing taxid truth: {rec[0].strip()}")
             counts[tax] += 1
-        columns["N_" + sample] = counts
     if not columns:
         return None
     table = _counts_table(columns)
@@ -193,35 +189,22 @@ def _read_folder(root, stage):
     return folder
 
 
-def _truth_lookup(pairs):
-    """Same read-id matching as the annotation combiner."""
-    exact = {}
-    prefixes = {}
-    for key, tax in pairs:
-        if not key or not tax or tax == "0":
-            continue
-        exact[key] = tax
-        if len(key) > 2 and key[-2] == "/":
-            exact[key[:-2]] = tax
-        if "/" not in key and len(key) >= 4:
-            prefixes[key] = tax
+def _sample_reads(root, stage):
+    """Biological samples and their working R1/SE libraries, counted once."""
+    from samovar.seqio import annotation_pool_rows, list_fastq_samples, find_fastq_mate
 
-    def lookup(seq):
-        if seq in exact:
-            return exact[seq]
-        token = seq.split()[0]
-        if token in exact:
-            return exact[token]
-        if len(token) > 2 and token[-2] == "/" and token[:-2] in exact:
-            return exact[token[:-2]]
-        best = ""
-        for key in prefixes:
-            if len(key) <= len(best) or len(key) > len(token) or not token.startswith(key):
-                continue
-            best = key
-        return prefixes.get(best, "")
+    folder = _read_folder(root, stage)
+    config_path = Path(root) / ".log" / "configs" / ("config_init.yaml" if stage == "initial" else "config_reannotate.yaml")
+    if config_path.is_file():
+        import yaml
 
-    return lookup
+        config = yaml.safe_load(config_path.read_text()) or {}
+        if config.get("routing"):
+            run = next((run for run in config.get("run_config", []) if run.get("output_level", "read") == "read"), None)
+            if run:
+                groups = annotation_pool_rows(config, run)
+                return [(row["sample_id"], Path(row["path"])) for group in groups for row in group if row["mate"] == "R1"]
+    return [(sample, find_fastq_mate(folder, sample)) for sample in list_fastq_samples(folder)]
 
 
 def profile_from_truth_table(root, table_path, stage="initial"):
@@ -229,7 +212,7 @@ def profile_from_truth_table(root, table_path, stage="initial"):
     from collections import Counter
 
     from samovar.ground_truth import iter_truth_pairs
-    from samovar.seqio import fastq_record_id, find_fastq_mate, iter_fastq_records, list_fastq_samples
+    from samovar.seqio import fastq_record_id, iter_fastq_records
 
     path = Path(table_path)
     pairs = [(seq, tax) for seq, tax in iter_truth_pairs(path) if tax and tax != "0"]
@@ -237,22 +220,21 @@ def profile_from_truth_table(root, table_path, stage="initial"):
         raise ValueError(f"{path} is not a seq→taxid ground-truth table")
     lookup = _truth_lookup(pairs)
     folder = _read_folder(root, stage)
-    samples = list_fastq_samples(folder)
+    samples = _sample_reads(root, stage)
     if not samples:
         return None
     columns = {}
     matched = 0
     missing = 0
-    for sample in samples:
-        counts = Counter()
-        for header, _seq, _plus, _qual in iter_fastq_records(find_fastq_mate(folder, sample)):
+    for sample, reads in samples:
+        counts = columns.setdefault("N_" + sample, Counter())
+        for header, _seq, _plus, _qual in iter_fastq_records(reads):
             tax = lookup(fastq_record_id(header))
             if not tax:
                 missing += 1
                 continue
             counts[tax] += 1
             matched += 1
-        columns["N_" + sample] = counts
     if matched == 0:
         raise ValueError(f"No read ids under {folder} match the seq→taxid table {path}")
     if missing:

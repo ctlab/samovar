@@ -6,7 +6,7 @@ from samovar.annotators_wrapper import get_annotator_instance, kaiju_batch_group
 from samovar.memory import annotator_job_threads, annotator_mem_mb, index_reserve_mb
 from samovar.tool_spec import annotator_priority, memory_tool_name
 from samovar.combine_tables import ambiguous_sample_run_stems
-from samovar.seqio import find_fastq_mate, list_fastq_samples
+from samovar.seqio import find_fastq_mate, list_fastq_samples, annotation_pool_rows
 
 try:
     workflow.rerun_triggers = ["mtime"]
@@ -58,6 +58,10 @@ for run_conf in config.get('run_config', []):
     ANNOTATORS[run_name] = get_annotator_instance(tool_type, run_conf, config)
     THREADS[run_name] = run_conf.get('threads', 1)
     TOOL_TYPES[run_name] = str(tool_type or run_name)
+
+RUN_CONFIGS = {run['run_name']: run for run in config.get('run_config', [])}
+POOL_GROUPS = {name: groups for name, run in RUN_CONFIGS.items()
+               if (groups := annotation_pool_rows(config, run))}
 
 _conflicts = ambiguous_sample_run_stems(SAMPLES, list(ANNOTATORS))
 if _conflicts:
@@ -132,7 +136,7 @@ CUSTOM_PRIORITY = max(
 
 KAIJU_RUNS = [
     name for name, ann in ANNOTATORS.items()
-    if type(ann).__name__ == "KaijuAnnotator"
+    if type(ann).__name__ == "KaijuAnnotator" and name not in POOL_GROUPS
 ]
 # One kaiju-multi job loads the FM-index once for the cohort. A wildcard
 # rule that also writes the same files would be ambiguous, so it is omitted.
@@ -191,6 +195,9 @@ def ingest_shell(wildcards, suffix):
 def get_all_expected_outputs():
     outputs = []
     for run_name, annotator in ANNOTATORS.items():
+        if run_name in POOL_GROUPS:
+            outputs.append(config["output_dir"] + "/" + run_name + ".routed.ingested")
+            continue
         for sample in SAMPLES:
             for path in annotator.get_expected_outputs(sample, config["output_dir"]):
                 if INCREMENTAL and path.endswith(".out"):
@@ -206,6 +213,27 @@ def all_inputs(wildcards):
 rule all:
     input:
         all_inputs
+
+rule routed_annotation:
+    input:
+        reads = lambda wildcards: sorted({row['path'] for group in POOL_GROUPS[wildcards.run_name] for row in group}),
+        catalog = lambda wildcards: catalog_dependency(wildcards),
+        model = lambda wildcards: cluster_dependency(wildcards) if wildcards.run_name in CLUSTER_RUNS else []
+    output:
+        config["output_dir"] + "/{run_name}.routed.ingested"
+    wildcard_constraints:
+        run_name = "(?:" + "|".join(re.escape(n) for n in POOL_GROUPS) + ")"
+    threads:
+        rule_threads
+    resources:
+        mem_mb=rule_mem
+    log:
+        config["output_dir"] + "/logs/{run_name}.pooling.log"
+    run:
+        from samovar.annotators_wrapper import run_pooled_annotation
+        run_conf = dict(RUN_CONFIGS[wildcards.run_name], threads=int(threads))
+        run_pooled_annotation(run_conf, config, POOL_GROUPS[wildcards.run_name], str(output[0]), str(log[0]),
+                              environment=mapping_environment(wildcards))
 
 rule profile_tool:
     wildcard_constraints:

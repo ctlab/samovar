@@ -841,6 +841,13 @@ def test_generated_manifest_roundtrip_and_stage(tmp_path):
     ]
     assert rows[0]["settings"] == "seed=7;model=hiseq"
     assert "half" not in {row["sample_id"] for row in rows}
+    for path in stage_manifest_rows(rows, initial):
+        # QC materializes staged symlinks; these copies are not new libraries.
+        contents = path.read_bytes()
+        path.unlink()
+        path.write_bytes(contents)
+    assert write_generated_reads_manifest(str(tmp_path), args) is None
+    assert load_reads_manifest(written) == rows
     staged = tmp_path / "staged"
     mixed = tmp_path / "mix.fastq"
     mixed.write_text("@a/1\nAA\n+\nII\n@a/2\nTT\n+\nII\n")

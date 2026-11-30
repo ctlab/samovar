@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 from typing import Iterator, Optional, Sequence
 
@@ -224,13 +224,14 @@ def combine_with_cpp(
         str(chunk_rows),
     ]
     try:
-        with _truth_table_for_cpp(truth_table) as table_path:
+        with _routed_truth_table(output_dir, truth_table) as routed, _truth_table_for_cpp(routed) as table_path:
             if table_path:
                 cmd.extend(["--truth-table", table_path])
             subprocess.check_call(cmd)
     finally:
         if staged is not None:
             staged.cleanup()
+    publish_membership_columns(output_dir)
 
 
 def sample_name_from(filename: str, split_n: int = 1) -> str:
@@ -400,6 +401,203 @@ def ingest_annotator(
     return csv_path
 
 
+def ingest_pooled_annotators(outputs, annotation_dir, sentinel, *, truth_table=None, require_complete=True, logical_name=None, reports_dir=None):
+    """Split native per-read outputs before the ordinary incremental combiner.
+
+    Only the read-ID field is inspected. Taxonomic, confidence and feature
+    fields pass through unchanged to the existing parser.
+    """
+    from samovar.annotation_io import pool_membership
+    from samovar.seqio import strip_mate_suffix, _truth_by_id
+
+    annotation_dir = Path(annotation_dir)
+    scratch_root = annotation_dir / ".tmp"
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    members = [path for _, paths in outputs for path in paths]
+    truth = _truth_by_id(truth_table)
+    from samovar.ground_truth import truth_lookup
+
+    lookup_truth = truth_lookup(truth.items())
+    with tempfile.TemporaryDirectory(prefix="depool_", dir=scratch_root) as scratch, ExitStack() as streams:
+        scratch = Path(scratch)
+        with pool_membership(members, scratch) as db:
+            db.execute("CREATE TABLE seen(seq TEXT PRIMARY KEY, record TEXT)")
+            sample_ids = [sample for (sample,) in db.execute("SELECT DISTINCT sample FROM fragments")]
+            for sample in sample_ids:
+                if Path(sample).name != sample or sample in {".", ".."} or "\\" in sample:
+                    raise ValueError(f"invalid membership sample {sample!r}")
+            split_files = {}
+            writers = {}
+            def close_writers():
+                for writer in writers.values():
+                    writer.close()
+                writers.clear()
+            streams.callback(close_writers)
+            schema = None
+            for source, _ in outputs:
+                source = Path(source)
+                kind = source.name.split(".")[-2]
+                if kind != Path(outputs[0][0]).name.split(".")[-2]:
+                    raise ValueError("pooled outputs use different annotator formats")
+                native = kind in {"kaiju", "kraken", "kraken2", "krakenuniq", "kraken1"}
+                header = None
+                seq_column = 1 if native else 0
+                with source.open(encoding="utf-8") as handle:
+                    for line in handle:
+                        if not line.strip() or line.startswith("#"):
+                            continue
+                        fields = line.rstrip("\r\n").split("\t")
+                        if not native and header is None:
+                            aliases = {"seq", "read_id", "readid", "sequenceid", "anonymous_read_id"}
+                            found = [i for i, field in enumerate(fields) if field.lower() in aliases]
+                            header = line if found else ""
+                            if schema is not None and schema != header:
+                                raise ValueError("pooled outputs have different annotation columns")
+                            schema = header
+                            if found:
+                                seq_column = found[0]
+                                continue
+                        if seq_column >= len(fields):
+                            raise ValueError(f"malformed pooled annotator output: {source}")
+                        seq = strip_mate_suffix(fields[seq_column])
+                        owner = db.execute("SELECT sample FROM fragments WHERE seq=?", (seq,)).fetchone()
+                        if owner is None:
+                            raise ValueError(f"missing membership for annotator read {seq!r}")
+                        fields[seq_column] = seq
+                        record = "\t".join(fields)
+                        previous = db.execute("SELECT record FROM seen WHERE seq=?", (seq,)).fetchone()
+                        if previous:
+                            if previous[0] != record:
+                                raise ValueError(f"conflicting assignments for paired fragment {seq!r}; emit one fragment-level assignment")
+                            continue
+                        sample = owner[0]
+                        dest = scratch / sample / source.name
+                        # All compatible input groups of one run share one parser/schema.
+                        dest = dest.with_name(logical_name or Path(outputs[0][0]).name)
+                        key = sample
+                        if key not in split_files:
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            dest.write_text(header or "", encoding="utf-8")
+                            split_files[key] = dest
+                        if key not in writers:
+                            if len(writers) >= 64:
+                                writers.pop(next(iter(writers))).close()
+                            writers[key] = split_files[key].open("a", encoding="utf-8")
+                        writers[key].write(record + "\n")
+                        db.execute("INSERT INTO seen VALUES(?,?)", (seq, record))
+            streams.close()
+            if not require_complete and schema:
+                # Empty assembly results still declare their columns. Otherwise
+                # tool indexes would change in samples where no MAG was found.
+                for sample in sample_ids:
+                    if sample not in split_files:
+                        dest = scratch / sample / (logical_name or Path(outputs[0][0]).name)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(schema, encoding="utf-8")
+                        split_files[sample] = dest
+            missing = db.execute("SELECT seq FROM fragments WHERE seq NOT IN (SELECT seq FROM seen) LIMIT 1").fetchone()
+            if missing and require_complete:
+                raise ValueError(f"pooled annotator omitted fragment {missing[0]!r}")
+            remapped = scratch / "truth.tsv"
+            with remapped.open("w", encoding="utf-8") as out:
+                out.write("seq\ttaxid\n")
+                for seq, original in db.execute("SELECT seq,original FROM fragments"):
+                    value = truth.get(seq, truth.get(original))
+                    if value is None:
+                        value = lookup_truth(original) or lookup_truth(seq)
+                    if value is not None:
+                        out.write(f"{seq}\t{value}\n")
+            # Membership is a durable output needed after raw reports are ingested.
+            provenance = annotation_dir / ".membership" / Path(sentinel).stem
+            provenance.mkdir(parents=True, exist_ok=True)
+            for index, path in enumerate(members):
+                shutil.copyfile(path, provenance / f"{index}.tsv")
+            for sample, path in sorted(split_files.items()):
+                if reports_dir is not None:
+                    dest = Path(reports_dir) / f"{sample}_{path.name}"
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, dest)
+                    Path(str(dest) + ".sample").write_text(sample + "\n", encoding="utf-8")
+                else:
+                    ingest_annotator(path, annotation_dir, scratch / f"{sample}.done", sample=sample,
+                                     truth_table=str(remapped) if truth else None)
+    Path(sentinel).parent.mkdir(parents=True, exist_ok=True)
+    Path(sentinel).write_text("ok\n", encoding="utf-8")
+
+
+def publish_membership_columns(annotation_dir):
+    """Keep reversible read/library identities in ordinary per-sample and CAT CSVs."""
+    from samovar.annotation_io import pool_membership
+
+    annotation_dir = Path(annotation_dir)
+    members = sorted((annotation_dir / ".membership").glob("*/*.tsv"))
+    if not members:
+        return
+    read_types = {}
+    config_path = annotation_dir.parent / ".log" / "configs" / "config_init.yaml"
+    if config_path.is_file() and annotation_dir.name == "initial_annotations":
+        import yaml
+        from samovar.config import load_reads_manifest
+
+        config = yaml.safe_load(config_path.read_text()) or {}
+        if config.get("reads_manifest"):
+            read_types = {(row["sample_id"], row["library_id"]): row["technology"].lower()
+                          for row in load_reads_manifest(config["reads_manifest"])}
+    with pool_membership(members, annotation_dir / ".tmp", repeated_tools=True) as db:
+        for path in sorted(annotation_dir.glob("*.csv")):
+            if path.name != "combined_annotation_table.csv" and not path.name.endswith(".annotation.csv"):
+                continue
+            with path.open(newline="", encoding="utf-8") as src:
+                reader = csv.DictReader(src)
+                if "seq" not in (reader.fieldnames or []):
+                    continue
+                columns = list(reader.fieldnames)
+                columns += [name for name in ("library_id", "read_id") if name not in columns]
+                target = annotation_dir / ".tmp" / (path.name + ".membership.tmp")
+                with target.open("w", newline="", encoding="utf-8") as dest:
+                    writer = csv.DictWriter(dest, fieldnames=columns, lineterminator="\n")
+                    writer.writeheader()
+                    for row in reader:
+                        member = db.execute("SELECT sample,library,original FROM fragments WHERE seq=?", (row["seq"],)).fetchone()
+                        if member:
+                            if row.get("sample") and row["sample"] != member[0]:
+                                raise ValueError(f"pooled sample identity changed for {row['seq']}")
+                            row.update(library_id=member[1], read_id=member[2])
+                            if (member[0], member[1]) in read_types:
+                                row["read_type"] = read_types[(member[0], member[1])]
+                        writer.writerow(row)
+            target.replace(path)
+
+
+@contextmanager
+def _routed_truth_table(annotation_dir, truth_table):
+    """External truth uses original IDs; pooled working copies use scoped IDs."""
+    members = sorted((Path(annotation_dir) / ".membership").glob("*/*.tsv"))
+    if not truth_table or not members:
+        yield truth_table
+        return
+    from samovar.annotation_io import pool_membership
+    from samovar.seqio import _truth_by_id
+
+    truth = _truth_by_id(truth_table)
+    from samovar.ground_truth import truth_lookup
+
+    lookup_truth = truth_lookup(truth.items())
+    scratch = Path(annotation_dir) / ".tmp"
+    with tempfile.TemporaryDirectory(prefix="truth_", dir=scratch) as folder:
+        target = Path(folder) / "truth.tsv"
+        with pool_membership(members, scratch, repeated_tools=True) as db, target.open("w") as out:
+            out.write("seq\ttaxid\n")
+            for seq, taxid in truth.items():
+                out.write(f"{seq}\t{taxid}\n")
+            for seq, original in db.execute("SELECT seq,original FROM fragments"):
+                if seq not in truth:
+                    value = truth.get(original) or lookup_truth(original) or lookup_truth(seq)
+                    if value:
+                        out.write(f"{seq}\t{value}\n")
+        yield str(target)
+
+
 def _restore_sample_csv(csv_path: Path, sample: str) -> None:
     """Ask the combiner to rebuild one sample CSV from the combined table."""
     binary = ensure_combine_binary()
@@ -431,10 +629,11 @@ def finalize_annotations(
     cmd = [str(binary), "--finalize", str(annotation_dir)]
     if not delete_parts:
         cmd.append("--keep-parts")
-    with _truth_table_for_cpp(truth_table) as table_path:
+    with _routed_truth_table(annotation_dir, truth_table) as routed, _truth_table_for_cpp(routed) as table_path:
         if table_path:
             cmd.extend(["--truth-table", table_path])
         subprocess.check_call(cmd)
+    publish_membership_columns(annotation_dir)
     return annotation_dir / "combined_annotation_table.csv"
 
 

@@ -632,6 +632,126 @@ def _unmarked_is_interleaved(path: Path, sample: str) -> bool:
     return count > 0 and (saw_one and saw_two or named)
 
 
+def _library_scope(sample, library):
+    """Injective scope for libraries whose names can contain our separators."""
+    from urllib.parse import quote
+
+    escape = lambda value: quote(str(value), safe="").replace("_", "%5F")
+    return f"{escape(sample)}__{escape(library)}"
+
+
+def validate_annotation_routing(routing):
+    if not isinstance(routing or {}, dict):
+        raise ValueError("routing must be a mapping of initial/regenerated stages")
+    for stage, tools in (routing or {}).items():
+        if stage not in {"initial", "regenerated"} or not isinstance(tools, dict):
+            raise ValueError("routing stages must be initial or regenerated tool mappings")
+        for name, route in tools.items():
+            if not isinstance(route, dict) or set(route) != {"pool"} or route["pool"] != "pool":
+                raise ValueError(f"routing {stage}/{name} requires pool: pool")
+
+
+def configure_pool_groups(config, groups):
+    """Derive the existing manifest pool column from explicit sample groups."""
+    if groups is None:
+        return
+    if not isinstance(groups, dict):
+        raise ValueError("pool_groups requires a mapping")
+    if not config.reads_rows:
+        if (Path(config.output_dir) / ".generate" / "generate.sh").is_file():
+            return  # Generation runs before setup_reads; validate its manifest then.
+        raise ValueError("pool_groups requires a reads manifest or a prepared generate")
+    assignments = {}
+    samples = {row["sample_id"] for row in config.reads_rows}
+    for pool, members in groups.items():
+        if not isinstance(members, list) or not members:
+            raise ValueError(f"pool {pool!r} requires a nonempty list of sample IDs")
+        for sample in map(str, members):
+            if sample not in samples or sample in assignments:
+                raise ValueError(f"unknown or repeated pool sample {sample!r}")
+            assignments[sample] = str(pool)
+    if set(assignments) != samples:
+        raise ValueError("mixed pooled and unpooled samples are not supported")
+    from samovar.config import write_reads_manifest
+
+    config.reads_rows = [{**row, "pool": assignments[row["sample_id"]]} for row in config.reads_rows]
+    target = Path(config.output_dir).resolve() / ".log" / "inputs" / "pooled_reads_manifest.tsv"
+    config.reads_manifest = write_reads_manifest(str(target), config.reads_rows)
+
+
+def validate_routing_resume(config):
+    """Never reinterpret an existing CAT using a different pooling selection."""
+    import yaml
+
+    root = Path(config.output_dir)
+    for stage, filename in (("initial", "config_init.yaml"), ("regenerated", "config_reannotate.yaml")):
+        previous = root / ".log" / "configs" / filename
+        if not previous.is_file():
+            continue
+        old = yaml.safe_load(previous.read_text()) or {}
+        changed = (old.get("routing") or {}) != (config.routing or {}).get(stage, {})
+        if stage == "initial" and "pool_groups" in old:
+            changed = changed or old["pool_groups"] != config.pool_groups
+        if changed and (any((root / f"{stage}_annotations").glob("*.csv")) or
+                        any((root / f"{stage}_reports").glob("*.ingested"))):
+            raise ValueError(f"{stage} routing changed after annotation; use a fresh run directory")
+
+
+def stage_pool_groups(manifest, output_dir, groups):
+    from types import SimpleNamespace
+    from samovar.config import load_reads_manifest, record_reads_manifest
+
+    config = SimpleNamespace(output_dir=output_dir, reads_rows=load_reads_manifest(manifest))
+    configure_pool_groups(config, groups)
+    record_reads_manifest(output_dir, config.reads_manifest, config.reads_rows)
+    return stage_manifest_rows(config.reads_rows, Path(output_dir) / "initial")
+
+
+def annotation_pool_rows(config, run):
+    """Plan compatible pooled inputs from the manifest and the QC working files."""
+    route = (config.get("routing") or {}).get(run["run_name"])
+    if route is None:
+        route = (config.get("routing") or {}).get(run["type"])
+    if route is None and run.get("output_level", "read") == "read" and run["type"] not in {"assembly", "assembly_profiling"}:
+        route = (config.get("routing") or {}).get("annotator")
+    if not route and (not config.get("routing") or run.get("output_level") == "profile"):
+        return []
+    if run.get("output_level") == "profile":
+        raise ValueError("native profiler depooling is not supported")
+    if route and run["type"] in {"assembly", "assembly_profiling"}:
+        raise ValueError("assembly pooling uses the manifest; read mapping must remain per sample")
+    from samovar.config import load_reads_manifest
+
+    if not config.get("reads_manifest"):
+        raise ValueError("pooled annotation requires a stage-specific reads manifest")
+    rows = load_reads_manifest(config["reads_manifest"])
+    if not rows or (route and any(not row.get(route["pool"]) for row in rows)):
+        raise ValueError("mixed pooled and unpooled reads cannot be routed")
+    grouped = {}
+    for row in rows:
+        if row.get("hybrid", "").lower() == "na":
+            continue
+        stem = _library_scope(row['sample_id'], row['library_id'])
+        mates = ("R1", "R2") if row["layout"] == "interleaved" else (row.get("mate") or "R1",)
+        for mate in mates:
+            path = find_fastq_mate(config["r1_dir"], stem, mate)
+            if path is None:
+                # Generated inputs may retain their original canonical names.
+                original = sample_name_from_r1(row["path"]) if mate == "R1" else _stem_before_r2(Path(row["path"]).name)
+                path = find_fastq_mate(config["r1_dir"], original, mate) if original else None
+            if path is None:
+                raise ValueError(f"QC working FASTQ is missing for {stem}/{mate}")
+            layout = "pe" if row["layout"] == "interleaved" else row["layout"]
+            pool = row[route["pool"]] if route else row["sample_id"]
+            key = (pool, row["technology"], layout, _manifest_role(row))
+            if run["type"] in {"assembly", "assembly_profiling"}:
+                key = (pool,)
+            grouped.setdefault(key, []).append({**row, "pool": pool, "path": str(path), "layout": layout, "mate": mate})
+    if not grouped:
+        raise ValueError("routing selected no input libraries")
+    return [grouped[key] for key in sorted(grouped)]
+
+
 def stage_manifest_rows(rows: Sequence[Mapping[str, str]], dest_dir: PathLike) -> List[Path]:
     """Stage manifest files by sample and library. The source name is not kept."""
     dest = as_path(dest_dir)
@@ -640,7 +760,7 @@ def stage_manifest_rows(rows: Sequence[Mapping[str, str]], dest_dir: PathLike) -
     for row in rows:
         src = Path(str(row["path"]))
         ext = ".fastq.gz" if src.name.endswith(".gz") else ".fastq"
-        stem = f"{row['sample_id']}__{row['library_id']}"
+        stem = _library_scope(row['sample_id'], row['library_id'])
         layout = str(row.get("layout") or "")
         if layout == "interleaved":
             staged = _link_staged_read(src, dest / f"{stem}{ext}")
@@ -1179,9 +1299,7 @@ def _pool_members(r1: Path, chosen: list) -> Optional[list]:
 
 
 def _pooled_fastq(sources: list, dest: Path, mate: str) -> str:
-    """Concatenate one mate. A single source keeps its path and read ids."""
-    if len(sources) == 1:
-        return sources[0]["path"]
+    """Concatenate one mate and retain membership even for a single source."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     membership = dest.with_name(dest.name + ".membership.tsv")
     with dest.open("w", encoding="utf-8") as out, membership.open("w", encoding="utf-8") as table:
@@ -1189,10 +1307,11 @@ def _pooled_fastq(sources: list, dest: Path, mate: str) -> str:
         for row in sources:
             sample = row.get("sample_id") or ""
             library = row.get("library_id") or ""
+            scope = _library_scope(sample, library)
             for header, seq, plus, qual in iter_fastq_records(row["path"]):
                 text = header[1:].rstrip("\n")
                 ident = text.split()[0]
-                pooled = f"{sample}__{library}__{ident}"
+                pooled = f"{scope}__{ident}"
                 out.write(f"@{pooled}{text[len(ident):]}\n")
                 out.write(seq)
                 out.write(plus)
@@ -1203,7 +1322,7 @@ def _pooled_fastq(sources: list, dest: Path, mate: str) -> str:
     return str(dest)
 
 
-def _assemble_pool(anchor: Path, rows: list):
+def _assemble_pool(anchor: Path, rows: list, *, folder=None):
     """One short pair and one long file for a single pool."""
     groups: dict = {}
     for row in rows:
@@ -1220,7 +1339,7 @@ def _assemble_pool(anchor: Path, rows: list):
     if not pool_id or pool_id in {".", ".."} or "/" in pool_id or "\\" in pool_id:
         raise ValueError(f"pool id {pool_id!r} must be a single path segment")
     run = anchor.parent.parent if anchor.parent.name == "initial" else anchor.parent
-    folder = run / ".pools" / pool_id
+    folder = Path(folder) if folder is not None else run / ".pools" / pool_id
 
     def mates(key):
         if key is None:
@@ -1472,6 +1591,7 @@ def _truth_by_id(path: Optional[PathLike]) -> dict:
 
     found = {}
     for seq, tax in iter_truth_pairs(path):
+        seq = strip_mate_suffix(seq)
         if seq in found and found[seq] != tax:
             raise ValueError(f"ambiguous truth for read id {seq}")
         found[seq] = tax
