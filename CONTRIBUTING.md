@@ -9,6 +9,7 @@ Keep changes modular, testable, and consistent with the existing pipeline archit
 Read [CONSTITUTION.md](CONSTITUTION.md) for the target pipeline behaviour,
 data and model boundaries. It distinguishes agreed requirements from
 capabilities that are already implemented; complete the relevant contract
+
 design gates before declaring its implementation complete.
 
 ## 1. Contracts and modularity
@@ -139,10 +140,24 @@ Prefer extending the existing architecture over introducing special cases for a 
 ## 8. Distributable agent skills
 
 New user-facing SAMOVAR skills live in `Agents/`, not the local `.agents/`
-maintenance harness. Follow [the portable layout rule](Agents/rules/agents-portable-layout.md)
+maintenance harness. The latter is optional local tooling and is not part of
+the public checkout; contributors follow this guide and the tracked files
+linked below. Follow [the portable layout rule](Agents/rules/agents-portable-layout.md)
 and [skill/hook validation rule](Agents/rules/create-new-skill-testing.md) when
 changing that bundle. Every rule is conditional on its stated SAMOVAR task;
 skills ship the rules they reference. IDE discovery belongs in the common
 `skills_install.sh` installer, and real skill runs must be recorded separately
 from installer tests. See [Agents/README.md](Agents/README.md) for the publishing
 boundary and work remaining in the Skills epic.
+
+## 9. Commits, releases and changelog
+
+Use a concise commit subject with a conventional prefix such as `fix:`,
+`feat:`, `docs:` or `test:`. Describe the user-visible effect and validation
+in the pull request. 
+Consolidate version changes into one version bump for a pull request or
+release. Local task workflows may temporarily increment the patch version per
+task; reconcile those increments before release. Before merging a release
+branch into `main`, run the Full integration workflow on the release candidate
+and resolve failures. Move the changelog entries to the release version and tag
+the merge with that version.

@@ -33,6 +33,9 @@ build/lib/
 build/bdist.*/
 build/temp.*/
 build/scripts-*/
+/bin/samovar_combine_annotations
+/bin/samovar_kmer
+/bin/samovar_spearman
 project/
 # Install / tool sidecars (not home — live next to the repo when needed)
 .cache/
@@ -102,3 +105,5 @@ contex.ignore
 build/.config_path.lock
 TASK_ALIGNMENT.md
 IMPLEMENTATION_PLAN.md
+CHANGELOG.md
+DESIGN_GATES.md

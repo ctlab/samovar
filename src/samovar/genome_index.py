@@ -461,15 +461,13 @@ def stage_into_dir(src: PathLike, dest_dir: PathLike) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     acc = accession_from_fasta(src_path)
     if _gzip_magic(src_path):
-        target = dest / processed_filename(acc)
-        try:
-            same = src_path.resolve() == target.resolve()
-        except OSError:
-            same = str(src_path) == str(target)
-        if same:
-            return target
-        publish_genome_file(src_path, target)
-        return target
+        from samovar.genome_cache import place_genome
+
+        name = processed_filename(acc)
+        target = dest / name
+        if target.exists() and not os.path.samefile(src_path, target):
+            raise FileExistsError(f"Genome view already contains a different reference: {target}")
+        return place_genome(src_path, dest, acc, dest_name=name)
     suffixes = list(src_path.suffixes)
     if suffixes and suffixes[-1].lower() == ".gz":
         suffixes = suffixes[:-1]

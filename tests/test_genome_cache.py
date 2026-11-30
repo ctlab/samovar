@@ -57,3 +57,25 @@ def test_run_genome_view_keeps_an_old_directory_and_does_not_create_one(tmp_path
     blank = tmp_path / "blank"
     (blank / "genomes").mkdir(parents=True)
     assert run_genome_view(blank) == blank / ".genomes"
+
+
+def test_compressed_run_view_points_to_shared_genome(tmp_path):
+    import gzip
+    import pytest
+    from samovar.genome_index import stage_into_dir
+
+    source = tmp_path / 'shared' / '562.fa.gz'
+    source.parent.mkdir()
+    with gzip.open(source, 'wt') as stream:
+        stream.write('>562\nACGT\n')
+    result = stage_into_dir(source, tmp_path / 'run' / '.genomes')
+    assert result.is_symlink()
+    assert result.resolve() == source.resolve()
+    with gzip.open(result, 'rt') as stream:
+        assert stream.read() == '>562\nACGT\n'
+    other = tmp_path / 'other' / source.name
+    other.parent.mkdir()
+    with gzip.open(other, 'wt') as stream:
+        stream.write('>562\nTGCA\n')
+    with pytest.raises(FileExistsError, match='different reference'):
+        stage_into_dir(other, result.parent)

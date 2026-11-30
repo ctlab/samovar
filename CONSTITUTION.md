@@ -3,7 +3,7 @@
 Status: agreed target behaviour. This document records the agreed
 behaviour of SAMOVAR; it is not a statement that every capability below is
 already implemented. Implementation design gates and acceptance evidence are
-tracked in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
+tracked in [DESIGN_GATES.md](DESIGN_GATES.md).
 
 ## 1. Contract-driven pipeline
 
@@ -331,7 +331,7 @@ contract still holds on the current checkout.
 Product decisions above include the owner's append/resume, conflicting
 template, explicit training-group assignment and FMA ownership clarifications.
 Implementation design gates, rather than unspecified product defaults, are
-tracked in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md): versioned manifest
+tracked in [DESIGN_GATES.md](DESIGN_GATES.md): versioned manifest
 fields and tool metadata, mode-specific provenance, resampling solver/model
 capabilities, ANI method/thresholds, and the chain model's estimation protocol.
 These gates must be completed before the respective implementation is closed.

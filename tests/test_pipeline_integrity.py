@@ -227,3 +227,41 @@ def test_integrity_unknown_ground_truth_stripped_genomes(tmp_path):
     df = pd.read_csv(table)
     filled = _true_tokens(df["true"])
     assert (filled == "").all(), f"expected unknown true, got {sorted(set(filled))}"
+
+
+def test_resampling_prepare_exec_reads_real_combined_tables(tmp_path):
+    import json
+
+    root = repo_root()
+    env = _env(root)
+    out = tmp_path / 'resampling'
+    initial = out / 'initial_annotations'
+    regen = out / 'regenerated_annotations'
+    initial.mkdir(parents=True)
+    regen.mkdir()
+    reads = out / 'initial'
+    reads.mkdir()
+    (reads / 'sample.fastq').write_text('@r1\nACGT\n+\nIIII\n')
+    pd.DataFrame({'seq': ['a', 'b', 'c', 'd'], 'sample': ['sample'] * 4,
+                  'taxID_dummy_0': [562, 562, 9606, 9606], 'length': [4] * 4}).to_csv(
+                      initial / 'combined_annotation_table.csv', index=False)
+    pd.DataFrame({'seq': [f'r{i}' for i in range(20)], 'sample': ['regenerated'] * 20,
+                  'taxID_dummy': [562, 9606] * 10, 'true': [562, 9606] * 10,
+                  'length': [4] * 20}).to_csv(regen / 'combined_annotation_table.csv', index=False)
+    config = tmp_path / 'resampling.yaml'
+    config.write_text('tool: builtin\nmode: separate\ncolumns: [taxID_dummy_0]\n'
+                      'groups:\n  - {name: all, samples: [sample], dataset: regenerated, size: 20}\n')
+    samovar = str(root / 'bin' / 'samovar')
+    _run([samovar, 'prepare', '--input_dir', str(reads), '--output_dir', str(out),
+          '--dummy', 'dummy', '--autoimport', '0', '--no-feature-importance',
+          '--no-multiqc', '--scoring', 'none', '--no-gpu', '--reprofiler', 'rfc2',
+          '--resampling-config', str(config), '--startpoint', 'reprofile', '--endpoint', 'reprofile'], root, env)
+    _run([samovar, 'exec', '--output_dir', str(out)], root, env)
+    result = out / 'reprofiled_annotations'
+    table = pd.read_csv(result / 'resampled_training_table.csv')
+    assert len(table) == 20 and table['draw_id'].is_unique
+    assert set(table['true']) == {562, 9606}
+    report = json.loads((result / 'resampling.json').read_text())
+    assert report['columns'] == ['taxid_dummy']
+    assert (result / 'trained_model_all.joblib').is_file()
+    assert list(result.glob('*reprofiled*.csv'))
