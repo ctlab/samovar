@@ -4,7 +4,7 @@ import json
 import pandas as pd
 import pytest
 
-from samovar.resample import apply_resampling, resample_cat
+from samovar.resample import apply_resampling, group_distributions, resample_cat
 
 
 def _cats():
@@ -57,6 +57,25 @@ def test_indexed_and_plain_tax_columns_match():
     assert int(row["taxid_kraken2"]) == 562
     assert int(row["taxid_kaiju"]) == 4932
     assert set(result["columns"]) == {"taxid_kraken2", "taxid_kaiju", "feat_kraken2_0_length"}
+
+
+def test_group_distributions_accepts_regenerated_tax_column_names():
+    initial = {
+        "A_full": pd.DataFrame({
+            "taxID_kraken2_0": [562, 562],
+            "taxID_kaiju_1": [562, 4932],
+        }),
+        "B_full": pd.DataFrame({
+            "taxID_kraken2_0": [9606],
+            "taxID_kaiju_1": [4932],
+        }),
+    }
+    groups = [{"name": "all", "samples": ["A_full"]}]
+    short = group_distributions(initial, groups, ["taxID_kraken2", "taxID_kaiju"])
+    indexed = group_distributions(initial, groups, ["taxID_kraken2_0", "taxID_kaiju_1"])
+    assert short == indexed
+    assert short["all"]["taxid_kraken2"] == {"562": 1.0}
+    assert short["all"]["taxid_kaiju"] == {"562": 0.5, "4932": 0.5}
 
 
 def test_prepare_accepts_either_tax_column_name_when_tables_exist(tmp_path):

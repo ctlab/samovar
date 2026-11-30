@@ -401,7 +401,8 @@ def group_distributions(initial, groups, columns) -> Dict[str, Dict[str, Dict[st
     frame = initial if isinstance(initial, pd.DataFrame) else _initial_frame(initial)
     if "sample" not in frame.columns:
         raise ValueError("initial CAT needs a sample column")
-    selected = [str(column) for column in columns]
+    selected = _canonical_columns(columns)
+    frame = standardize_frames(frame)[0]
     forbidden = [column for column in selected if column.strip().lower() in _FORBIDDEN_MATCH]
     if forbidden:
         raise ValueError("resampling matching cannot use " + ", ".join(forbidden))
@@ -417,7 +418,8 @@ def group_distributions(initial, groups, columns) -> Dict[str, Dict[str, Dict[st
         rows = frame[frame["sample"].astype(str).isin(samples)]
         column_dist: Dict[str, Dict[str, float]] = {}
         for column in selected:
-            counts = rows[column].astype(str).value_counts(dropna=False)
+            values = _tokens(rows[column], column) if _is_taxid_column(column) else rows[column].astype(str)
+            counts = values.value_counts(dropna=False)
             total = float(counts.sum()) or 1.0
             column_dist[column] = {
                 str(value): float(counts[value]) / total for value in counts.index
