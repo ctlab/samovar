@@ -421,6 +421,23 @@ def _annotation_dir_for_reports(output_dir: str, config: Optional[Dict] = None) 
     return ""
 
 
+def kaiju_batch_groups(samples, run_name: str, output_dir: str, annotation_dir: str = ""):
+    """Split a cohort into samples kaiju-multi must not own, and the rest.
+
+    A sample already ingested, or with a non-empty output, is not an output of
+    the shared job. One metadata failure there would delete every sentinel.
+    """
+    settled = []
+    pending = []
+    for sample in samples:
+        out_path = os.path.join(output_dir, f"{sample}_{run_name}.kaiju.out")
+        if _kaiju_output_settled(annotation_dir, sample, out_path):
+            settled.append(sample)
+        else:
+            pending.append(sample)
+    return settled, pending
+
+
 def _kaiju_output_settled(annotation_dir: str, sample: str, out_path: str) -> bool:
     """Skip kaiju-multi when this sample is already ingested or its output is kept."""
     if annotation_dir:

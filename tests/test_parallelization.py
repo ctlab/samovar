@@ -149,6 +149,25 @@ def test_kaiju_batch_skips_ingested_and_nonempty_outputs(tmp_path):
     assert script.count("kaiju-multi") == 1
 
 
+def test_kaiju_batch_groups_leave_committed_samples_out_of_the_shared_job(tmp_path):
+    from samovar.annotators_wrapper import kaiju_batch_groups
+
+    reports = tmp_path / "initial_reports"
+    ann = tmp_path / "initial_annotations"
+    reports.mkdir()
+    ann.mkdir()
+    (reports / "S017_kaiju-refseq.kaiju.out").write_text("C\tr1\t562\n", encoding="utf-8")
+    (ann / "S010.annotation.csv.tools").write_text(
+        "S010_kaiju-refseq.kaiju.out\tkaiju\t1\t0\t562\t\n",
+        encoding="utf-8",
+    )
+    settled, pending = kaiju_batch_groups(
+        ["S003", "S010", "S017"], "kaiju-refseq", str(reports), str(ann)
+    )
+    assert settled == ["S010", "S017"]
+    assert pending == ["S003"]
+
+
 def test_kaiju_multi_script_is_one_process():
     script = kaiju_multi_script(
         binary="kaiju-multi",

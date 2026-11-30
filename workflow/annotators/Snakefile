@@ -2,7 +2,7 @@ import os
 import shlex
 import re
 
-from samovar.annotators_wrapper import get_annotator_instance, use_kaiju_multi
+from samovar.annotators_wrapper import get_annotator_instance, kaiju_batch_groups, use_kaiju_multi
 from samovar.memory import annotator_job_threads, annotator_mem_mb, index_reserve_mb
 from samovar.tool_spec import annotator_priority, memory_tool_name
 from samovar.combine_tables import ambiguous_sample_run_stems
@@ -497,84 +497,116 @@ if not BATCH_KAIJU:
 
 if BATCH_KAIJU:
     for _kaiju_run in KAIJU_RUNS:
-        _kaiju_db = ANNOTATORS[_kaiju_run]._database_and_nodes()[0]
-        _kaiju_mem = annotator_mem_mb(
-            "kaiju",
-            THREADS.get(_kaiju_run, 1),
-            MACHINE_CORES,
-            MEM_LIMIT,
-            db_path=_kaiju_db,
-        )
-        _kaiju_threads = annotator_job_threads(
-            "kaiju",
-            MACHINE_CORES,
-            _kaiju_mem,
-            MEM_LIMIT,
-            index_known=index_reserve_mb("kaiju", _kaiju_db) is not None,
-        )
-        rule:
-            name:
-                f"kaiju_multi_{_kaiju_run}"
-            output:
-                expand(
-                    marker_output("kaiju.out").replace("{run_name}", _kaiju_run),
-                    sample=SAMPLES,
-                )
-            threads:
-                _kaiju_threads
-            resources:
-                mem_mb=_kaiju_mem,
-            priority: annotator_priority("kaiju")
-            log:
-                f"{config['output_dir']}/logs/{_kaiju_run}.kaiju-multi.log"
-            benchmark:
-                f"{config['output_dir']}/runtime/batches/{_kaiju_run}.kaiju.tsv"
-            params:
-                cmd = lambda wildcards, output, run_name=_kaiju_run: ANNOTATORS[run_name].batch_shell(
-                    SAMPLES, config["r1_dir"], config["r2_dir"], config["output_dir"]
-                ),
-                ingest = "\n".join(
-                    ingest_shell(
-                        type("W", (), {"sample": sample, "run_name": _kaiju_run})(),
+        if INCREMENTAL:
+            _settled, _pending = kaiju_batch_groups(
+                SAMPLES, _kaiju_run, config["output_dir"], ANN_DIR
+            )
+        else:
+            _settled, _pending = [], list(SAMPLES)
+        _marker = marker_output("kaiju.out").replace("{run_name}", _kaiju_run)
+        if _pending:
+            _kaiju_db = ANNOTATORS[_kaiju_run]._database_and_nodes()[0]
+            _kaiju_mem = annotator_mem_mb(
+                "kaiju",
+                THREADS.get(_kaiju_run, 1),
+                MACHINE_CORES,
+                MEM_LIMIT,
+                db_path=_kaiju_db,
+            )
+            _kaiju_threads = annotator_job_threads(
+                "kaiju",
+                MACHINE_CORES,
+                _kaiju_mem,
+                MEM_LIMIT,
+                index_known=index_reserve_mb("kaiju", _kaiju_db) is not None,
+            )
+            _pending_samples = list(_pending)
+            rule:
+                name:
+                    f"kaiju_multi_{_kaiju_run}"
+                output:
+                    expand(_marker, sample=_pending_samples)
+                threads:
+                    _kaiju_threads
+                resources:
+                    mem_mb=_kaiju_mem,
+                priority: annotator_priority("kaiju")
+                log:
+                    f"{config['output_dir']}/logs/{_kaiju_run}.kaiju-multi.log"
+                benchmark:
+                    f"{config['output_dir']}/runtime/batches/{_kaiju_run}.kaiju.tsv"
+                params:
+                    cmd = lambda wildcards, output, run_name=_kaiju_run, pending=_pending_samples: ANNOTATORS[run_name].batch_shell(
+                        pending, config["r1_dir"], config["r2_dir"], config["output_dir"]
+                    ),
+                    ingest = "\n".join(
+                        ingest_shell(
+                            type("W", (), {"sample": sample, "run_name": _kaiju_run})(),
+                            "kaiju.out",
+                        )
+                        for sample in _pending_samples
+                    )
+                shell:
+                    """
+                    mkdir -p "$(dirname {log:q})"
+                    {params.cmd} 2> {log:q}
+                    {params.ingest}
+                    """
+
+            _pending_runtime = [
+                f"{config['output_dir']}/runtime/samples/{_kaiju_run}/kaiju/{sample}.tsv"
+                for sample in _pending_samples
+            ]
+            rule:
+                name:
+                    f"kaiju_runtime_{_kaiju_run}"
+                input:
+                    expand(_marker, sample=_pending_samples)
+                output:
+                    _pending_runtime
+                threads:
+                    1
+                resources:
+                    mem_mb=128
+                params:
+                    bench = f"{config['output_dir']}/runtime/batches/{_kaiju_run}.kaiju.tsv"
+                run:
+                    from pathlib import Path
+
+                    from samovar.runtime import publish_shared_benchmark
+
+                    publish_shared_benchmark(Path(params.bench), [Path(path) for path in output])
+
+        if _settled:
+            _settled_samples = list(_settled)
+            rule:
+                name:
+                    f"kaiju_kept_{_kaiju_run}"
+                output:
+                    _marker
+                wildcard_constraints:
+                    sample="|".join(re.escape(sample) for sample in _settled_samples)
+                threads:
+                    1
+                resources:
+                    mem_mb=256
+                benchmark:
+                    f"{config['output_dir']}/runtime/samples/{_kaiju_run}/kaiju/{{sample}}.tsv"
+                params:
+                    ingest = lambda wildcards, run_name=_kaiju_run: ingest_shell(
+                        type("W", (), {"sample": wildcards.sample, "run_name": run_name})(),
                         "kaiju.out",
                     )
-                    for sample in SAMPLES
-                )
-            shell:
-                """
-                mkdir -p "$(dirname {log:q})"
-                {params.cmd} 2> {log:q}
-                {params.ingest}
-                """
+                shell:
+                    """
+                    {params.ingest}
+                    """
 
         _kaiju_samples = [
             f"{config['output_dir']}/runtime/samples/{_kaiju_run}/kaiju/{sample}.tsv"
             for sample in SAMPLES
         ]
         KAIJU_RUNTIME.extend(_kaiju_samples)
-
-        rule:
-            name:
-                f"kaiju_runtime_{_kaiju_run}"
-            input:
-                expand(
-                    marker_output("kaiju.out").replace("{run_name}", _kaiju_run),
-                    sample=SAMPLES,
-                )
-            output:
-                _kaiju_samples
-            threads:
-                1
-            resources:
-                mem_mb=128
-            params:
-                bench = f"{config['output_dir']}/runtime/batches/{_kaiju_run}.kaiju.tsv"
-            run:
-                from pathlib import Path
-
-                from samovar.runtime import publish_shared_benchmark
-
-                publish_shared_benchmark(Path(params.bench), [Path(path) for path in output])
 
 rule metaphlan4:
     input:
