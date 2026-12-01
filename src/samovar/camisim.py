@@ -146,7 +146,8 @@ def tag_read_id(header_or_id: str, read_type: str, taxid: str = "") -> str:
         if not str(taxid).isdigit() or int(taxid) <= 0:
             raise ValueError(f"Expected a positive numeric taxid, got {taxid!r}")
         if re.search(r"taxid:[^|\s]*", rid, re.IGNORECASE):
-            rid = re.sub(r"taxid:[^|\s]*", f"taxid:{taxid}", rid, flags=re.IGNORECASE)
+            # ISS appends a unique read index directly after the numeric taxid.
+            rid = re.sub(r"taxid:(?:[0-9]+|[^|\s]*)", f"taxid:{taxid}", rid, flags=re.IGNORECASE)
         else:
             rid = f"{rid}|taxid:{taxid}"
     token = str(read_type or "").strip().lower()

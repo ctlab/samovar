@@ -507,6 +507,60 @@ def test_pool_groups_validate_samples_and_defer_generation(tmp_path):
     ann.mkdir()
     (ann / 'combined_annotation_table.csv').write_text('seq,sample\n')
     validate_routing_resume(cfg)
+    regenerated = tmp_path / 'regenerated_annotations'
+    regenerated.mkdir()
+    (regenerated / 'combined_annotation_table.csv').write_text('seq,sample\n')
+    (saved.parent / 'config_reannotate.yaml').write_text(yaml.safe_dump({'routing': cfg.routing['initial']}))
+    validate_routing_resume(cfg)  # Regenerated routing inherits the initial selection.
+    cfg.routing['regenerated'] = {}
+    with pytest.raises(ValueError, match='regenerated routing changed'):
+        validate_routing_resume(cfg)
     cfg.routing = {}
     with pytest.raises(ValueError, match='routing changed'):
         validate_routing_resume(cfg)
+
+
+@pytest.mark.mandatory
+@pytest.mark.parametrize('with_ont', [False, True])
+def test_linked_assembly_builds_once_and_maps_original_libraries(tmp_path, with_ont):
+    import pandas as pd
+    from samovar.config import write_reads_manifest
+    from samovar.seqio import annotation_pool_rows
+    from samovar.annotators_wrapper import run_pooled_annotation
+    from samovar.combine_tables import finalize_annotations
+
+    tmp_path = tmp_path / 'linked run'
+    tmp_path.mkdir()
+    working = tmp_path / 'working'
+    rows = []
+    for sample in ('s1', 's2'):
+        for mate in ('R1', 'R2'):
+            path = _record(working / f'{sample}__lib_{mate}.fastq', 'same|taxid:562|', 'ACGT')
+            rows.append(_row(path, sample_id=sample, layout='pe', mate=mate, pool='p'))
+        if with_ont:
+            path = _record(working / f'{sample}__ont.fastq', 'same|taxid:562|', 'ACGTACGT')
+            rows.append(_row(path, sample_id=sample, library_id='ont', technology='ont', pool='p'))
+    manifest = write_reads_manifest(tmp_path / 'reads_manifest.tsv', rows)
+    cfg = {'reads_manifest': manifest, 'r1_dir': str(working),
+           'routing': {'assembly': {'pool': 'pool'}},
+           'annotation_dir': str(tmp_path / 'initial_annotations'),
+           'output_dir': str(tmp_path / 'reports')}
+    run = {'run_name': 'linked', 'type': 'assembly', 'threads': 1,
+           'extra': '--assembler identity --gene-caller identity --binner identity '
+                    '--binner-qc identity --binner-combine identity --mag-taxonomy identity '
+                    '--aligner identity --mag-quantifier identity'}
+    groups = annotation_pool_rows(cfg, run)
+    assert len(groups) == 1
+    run_pooled_annotation(run, cfg, groups, tmp_path/'reports/linked.routed.ingested', tmp_path/'linked.log')
+    finalize_annotations(cfg['annotation_dir'])
+    cat = pd.read_csv(Path(cfg['annotation_dir'])/'combined_annotation_table.csv')
+    assert len(cat) == cat.seq.nunique() == (4 if with_ont else 2)
+    assert set(cat['sample']) == {'s1', 's2'}
+    builds = list((tmp_path/'reports/pools').glob('*/*/*/contigs.fa'))
+    assert len(builds) == 1
+    assert builds[0].read_text().splitlines()[1] == 'ACGTACGT'
+    mappings = list(builds[0].parent.glob('mapping/*/reads_to_mag.bam'))
+    assert len(mappings) == (4 if with_ont else 2)
+    for mapping in mappings:
+        sample = mapping.parent.name.split('__')[0]
+        assert all(line.startswith(sample+'__') for line in mapping.read_text().splitlines() if not line.startswith('@'))

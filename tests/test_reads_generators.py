@@ -338,3 +338,72 @@ def test_regeneration_simulator_failure_does_not_fall_back_to_iss(tmp_path, monk
             {"562": str(genome)}, str(tmp_path / "regenerated"),
             annotator_cols={"kaiju": "N_kaiju"}, reads_generator="nanosim",
         )
+
+
+@pytest.mark.parametrize('source', ['fake', 'fake_1'])
+@pytest.mark.parametrize('mass', [0, 100])
+def test_regeneration_templates_preserve_libraries_and_actual_truth(tmp_path, monkeypatch, source, mass):
+    import json
+    import pandas as pd
+    from samovar.reads_generators import CustomReadsGenerator, simulate_from_sample_tables
+    from samovar.config import load_reads_manifest
+    from samovar.seqio import iter_fastq_records
+
+    seeds = []
+    def generate(self, metadata, job):
+        table = pd.read_csv(job['abundance_table'])
+        output = Path(job['output_dir'])
+        output.mkdir(parents=True, exist_ok=True)
+        seeds.append(job['seed'])
+        for column in [col for col in table if col.startswith('N_')]:
+            sample = column[2:]
+            for mate in (1,2):
+                (output/f'{sample}_{job["annotator_name"]}_R{mate}.fastq').write_text(''.join(
+                    f'@taxid:999_{i}_0/{mate}\nACGT\n+\nIIII\n' for i in range(int(table[column].sum()))))
+    monkeypatch.setattr(CustomReadsGenerator, 'generate', generate)
+    reference = tmp_path/'4932.fa'
+    reference.write_text('>reference|taxid:4932|\nACGTACGT\n')
+    config = {'regeneration_mode': 'concat_weighted', 'N_reads': 8,
+              'source_tools': [{'run_name': 'original', 'type': 'fake', 'db_path': '/db/reference'}],
+              'regeneration': {'template': {'libraries': [
+                  {'library_id': 'short','technology':'illumina','layout':'pe','reads_generator':'fake'},
+                  {'library_id': 'long','technology':'ont','layout':'se','reads_generator':'fake'}]},
+                  'library_weights': {'short':3,'long':1}}}
+    table = pd.DataFrame({'taxid':['999'], 'N_'+source:[mass]})
+    output = tmp_path/'regenerated'
+    def run():
+        simulate_from_sample_tables({'community':table}, {'999':str(reference)}, str(output),
+                                    annotator_cols={source:'N_'+source}, seed=42, config=config)
+    run()
+    rows = load_reads_manifest(str(output/'reads_manifest.tsv'))
+    assert len(rows) == 3
+    assert len({row['sample_id'] for row in rows}) == 1
+    assert {row['layout'] for row in rows} == {'se','pe'}
+    assert len({row['pool'] for row in rows}) == 1
+    for row in rows:
+        reads = list(iter_fastq_records(row['path']))
+        assert len(reads) == ((6 if row['library_id']=='short' else 2) if mass else 0)
+        assert len({read[0] for read in reads}) == len(reads)
+        assert all(extract_true_taxid(read[0])=='4932' and 'requested:999' in read[0] for read in reads)
+    plan = json.loads((output/'.regeneration.json').read_text())
+    assert plan['references']['999']['actual_taxid'] == '4932'
+    assert plan['communities'][0]['source_tool'] == source
+    assert plan['communities'][0]['requested_abundance'] == ({'999':100} if mass else {})
+    assert sum(lib['realized_fragments'] for lib in plan['communities'][0]['libraries']) == (8 if mass else 0)
+    assert plan['communities'][0]['lineage']['kind'] == 'global'
+    before = {row['path']:Path(row['path']).read_bytes() for row in rows}
+    run()
+    assert plan == json.loads((output/'.regeneration.json').read_text())
+    assert all(Path(path).read_bytes()==text for path,text in before.items())
+    assert seeds[:2] == seeds[2:] and seeds[0] != seeds[1]
+
+
+def test_abundance_loader_keeps_communities_from_all_source_tools(tmp_path):
+    import pandas as pd
+    from samovar.table2iss import _sample_tables_from_abundance_dir
+    pd.DataFrame({'taxid':[562], 'N_a':[3]}).to_csv(tmp_path/'tool_1.csv',index=False)
+    pd.DataFrame({'taxid':[4932], 'N_b':[7]}).to_csv(tmp_path/'tool_2.csv',index=False)
+    tables = _sample_tables_from_abundance_dir(str(tmp_path))
+    assert set(tables)=={'a','b'}
+    assert list(tables['a'].columns)==['taxid','N_tool_1']
+    assert list(tables['b'].columns)==['taxid','N_tool_2']

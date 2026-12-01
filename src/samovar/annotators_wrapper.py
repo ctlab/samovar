@@ -1004,6 +1004,8 @@ class AssemblyAnnotator(BaseAnnotator):
             os.path.basename(out_file).replace(".out", ""),
         )
         extra = self.extra or ""
+        if getattr(self, "mapping_manifest", ""):
+            extra += " --mapping-manifest " + shlex.quote(self.mapping_manifest)
         cmd = self.cmd or self.default_cmd
         # Prepare stores the bare name (`assembly_profiling`). That is not a
         # PATH binary; the implementation is this module.
@@ -1213,7 +1215,7 @@ def run_pooled_annotation(run_config, config, groups, sentinel, log_path, *, env
     import subprocess
     import tempfile
     from itertools import zip_longest
-    from samovar.seqio import _pooled_fastq, _assemble_pool, _manifest_role, _LONG_ROLES, iter_fastq_records, fastq_record_id
+    from samovar.seqio import _pooled_fastq, iter_fastq_records, fastq_record_id
     from samovar.annotation_io import pool_membership
     from samovar.combine_tables import ingest_pooled_annotators
 
@@ -1241,12 +1243,8 @@ def run_pooled_annotation(run_config, config, groups, sentinel, log_path, *, env
             folder = workspace / str(index)
             library_rows = []
             if isinstance(ann, AssemblyAnnotator):
-                short, mate, long, _ = _assemble_pool(Path(rows[0]["path"]), rows, folder=folder)
-                for path, label, is_long in ((short, "R1", False), (mate, "R2", False), (long, "", True)):
-                    if path:
-                        template = next(row for row in rows if (_manifest_role(row) in _LONG_ROLES) == is_long)
-                        library_rows.append({**template, "path": path, "mate": label, "library_id": "long" if is_long else "short"})
-                r1, r2 = short or long, mate
+                from samovar.seqio import assembly_pool_inputs
+                r1, r2, library_rows = assembly_pool_inputs(rows, folder)
             else:
                 r1 = _pooled_fastq(left, folder / "reads_R1.fastq", "R1")
                 r2 = _pooled_fastq(right, folder / "reads_R2.fastq", "R2") if right else ""
@@ -1266,6 +1264,23 @@ def run_pooled_annotation(run_config, config, groups, sentinel, log_path, *, env
                 report_folder.mkdir(parents=True, exist_ok=True)
             expected = ann.get_expected_outputs(rows[0]["sample_id"] if isinstance(ann, AssemblyAnnotator) else "pool",
                                                 str(report_folder if isinstance(ann, AssemblyAnnotator) else folder))
+            if isinstance(ann, AssemblyAnnotator):
+                from samovar.seqio import _library_scope
+
+                mapping_rows = []
+                mapping_libraries = {}
+                for row in rows:
+                    library = folder / "mapping" / _library_scope(row["sample_id"], row["library_id"])
+                    path = _pooled_fastq([row], library / f"reads_{row['mate']}.fastq", row["mate"])
+                    mapped = {**row, "path": path, "pool": ""}
+                    mapping_rows.append(mapped)
+                    mapping_libraries.setdefault(library, []).append(mapped)
+                for library, library_members in mapping_libraries.items():
+                    write_reads_manifest(str(library / "reads_manifest.tsv"), library_members)
+                mapping_manifest = folder / "mapping_libraries.tsv"
+                write_reads_manifest(str(mapping_manifest), mapping_rows)
+                # Assembly sees the pool; mapping receives each original library.
+                ann.mapping_manifest = str(mapping_manifest)
             command = environment + ann.get_snakemake_shell_cmd(r1, r2, expected)
             Path(log_path).parent.mkdir(parents=True, exist_ok=True)
             with Path(log_path).open("a", encoding="utf-8") as log:

@@ -689,7 +689,9 @@ def validate_routing_resume(config):
         if not previous.is_file():
             continue
         old = yaml.safe_load(previous.read_text()) or {}
-        changed = (old.get("routing") or {}) != (config.routing or {}).get(stage, {})
+        routing = config.routing or {}
+        selected = routing.get(stage, routing.get('initial', {}) if stage == 'regenerated' else {})
+        changed = (old.get("routing") or {}) != selected
         if stage == "initial" and "pool_groups" in old:
             changed = changed or old["pool_groups"] != config.pool_groups
         if changed and (any((root / f"{stage}_annotations").glob("*.csv")) or
@@ -714,12 +716,11 @@ def annotation_pool_rows(config, run):
         route = (config.get("routing") or {}).get(run["type"])
     if route is None and run.get("output_level", "read") == "read" and run["type"] not in {"assembly", "assembly_profiling"}:
         route = (config.get("routing") or {}).get("annotator")
-    if not route and (not config.get("routing") or run.get("output_level") == "profile"):
+    manifest_annotations = bool(config.get('manifest_annotations') and Path(config.get('reads_manifest') or '').is_file())
+    if not route and ((not config.get("routing") and not manifest_annotations) or run.get("output_level") == "profile"):
         return []
     if run.get("output_level") == "profile":
         raise ValueError("native profiler depooling is not supported")
-    if route and run["type"] in {"assembly", "assembly_profiling"}:
-        raise ValueError("assembly pooling uses the manifest; read mapping must remain per sample")
     from samovar.config import load_reads_manifest
 
     if not config.get("reads_manifest"):
@@ -1020,6 +1021,8 @@ def drop_r2_if_source_single_end(output_dir: PathLike) -> List[Path]:
     count is the pair count the abundance table already uses.
     """
     dest = as_path(output_dir)
+    if (dest / 'reads_manifest.tsv').is_file():
+        return []  # The versioned per-library layout is authoritative.
     if not dest.is_dir():
         return []
     root = dest.resolve().parent
@@ -1370,6 +1373,22 @@ def _assemble_pool(anchor: Path, rows: list, *, folder=None):
     short_r1, short_r2 = mates(shorts[0] if shorts else None)
     ont, _long_r2 = mates(longs[0] if longs else None)
     return short_r1, short_r2, ont, True
+
+
+def assembly_pool_inputs(rows, folder):
+    """Stage compatible pooled assembly inputs, retaining native library roles."""
+    from samovar.config import write_reads_manifest
+
+    short, mate, long, _ = _assemble_pool(Path(rows[0]["path"]), rows, folder=folder)
+    library_rows = []
+    for path, label, is_long in ((short, "R1", False), (mate, "R2", False), (long, "", True)):
+        if path:
+            template = next(row for row in rows if (_manifest_role(row) in _LONG_ROLES) == is_long)
+            library_rows.append({**template, "path": path, "mate": label, "library_id": "long" if is_long else "short"})
+    write_reads_manifest(str(Path(folder) / "reads_manifest.tsv"), [
+        {**row, "sample_id": "pool", "pool": "", "hybrid": ""} for row in library_rows
+    ])
+    return short or long, mate, library_rows
 
 
 @contextmanager

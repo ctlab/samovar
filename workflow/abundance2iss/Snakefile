@@ -30,6 +30,10 @@ if isinstance(_MODE_RAW, (list, tuple)):
 _KIND, REGENERATION_MODE = resolve_regeneration_mode(_MODE_RAW)
 ABUNDANCE_DIR = config.get("abundance_dir") or os.path.join(OUTPUT_DIR, ".regenerated_abundance")
 REGENERATION_CONFIG = {
+    "run_dir": config.get("run_dir"),
+    "initial_reads_manifest": config.get("initial_reads_manifest"),
+    "regeneration": config.get("regeneration") or {},
+    "source_tools": config.get("source_tools") or [],
     "regeneration_mode": REGENERATION_MODE,
     "table_reads_generator": REGENERATION_MODE,
     "N_reads": int(config.get("N_reads", 1000)),

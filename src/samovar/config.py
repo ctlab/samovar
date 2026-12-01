@@ -807,6 +807,7 @@ class PipelineConfig:
     reads_rows: Optional[List[Dict[str, str]]] = None
     routing: Optional[Dict] = None
     pool_groups: Optional[Dict] = None
+    regeneration: Optional[Dict] = None
     output_dir: str = DEFAULT_OUTPUT_DIR
     annotators: List[AnnotatorConfig] = None
     profile_inputs: Optional[Dict] = None
@@ -994,6 +995,7 @@ class PipelineConfig:
                 config.input_dir = input_config.get('input_dir')
                 config.routing = input_config.get('routing') or {}
                 config.pool_groups = input_config.get('pool_groups')
+                config.regeneration = input_config.get('regeneration')
                 raw_manifest = str(input_config.get("reads_manifest") or "").strip()
                 if raw_manifest:
                     manifest_path = Path(raw_manifest)
@@ -2130,6 +2132,12 @@ class PipelineConfig:
                 config.regeneration_modes = filtered
                 config.regeneration_mode = filtered[0]
         config._reject_unused_initial_ground_truth()
+        from samovar.regenerate import validate_regeneration_resume
+        validate_regeneration_resume(config)
+        if config.regeneration and (not isinstance(config.regeneration, dict) or set(config.regeneration) - {'template', 'library_weights'}):
+            raise ValueError('regeneration accepts template and library_weights')
+        if (config.reads_manifest or config.regeneration or (Path(config.output_dir) / '.generate' / 'generate.sh').is_file()) and len(config.regeneration_modes or []) > 1:
+            raise ValueError('Mode-aware library templates require one table_reads_generator; select a mode explicitly')
         if config.routing:
             known = {"annotator"} | {ann.run_name for ann in config.annotators} | {ann.type for ann in config.annotators}
             for stage, routes in config.routing.items():
@@ -2230,6 +2238,10 @@ class PipelineConfig:
 
         # Generate annotation2iss config
         annotation2iss_config = {
+            'run_dir': str(base_path),
+            'initial_reads_manifest': init_annotator_config['reads_manifest'] or str(base_path / 'reads_manifest.tsv'),
+            'regeneration': self.regeneration or {},
+            'source_tools': init_annotator_config['run_config'],
             'annotation_dir': str(base_path / 'initial_annotations'),
             'observed_abundance_dir': str(base_path / 'initial_abundance'),
             'abundance_dir': str(base_path / 'regenerated' / '.regenerated_abundance'),
@@ -2377,7 +2389,9 @@ class PipelineConfig:
 
         # Generate reannotate config
         reannotate_config = {
-            'routing': (self.routing or {}).get('regenerated', {}),
+            'reads_manifest': str(base_path / 'regenerated' / 'reads_manifest.tsv'),
+            'manifest_annotations': True,
+            'routing': (self.routing or {}).get('regenerated', (self.routing or {}).get('initial', {})),
             'mag_catalog_root': str(base_path / 'MAG'),
             'mag_catalog_phase': 'regenerated',
             'r1_dir': regen_trimmed,
@@ -3160,6 +3174,7 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
                 "reads_manifest": config.reads_manifest,
                 "routing": config.routing or {},
                 "pool_groups": config.pool_groups,
+                "regeneration": config.regeneration or {},
             },
         )
     except Exception as exc:

@@ -14,11 +14,32 @@ except Exception:
     pass
 
 # Get all samples from input directories (plain or gzipped FASTQ / FQ)
+MANIFEST_SAMPLES = {}
+if config.get('manifest_annotations') and os.path.isfile(config.get('reads_manifest') or ''):
+    from samovar.config import load_reads_manifest
+    from samovar.seqio import _library_scope
+    for row in load_reads_manifest(config['reads_manifest']):
+        MANIFEST_SAMPLES.setdefault(row['sample_id'], []).append(row)
+    if any(run.get('output_level') == 'profile' for run in config.get('run_config', [])):
+        if any(len({row['library_id'] for row in rows}) != 1 for rows in MANIFEST_SAMPLES.values()):
+            raise ValueError('Native profilers require one compatible library per regenerated community; select an explicit single-library regeneration.template')
+
+
+def manifest_input(sample, mate):
+    rows = MANIFEST_SAMPLES.get(sample, [])
+    for row in rows:
+        if (row['mate'] or 'R1') == mate:
+            return find_fastq_mate(config['r1_dir'], _library_scope(sample, row['library_id']), mate)
+    return None
+
+
 def get_samples():
+    if MANIFEST_SAMPLES:
+        return sorted(MANIFEST_SAMPLES)
     return list_fastq_samples(config["r1_dir"])
 
 def r1_input(wildcards):
-    found = find_fastq_mate(config["r1_dir"], wildcards.sample, "R1")
+    found = manifest_input(wildcards.sample, 'R1') if MANIFEST_SAMPLES else find_fastq_mate(config["r1_dir"], wildcards.sample, "R1")
     path = str(found) if found else os.path.join(config["r1_dir"], f"{wildcards.sample}_R1.fastq")
     return ancient(path)
 
@@ -26,7 +47,7 @@ def r2_input(wildcards):
     # Single-end samples have no mate. [] is not an input, so Snakemake does
     # not require sample_*_R2.fastq. shell_r2 then returns "" and the command
     # is built without paired flags.
-    found = find_fastq_mate(config["r2_dir"], wildcards.sample, "R2")
+    found = manifest_input(wildcards.sample, 'R2') if MANIFEST_SAMPLES else find_fastq_mate(config["r2_dir"], wildcards.sample, "R2")
     if found is None:
         return []
     return ancient(str(found))
@@ -370,6 +391,11 @@ def cohort_read_inputs(wildcards):
             if (path := find_fastq_mate(config["r1_dir"], sample, mate)) is not None]
 
 
+def catalog_samples(name):
+    groups = POOL_GROUPS.get(name)
+    return sorted({row['sample_id'] for group in groups for row in group}) if groups else sorted(SAMPLES)
+
+
 def catalog_dependency(wildcards):
     if wildcards.run_name not in MAP_RUNS:
         return []
@@ -377,15 +403,18 @@ def catalog_dependency(wildcards):
     manifest = root / "mapping.manifest.json"
     if MAG_PHASE == "initial" and manifest.is_file():
         from samovar.MAG.homology import validate_mapping_catalog
-        validate_mapping_catalog(root / "catalog.tsv", samples=SAMPLES)
+        validate_mapping_catalog(root / "catalog.tsv", samples=catalog_samples(wildcards.run_name))
     return [str(manifest)]
 
 
 def mapping_environment(wildcards):
-    if wildcards.run_name not in MAP_RUNS:
+    if type(ANNOTATORS[wildcards.run_name]).__name__ != "AssemblyAnnotator":
+        return ""
+    if wildcards.run_name not in MAP_RUNS and wildcards.run_name not in POOL_GROUPS:
         return ""
     catalog = str(Path(MAG_ROOT) / wildcards.run_name / "catalog.tsv")
-    return "export SAMOVAR_MAG_PHASE=map SAMOVAR_MAG_CATALOG=" + shlex.quote(catalog) + "; "
+    phase = " SAMOVAR_MAG_PHASE=map" if wildcards.run_name in MAP_RUNS else ""
+    return "export SAMOVAR_MAG_CATALOG=" + shlex.quote(catalog) + phase + "; "
 
 
 if MAG_PHASE == "initial" and MAP_RUNS:
@@ -418,9 +447,15 @@ if MAG_PHASE == "initial" and MAP_RUNS:
             env = os.environ.copy()
             env["SAMOVAR_MAG_CATALOG"] = str(catalog)
             env["SAMOVAR_MAG_PHASE"] = "build"
-            for sample in sorted(SAMPLES):
-                r1 = str(find_fastq_mate(config["r1_dir"], sample))
-                r2 = str(find_fastq_mate(config["r2_dir"], sample, "R2") or "")
+            builds = POOL_GROUPS.get(wildcards.run_name)
+            for index, sample in enumerate(sorted(SAMPLES) if not builds else range(len(builds))):
+                if builds:
+                    from samovar.seqio import assembly_pool_inputs
+                    r1, r2, _ = assembly_pool_inputs(builds[index], root / ".tmp" / "build_inputs" / str(index))
+                    sample = "pool_" + str(index)
+                else:
+                    r1 = str(find_fastq_mate(config["r1_dir"], sample))
+                    r2 = str(find_fastq_mate(config["r2_dir"], sample, "R2") or "")
                 dest = str(root / "build" / (sample + ".out"))
                 cmd = ann.get_snakemake_shell_cmd(r1, r2, [dest])
                 with (root / (sample + ".build.log")).open("w") as log:
@@ -428,7 +463,7 @@ if MAG_PHASE == "initial" and MAP_RUNS:
                                    stdout=log, stderr=subprocess.STDOUT, check=True)
             slots = parse_slot_extra(ann.extra or "")
             finalize_mapping_catalog(catalog, db=ann.db_path or "", threads=int(threads),
-                                     taxonomy_tool=slots.get("mag_taxonomy") or "gtdbtk", samples=SAMPLES)
+                                     taxonomy_tool=slots.get("mag_taxonomy") or "gtdbtk", samples=catalog_samples(wildcards.run_name))
 
 
 rule assembly:

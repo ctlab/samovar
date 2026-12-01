@@ -1176,3 +1176,79 @@ def test_failed_generator_is_recorded_in_table_selection(toy_annotation_dir, tmp
 
 
 
+
+
+def _template_manifest(tmp_path, *, conflict=False):
+    from samovar.config import write_reads_manifest
+    rows = []
+    for sample in ('a', 'b'):
+        for library, technology, layout, generator, count in (
+            ('short', 'illumina', 'pe', 'iss', 3), ('long', 'ont', 'se', 'nanosim', 1)
+        ):
+            for mate in ('R1', 'R2') if layout == 'pe' else ('',):
+                path = tmp_path / f'{sample}_{library}_{mate}.fastq'
+                path.write_text(''.join(f'@r{i}\nACGT\n+\nIIII\n' for i in range(count)))
+                rows.append({'sample_id': sample, 'library_id': library, 'technology': technology,
+                             'layout': layout, 'mate': mate, 'path': str(path), 'pool': 'p_' + sample,
+                             'settings': f'reads_generator={generator};model=' + ('miseq' if conflict and sample == 'b' else 'hiseq')})
+    return write_reads_manifest(str(tmp_path/'reads_manifest.tsv'), rows)
+
+
+@pytest.mark.parametrize('mode,lineage', [('direct','direct'), ('concat','global'), ('concat_weighted','global'),
+                                         ('bootstrap','synthetic'), ('vae','synthetic'), ('glm','synthetic'),
+                                         ('camisim-table','synthetic'), ('samovar','synthetic'), ('custom_table','synthetic')])
+def test_mode_aware_library_templates(tmp_path, mode, lineage):
+    from samovar.regenerate import library_templates, community_libraries
+    cfg = {'initial_reads_manifest': _template_manifest(tmp_path), 'run_dir': str(tmp_path), 'regeneration_mode': mode}
+    templates = library_templates(cfg)
+    libraries, origin = community_libraries(cfg, templates, 'a' if mode == 'direct' else 'community')
+    assert origin['kind'] == lineage
+    assert origin['source_samples'] == (['a'] if mode == 'direct' else ['a', 'b'])
+    assert origin['source_pools'] == (['p_a'] if mode == 'direct' else ['p_a','p_b'])
+    assert {lib['layout'] for lib in libraries} == {'pe','se'}
+    assert {lib['reads_generator'] for lib in libraries} == {'iss','nanosim'}
+    assert sum(lib['weight'] for lib in libraries) == (4 if mode == 'direct' else 8)
+    assert {lib['pool'] for lib in libraries} == ({'p_a'} if mode == 'direct' else {'synthetic_community'})
+
+
+def test_incompatible_templates_need_explicit_selection(tmp_path):
+    from samovar.regenerate import library_templates, community_libraries
+    cfg = {'initial_reads_manifest': _template_manifest(tmp_path, conflict=True), 'run_dir': str(tmp_path), 'regeneration_mode': 'concat'}
+    templates = library_templates(cfg)
+    with pytest.raises(ValueError, match='incompatible initial library templates'):
+        community_libraries(cfg, templates, 'community')
+    cfg['regeneration'] = {'template': 'a', 'library_weights': {'short': .2, 'long': .8}}
+    libraries, origin = community_libraries(cfg, library_templates(cfg), 'community')
+    assert all(lib['model'] == 'hiseq' for lib in libraries)
+    assert {lib['library_id']: lib['weight'] for lib in libraries} == {'short': .2,'long': .8}
+    assert origin['source_samples'] == ['a','b']  # Template choice does not invent a biological parent.
+
+
+def test_regeneration_resume_rejects_changed_plan_and_reference(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from samovar.regenerate import validate_regeneration_resume
+
+    reference = tmp_path / '562.fna'
+    reference.write_text('>ref\nACGT\n')
+    config = SimpleNamespace(output_dir=str(tmp_path), regeneration=None,
+                             regeneration_n_reads=100, regeneration_seed=42,
+                             regeneration_mode='direct')
+    validate_regeneration_resume(config)  # First prepare has no published plan.
+    folder = tmp_path / 'regenerated'
+    folder.mkdir()
+    stat = reference.stat()
+    plan = {'configuration': {'regeneration': {}, 'N_reads': 100, 'seed': 42, 'mode': 'direct'},
+            'references': {'562': {'path': str(reference), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns}}}
+    (folder / '.regeneration.json').write_text(json.dumps(plan))
+    validate_regeneration_resume(config)
+    for field, value in [('regeneration_n_reads', 200), ('regeneration_seed', 7),
+                         ('regeneration_mode', 'concat'), ('regeneration', {'template': 'a'})]:
+        old = getattr(config, field)
+        setattr(config, field, value)
+        with pytest.raises(ValueError, match='configuration changed'):
+            validate_regeneration_resume(config)
+        setattr(config, field, old)
+    reference.write_text('>ref\nACGTACGT\n')
+    with pytest.raises(ValueError, match='reference changed'):
+        validate_regeneration_resume(config)

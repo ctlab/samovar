@@ -199,8 +199,10 @@ def _sample_reads(root, stage):
         import yaml
 
         config = yaml.safe_load(config_path.read_text()) or {}
-        if config.get("routing"):
+        if config.get("routing") or (config.get('manifest_annotations') and Path(config.get('reads_manifest') or '').is_file()):
             run = next((run for run in config.get("run_config", []) if run.get("output_level", "read") == "read"), None)
+            if run is None:
+                run = {'run_name': 'read_truth', 'type': 'read_truth'}
             if run:
                 groups = annotation_pool_rows(config, run)
                 return [(row["sample_id"], Path(row["path"])) for group in groups for row in group if row["mate"] == "R1"]

@@ -993,6 +993,145 @@ def sample_names_from_abundance_columns(
     return names
 
 
+def validate_regeneration_resume(config):
+    import json
+
+    path = Path(config.output_dir) / 'regenerated' / '.regeneration.json'
+    if not path.is_file():
+        return
+    plan = json.loads(path.read_text())
+    requested = {'regeneration': config.regeneration or {}, 'N_reads': config.regeneration_n_reads,
+                 'seed': config.regeneration_seed, 'mode': config.regeneration_mode}
+    if plan.get('configuration') != requested:
+        raise ValueError('Regeneration library configuration changed after simulation; use a fresh run or branch before regeneration')
+    for reference in plan.get('references', {}).values():
+        stat = Path(reference['path']).stat()
+        if (stat.st_size, stat.st_mtime_ns) != (reference['size'], reference['mtime_ns']):
+            raise ValueError(f"Selected regeneration reference changed: {reference['path']}")
+
+
+def library_templates(config):
+    """Initial library schemas and realized fragment weights, without evaluation truth."""
+    from samovar.config import load_reads_manifest, iter_generations
+    from samovar.seqio import _library_scope, find_fastq_mate, iter_fastq_records, sample_name_from_r1
+    from samovar.metagenome_generators import library_template
+
+    path = str(config.get('initial_reads_manifest') or '')
+    settings = config.get('regeneration') or {}
+    if not isinstance(settings, dict) or set(settings) - {'template', 'library_weights'}:
+        raise ValueError('regeneration accepts template and library_weights')
+    samples = {}
+    records = iter_generations(Path(config.get('run_dir') or Path(path).parent)) if path else []
+    if path and Path(path).is_file():
+        for row in load_reads_manifest(path):
+            if row['mate'] == 'R2' or row.get('hybrid', '').lower() == 'na':
+                continue
+            params = dict(part.split('=', 1) for part in row.get('settings', '').split(';') if '=' in part)
+            matches = [record.get('identity', {}) for record in records
+                       if record.get('identity', {}).get('name') in {row['generation_id'], row['library_id']}]
+            if not matches:
+                matches = [record.get('identity', {}) for record in records
+                           if record.get('identity', {}).get('name') == 'default'
+                           and row['generation_id'] in {record.get('identity', {}).get('reads_generator'), record.get('identity', {}).get('simulator')}]
+            if not matches and len(records) == 1:
+                matches = [records[0].get('identity', {})]
+            identity = matches[0] if matches else {}
+            generator = params.get('reads_generator') or identity.get('metagenome_generator') or identity.get('reads_generator') or config.get('reads_generator') or 'iss'
+            if generator == 'hybrid':
+                if identity.get('extra_flags') and (not settings.get('template') or settings.get('template') == row['sample_id']):
+                    raise ValueError('Hybrid generator flags need explicit per-library regeneration.template')
+                generator = 'nanosim' if row['technology'] == 'ont' else 'iss'
+            if not settings.get('template') and library_template(generator)['technology'] != row['technology'] and generator in {'iss', 'nanosim', 'ont', 'art', 'wgsim'}:
+                raise ValueError(f"Library {row['library_id']} requires an explicit regeneration.template generator for {row['technology']}")
+            working = Path(config.get('run_dir') or Path(path).parent) / 'initial_trimmed'
+            scope = _library_scope(row['sample_id'], row['library_id'])
+            source = find_fastq_mate(working, scope) if working.is_dir() else None
+            if source is None and working.is_dir():
+                source = find_fastq_mate(working, sample_name_from_r1(row['path']))
+            source = source or Path(row['path'])
+            weight = sum(1 for _ in iter_fastq_records(source))
+            if row['layout'] == 'interleaved' and source == Path(row['path']):
+                weight /= 2
+            samples.setdefault(row['sample_id'], []).append({
+                'library_id': row['library_id'], 'technology': row['technology'],
+                'layout': 'pe' if row['layout'] == 'interleaved' else row['layout'],
+                'hybrid': row.get('hybrid', ''), 'reads_generator': generator,
+                'model': params.get('model') or identity.get('model') or config.get('model') or 'hiseq',
+                'read_length': int(params.get('read_length') or identity.get('read_length') or config.get('read_length') or 150),
+                'extra_flags': params.get('extra_flags', identity.get('extra_flags', '')),
+                'weight': weight, 'pool': row.get('pool', ''),
+            })
+    template = settings.get('template')
+    if isinstance(template, str):
+        if template not in samples:
+            raise ValueError(f'Unknown regeneration.template sample {template!r}')
+    elif template is not None:
+        if not isinstance(template, dict) or set(template) != {'libraries'} or not template['libraries']:
+            raise ValueError('regeneration.template must name a source sample or contain libraries')
+        libraries = []
+        for item in template['libraries']:
+            required = {'library_id', 'technology', 'layout', 'reads_generator'}
+            allowed = required | {'model', 'extra_flags', 'weight', 'hybrid', 'read_length'}
+            if not isinstance(item, dict) or not required <= item.keys() or item.keys() - allowed:
+                raise ValueError(f'Explicit regeneration libraries require {sorted(required)}')
+            if item['layout'] not in {'se', 'pe'}:
+                raise ValueError('Regenerated library layout must be se or pe')
+            from samovar.reads_generators import resolve_reads_generator
+            builtin, generator = resolve_reads_generator(item['reads_generator'])
+            if builtin == 'builtin' and (generator == 'hybrid' or library_template(generator)['technology'] != item['technology']):
+                raise ValueError('Explicit regeneration generator must produce the declared single-library technology')
+            libraries.append({'model': config.get('model') or 'hiseq', 'extra_flags': '',
+                              'weight': 1, 'pool': '', 'hybrid': '', **item})
+        if len({item['library_id'] for item in libraries}) != len(libraries):
+            raise ValueError('Duplicate regeneration library_id')
+        samples['__explicit__'] = libraries
+    elif not samples:
+        return {}
+    weights = settings.get('library_weights')
+    for sample, libraries in samples.items():
+        libraries.sort(key=lambda item: item['library_id'])
+        if weights is not None and (template is None or sample == (template if isinstance(template, str) else '__explicit__')):
+            if not isinstance(weights, dict) or set(weights) != {item['library_id'] for item in libraries}:
+                raise ValueError('regeneration.library_weights must name every selected library')
+            for item in libraries:
+                item['weight'] = float(weights[item['library_id']])
+        for item in libraries:
+            item['weight'] = float(item['weight'])
+        if any(not np.isfinite(item['weight']) or item['weight'] < 0 for item in libraries):
+            raise ValueError('Regeneration library weights must be finite and nonnegative')
+    return samples
+
+
+def community_libraries(config, samples, community):
+    """Mode-aware lineage and a single compatible sequencing template."""
+    kind, mode = resolve_regeneration_mode(config.get('regeneration_mode', 'direct'))
+    template = (config.get('regeneration') or {}).get('template')
+    original = sorted(key for key in samples if key != '__explicit__')
+    direct = kind == 'builtin' and mode == 'direct'
+    parents = [community] if direct else original
+    if direct and community not in samples and not template:
+        raise ValueError(f'Direct community {community!r} has no initial library template')
+    selected = [template] if isinstance(template, str) else ['__explicit__'] if template else parents
+    choices = [samples[key] for key in selected]
+    def schema(libraries):
+        return [{key: value for key, value in item.items() if key not in {'weight', 'pool'}} for item in libraries]
+    if not choices or any(schema(item) != schema(choices[0]) for item in choices[1:]):
+        raise ValueError(f'{mode} combines incompatible initial library templates; set regeneration.template explicitly')
+    libraries = [dict(item) for item in choices[0]]
+    for index, item in enumerate(libraries):
+        item['weight'] = sum(choice[index]['weight'] for choice in choices)
+        if not direct:
+            item['pool'] = 'synthetic_' + community
+    if not sum(item['weight'] for item in libraries):
+        if (config.get('regeneration') or {}).get('library_weights') is not None or isinstance(template, dict):
+            raise ValueError('Selected regeneration template has no positive library weights')
+        for item in libraries:
+            item['weight'] = 1  # Empty source libraries still describe valid zero-depth outputs.
+    lineage = 'direct' if direct else 'global' if kind == 'builtin' and mode in {'concat', 'concat_weighted'} else 'synthetic'
+    return libraries, {'kind': lineage, 'source_samples': parents,
+                       'source_pools': sorted({item['pool'] for key in parents if key in samples for item in samples[key] if item['pool']})}
+
+
 def synthetic_sample_names(
     original: Sequence[str],
     n_samples: Optional[int] = None,

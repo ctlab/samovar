@@ -202,6 +202,11 @@ must agree with the versioned scorer contract.
 - A single compatible library/routing template is inherited by a combined
   community. Heterogeneous conflicting templates require an explicit template;
   do not guess a biological parent or flatten incompatible libraries.
+- Regeneration depth counts total community fragments, not each library or
+  mate. Divide it across libraries using realized initial proportions unless
+  explicit weights override them. A combined community receives a new
+  synthetic pool; original pools remain provenance rather than implied
+  biological parents.
 - Every table-generation mode must document whether it preserves, combines,
   or creates communities and how the resulting communities acquire library
   templates and routing. Do not impose the direct-mode cardinality on

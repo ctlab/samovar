@@ -1820,6 +1820,26 @@ def run_read_assigner(
     return dest_path
 
 
+def _assign_libraries(r1, r2, work, out, mapping_manifest, assign):
+    if not mapping_manifest:
+        return assign(r1, r2, work, out)
+    from samovar.config import load_reads_manifest
+    from samovar.seqio import _library_scope
+
+    libraries = {}
+    for row in load_reads_manifest(mapping_manifest):
+        libraries.setdefault((row["sample_id"], row["library_id"]), {})[row["mate"] or "R1"] = row["path"]
+    with out.open("w", encoding="utf-8") as combined:
+        combined.write("seq\ttaxID\tMAG_ID\n")
+        for (sample, library), mates in sorted(libraries.items()):
+            folder = work / "mapping" / _library_scope(sample, library)
+            target = assign(mates["R1"], mates.get("R2", ""), folder, folder / "reads.tsv")
+            with target.open(encoding="utf-8") as handle:
+                next(handle)
+                shutil.copyfileobj(handle, combined)
+    return out
+
+
 def run_assembly_annotator(
     r1: str,
     r2: str,
@@ -1838,6 +1858,7 @@ def run_assembly_annotator(
     work_dir: str = "",
     mag_mode: str = "",
     keep_candidate_vector: bool = False,
+    mapping_manifest: str = "",
 ) -> Path:
     """Full nested pipeline; writes headered seq/taxID/MAG_ID TSV at dest."""
     out = as_path(dest)
@@ -1876,10 +1897,13 @@ def run_assembly_annotator(
         from samovar.MAG.mapping import write_mapping_table
 
         validate_mapping_catalog(catalog_early)
-        return write_mapping_table(r1, r2, str(_catalog_fasta_dir(catalog_early)),
-                                   str(catalog_early.parent / "taxonomy.tsv"), str(out),
-                                   threads=threads, markers=str(catalog_early.parent / "markers.tsv"),
-                                   keep_vector=bool(keep_candidate_vector or slots.get("keep_candidate_vector")))
+        def assign(one, two, folder, target):
+            folder.mkdir(parents=True, exist_ok=True)
+            return write_mapping_table(one, two, str(_catalog_fasta_dir(catalog_early)),
+                                       str(catalog_early.parent / "taxonomy.tsv"), str(target),
+                                       threads=threads, markers=str(catalog_early.parent / "markers.tsv"),
+                                       keep_vector=bool(keep_candidate_vector or slots.get("keep_candidate_vector")))
+        return _assign_libraries(r1, r2, work, out, mapping_manifest, assign)
     selected = work / "bins_selected"
     run_assembler(r1, r2, str(contigs), threads=threads, name=assembler)
     if not _fasta_has_records(contigs):
@@ -1958,15 +1982,16 @@ def run_assembly_annotator(
         for fasta in _iter_mag_fastas(selected):
             rows.append(f"{fasta.stem}\t0\t")
         tax_table.write_text("\n".join(rows) + "\n", encoding="utf-8")
-    bam = work / "reads_to_mag.bam"
-    run_aligner(r1, r2, str(selected), str(bam), threads=threads, name=aligner)
-    mag_abund = work / "mag_abundance.tsv"
-    run_mag_quantifier(str(bam), str(selected), str(mag_abund), name=mag_quantifier)
-    taxon_abund = work / "taxon_abundance.tsv"
-    run_taxon_quantifier(str(mag_abund), str(tax_table), str(taxon_abund))
-    return run_read_assigner(
-        str(bam), str(tax_table), str(out), mag_dir=str(selected), feature=feature
-    )
+    def assign(one, two, folder, target):
+        folder.mkdir(parents=True, exist_ok=True)
+        bam = folder / "reads_to_mag.bam"
+        run_aligner(one, two, str(selected), str(bam), threads=threads, name=aligner)
+        mag_abund = folder / "mag_abundance.tsv"
+        run_mag_quantifier(str(bam), str(selected), str(mag_abund), name=mag_quantifier)
+        run_taxon_quantifier(str(mag_abund), str(tax_table), str(folder / "taxon_abundance.tsv"))
+        return run_read_assigner(str(bam), str(tax_table), str(target), mag_dir=str(selected), feature=feature)
+
+    return _assign_libraries(r1, r2, work, out, mapping_manifest, assign)
 
 
 def _stage_parser() -> argparse.ArgumentParser:
@@ -1994,6 +2019,7 @@ def _stage_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mag-mode", dest="mag_mode", default="")
     parser.add_argument("--keep-candidate-vector", dest="keep_candidate_vector", action="store_true")
     parser.add_argument("--work-dir", dest="work_dir", default="")
+    parser.add_argument("--mapping-manifest", default="")
     return parser
 
 
@@ -2046,6 +2072,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             work_dir=args.work_dir,
             mag_mode=args.mag_mode,
             keep_candidate_vector=args.keep_candidate_vector,
+            mapping_manifest=args.mapping_manifest,
         )
     return 0
 

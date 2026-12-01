@@ -534,8 +534,9 @@ def publish_membership_columns(annotation_dir):
     if not members:
         return
     read_types = {}
-    config_path = annotation_dir.parent / ".log" / "configs" / "config_init.yaml"
-    if config_path.is_file() and annotation_dir.name == "initial_annotations":
+    config_name = 'config_reannotate.yaml' if annotation_dir.name == 'regenerated_annotations' else 'config_init.yaml'
+    config_path = annotation_dir.parent / ".log" / "configs" / config_name
+    if config_path.is_file():
         import yaml
         from samovar.config import load_reads_manifest
 
