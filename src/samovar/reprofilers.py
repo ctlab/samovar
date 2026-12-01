@@ -320,6 +320,8 @@ def stream_profile_csv(
             features_df=features_df,
             classify_unclassified=classify_unclassified,
         )
+        if 'sample' not in result:
+            result['sample'] = path.name.split('.')[0]
         result.to_csv(dest, index=False, mode="w" if first else "a", header=first)
         first = False
         written += len(result)
@@ -396,7 +398,7 @@ def _stream_profile_combined(
         else:
             groups = list(chunk.groupby("sample", sort=False))
         for sample, group in groups:
-            raw = group.drop(columns=["sample"], errors="ignore")
+            raw = group
             result = _profile_frame(
                 raw,
                 model,
@@ -456,6 +458,8 @@ def profile_tables_with_model(
             features_df=features_df,
             classify_unclassified=classify_unclassified,
         )
+        if 'sample' not in out[_reprofiled_stem(stem)]:
+            out[_reprofiled_stem(stem)]['sample'] = stem
     return out
 
 

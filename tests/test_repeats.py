@@ -957,3 +957,51 @@ def test_fastq_bootstrap_draws_with_replacement_and_keeps_pairs(tmp_path, monkey
     assert not (package / "out_0001" / "initial" / "S_illumina_R1.fastq").is_symlink()
     assert (reads / "S_illumina_R1.fastq").read_bytes() == before["S_illumina_R1.fastq"]
     assert (package / "out_0001" / ".log" / "fastq_bootstrap.tsv").is_file()
+
+
+def test_manifest_repeat_preserves_libraries_pools_and_interleaved_pairs(tmp_path):
+    from argparse import Namespace
+    from samovar.config import setup_pipeline, write_reads_manifest, load_reads_manifest
+    from samovar.seqio import iter_fastq_records, fastq_record_id
+    reads = tmp_path/'input'
+    reads.mkdir()
+    def fq(path, count, interleaved=False):
+        path.write_text(''.join(f'@r{i}/{mate}\nACGT\n+\nIIII\n' for i in range(count)
+                                for mate in ((1,2) if interleaved else (1,))))
+    rows=[]
+    for lib,technology,layout,count in [('short','illumina','pe',3),('long','ont','se',2),('inter','illumina','interleaved',4)]:
+        for mate in ('R1','R2') if layout=='pe' else ('',):
+            path=reads/f'{lib}_{mate}.fastq'
+            fq(path,count,layout=='interleaved')
+            rows.append({'sample_id':'S','library_id':lib,'technology':technology,
+                         'layout':layout,'mate':mate,'path':str(path),'pool':'p','hybrid':technology})
+    manifest=write_reads_manifest(str(reads/'reads.tsv'),rows)
+    original={r['path']:Path(r['path']).read_bytes() for r in rows}
+    yaml=tmp_path/'input.yaml'
+    yaml.write_text(f'reads_manifest: {manifest}\nrouting:\n  initial:\n    annotator: {{pool: pool}}\n')
+    out=tmp_path/'batch'
+    setup_pipeline(Namespace(input_config=str(yaml),input_dir=None,output_dir=str(out),
+                             repeat=2,mode='benchmark',cores=1,autoimport=0,run_multiqc=False))
+    for child in ('out_0001','out_0002'):
+        loaded=load_reads_manifest(str(out/child/'reads_manifest.tsv'))
+        assert len(loaded)==5 and {r['sample_id'] for r in loaded}=={'S'}
+        assert {r['pool'] for r in loaded}=={'p'}
+        assert all(r['layout']!='interleaved' and str(out/child) in r['path'] for r in loaded)
+        seen=set()
+        for library in ('short','long','inter'):
+            parts=[r for r in loaded if r['library_id']==library]
+            ids=[fastq_record_id(rec[0]) for rec in iter_fastq_records(parts[0]['path'])]
+            assert not seen.intersection(ids)
+            seen.update(ids)
+            if len(parts)==2:
+                assert ids==[fastq_record_id(rec[0]) for rec in iter_fastq_records(parts[1]['path'])]
+    assert all(Path(p).read_bytes()==content for p,content in original.items())
+    from samovar.config import PipelineConfig
+    from samovar.repeats import prepare_package
+    resumed = PipelineConfig(output_dir=str(out), repeat=None)
+    assert prepare_package(resumed) == out / '.log/repeats.json'
+    assert resumed.reads_rows and resumed.reads_rows[0]['sample_id'] == 'S'
+    changed = Path(rows[0]['path'])
+    changed.write_text(changed.read_text().replace('ACGT', 'TGCA'))
+    with pytest.raises(ValueError, match='source files changed'):
+        prepare_package(resumed)

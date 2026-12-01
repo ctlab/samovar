@@ -13,6 +13,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import tempfile
 from contextlib import ExitStack
@@ -148,6 +149,15 @@ def sample_names_for_run(output_dir: PathLike, mode: str) -> List[str]:
     root = as_path(output_dir)
     mode_s = canonicalize_mode(mode)
     names: List[str] = []
+    from samovar.config import load_reads_manifest
+    for filename in ('config_init.yaml', 'config_reannotate.yaml') if mode_s == 'regenerated' else ('config_init.yaml',):
+        cfgpath = root / '.log' / 'configs' / filename
+        cfg = yaml.safe_load(cfgpath.read_text()) or {} if cfgpath.is_file() else {}
+        manifest = Path(str(cfg.get('reads_manifest') or ''))
+        if manifest.is_file():
+            names.extend(row['sample_id'] for row in load_reads_manifest(manifest))
+    for stage in ('initial_profiles', 'regenerated_profiles') if mode_s == 'regenerated' else ('initial_profiles',):
+        names.extend(_abundance_sample_names(root / stage))
     names.extend(list_fastq_samples(root / "initial"))
     names.extend(list_fastq_samples(root / "initial_trimmed"))
     names.extend(_annotation_sample_names(root / "initial_annotations"))
@@ -305,7 +315,9 @@ def _rewrite_paths(root: Path, sources: Sequence[Path], dest: Path) -> None:
             replacements.append((text, dest_s))
     if not replacements:
         return
-    for folder in (root / ".log", root / ".hydra", root / ".generate"):
+    for folder in (root / ".log", root / ".hydra", root / ".generate",
+                   root / "MAG", root / "kmer_cluster_models", root / "regenerated",
+                   root / "reprofiled_annotations", root / "reprofiled_profiles"):
         if not folder.is_dir():
             continue
         for path in folder.rglob("*"):
@@ -313,10 +325,17 @@ def _rewrite_paths(root: Path, sources: Sequence[Path], dest: Path) -> None:
                 continue
             if not path.is_file():
                 continue
-            if path.suffix.lower() not in REWRITE_SUFFIXES and path.name not in {
+            # Only metadata outside config trees: CAT and read membership may
+            # contain millions of rows and are not path configuration.
+            metadata = path.suffix in {'.json', '.yaml', '.yml'} or path.name in {'catalog.tsv', 'reads_manifest.tsv'}
+            if folder.name not in {'.log', '.hydra', '.generate'} and not metadata:
+                continue
+            if path.suffix.lower() not in REWRITE_SUFFIXES and not path.name.endswith('manifest.tsv') and path.name not in {
                 "active_pipeline",
                 "window.env",
                 "samovar.sh",
+                "catalog.tsv",
+                "reads_manifest.tsv",
             }:
                 if not path.name.endswith(".sh"):
                     continue
@@ -324,9 +343,25 @@ def _rewrite_paths(root: Path, sources: Sequence[Path], dest: Path) -> None:
                 body = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
-            updated = body
-            for old, new in replacements:
-                updated = updated.replace(old, new)
+            def relocate(value):
+                if isinstance(value, dict):
+                    return {relocate(key): relocate(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [relocate(item) for item in value]
+                if isinstance(value, str):
+                    for old, new in replacements:
+                        value = value.replace(old, new)
+                return value
+            if path.suffix == '.json':
+                original = json.loads(body)
+                relocated = relocate(original)
+                updated = json.dumps(relocated, indent=2) + '\n' if relocated != original else body
+            elif path.suffix in {'.yaml', '.yml'}:
+                original = yaml.safe_load(body)
+                relocated = relocate(original)
+                updated = yaml.safe_dump(relocated, sort_keys=False) if relocated != original else body
+            else:
+                updated = relocate(body)
             if updated != body:
                 path.write_text(updated, encoding="utf-8")
 
@@ -460,6 +495,164 @@ def _sample_filename(name: str, mapping: Dict[str, str]) -> Optional[str]:
     return None
 
 
+def _merge_profiles(runs, dest, mode, mappings):
+    from samovar.profiles import read_profiles, write_profiles
+
+    for stage in ('initial', 'regenerated') if mode == 'regenerated' else ('initial',):
+        frames, metadata = {}, {}
+        for root, mapping in zip(runs, mappings):
+            tables, metas = read_profiles(root / (stage + '_profiles'))
+            for name, table in tables.items():
+                if name in metadata and metadata[name] != metas[name]:
+                    raise MergeError(f'Incompatible typed profile metadata for {stage}/{name}')
+                metadata[name] = metas[name]
+                frames.setdefault(name, []).append(table.rename(columns={'N_'+s: 'N_'+t for s,t in mapping.items()}))
+        if frames:
+            write_profiles(dest / (stage + '_profiles'),
+                           {name: _merge_abundance_frames(parts) for name, parts in frames.items()}, metadata)
+        if stage == 'initial':
+            imported = set()
+            for root in runs:
+                cfg = root / '.log/configs/config_scoring.yaml'
+                if cfg.is_file():
+                    imported.update((yaml.safe_load(cfg.read_text()) or {}).get('profile_inputs') or {})
+            for filename in ('config_init.yaml', 'config_scoring.yaml'):
+                cfg = dest / '.log/configs' / filename
+                if imported and cfg.is_file():
+                    data = yaml.safe_load(cfg.read_text()) or {}
+                    data['profile_inputs'] = {name: {**metadata[name], 'path': str(dest / 'initial_profiles' / (name + '.csv'))} for name in imported}
+                    cfg.write_text(yaml.safe_dump(data, sort_keys=False))
+
+
+def _merge_manifests(runs, dest, mode, mappings):
+    from samovar.config import load_reads_manifest, write_reads_manifest, record_reads_manifest
+    from samovar.seqio import _library_scope, find_fastq_mate, sample_name_from_r1, _stem_before_r2
+
+    for stage, filename in (('initial', 'config_init.yaml'), ('regenerated', 'config_reannotate.yaml')):
+        if stage == 'regenerated' and mode != 'regenerated':
+            continue
+        rows = []
+        for index, (root, mapping) in enumerate(zip(runs, mappings), 1):
+            cfgpath = root / '.log' / 'configs' / filename
+            cfg = yaml.safe_load(cfgpath.read_text()) or {} if cfgpath.is_file() else {}
+            manifest = Path(str(cfg.get('reads_manifest') or ''))
+            if not manifest.is_file():
+                if rows:
+                    raise MergeError('Cannot mix manifest and legacy inputs in one merge; provide manifests for every source')
+                continue
+            for raw in load_reads_manifest(manifest):
+                row = dict(raw)
+                mate = row['mate'] or 'R1'
+                found = None
+                for folder in (stage, stage + '_trimmed'):
+                    found = find_fastq_mate(root / folder, _library_scope(row['sample_id'], row['library_id']), mate)
+                    if found is None:
+                        stem = _stem_before_r2(Path(row['path']).name) if mate == 'R2' else sample_name_from_r1(row['path'])
+                        found = find_fastq_mate(root / folder, stem, mate)
+                    if found is not None:
+                        break
+                if found is None:
+                    raise MergeError(f'Missing staged {stage} library: {row["sample_id"]}/{row["library_id"]}/{mate}')
+                row['path'] = str(dest / folder / (_sample_filename(found.name, mapping) or found.name))
+                row['sample_id'] = mapping[row['sample_id']]
+                if row.get('pool'):
+                    row['pool'] = _library_scope(f'run{index}', row['pool'])
+                rows.append(row)
+        if not rows:
+            continue
+        target = dest / '.log' / 'inputs' / (stage + '_merged_manifest.tsv')
+        manifest = write_reads_manifest(str(target), rows)
+        cfgpath = dest / '.log' / 'configs' / filename
+        cfg = yaml.safe_load(cfgpath.read_text()) or {}
+        cfg.update(reads_manifest=manifest, manifest_annotations=True)
+        cfgpath.write_text(yaml.safe_dump(cfg, sort_keys=False))
+        if stage == 'initial':
+            record_reads_manifest(str(dest), manifest, rows)
+        else:
+            write_reads_manifest(str(dest / 'regenerated' / 'reads_manifest.tsv'), rows)
+
+
+def _check_artifact_compatibility(runs, mode):
+    """Reject incompatible schemas/catalog identities before touching destination."""
+    from samovar.profiles import read_profiles
+    from samovar.genome_index import _file_sha256
+    truth_sources = []
+    for root in runs:
+        cfg = yaml.safe_load((root / '.log/configs/config_init.yaml').read_text()) or {}
+        truth = Path(str(cfg.get('truth_table') or ''))
+        truth_sources.append(_file_sha256(truth) if truth.is_file() else None)
+        scoring = root / '.log/configs/config_scoring.yaml'
+        if scoring.is_file() and (yaml.safe_load(scoring.read_text()) or {}).get('profile_truth'):
+            raise MergeError('Merge of external profile truth sources needs an explicit combined truth configuration; keep these benchmarks separate')
+    if any(value != truth_sources[0] for value in truth_sources[1:]):
+        raise MergeError('Different external read truth sources cannot be inherited from one merge input; keep these benchmarks separate')
+    for filename in ('config_init.yaml', 'config_reannotate.yaml') if mode == 'regenerated' else ('config_init.yaml',):
+        manifests = []
+        for root in runs:
+            path = root / '.log/configs' / filename
+            cfg = yaml.safe_load(path.read_text()) or {} if path.is_file() else {}
+            manifests.append(Path(str(cfg.get('reads_manifest') or '')).is_file())
+        if any(manifests) and not all(manifests):
+            raise MergeError('Cannot mix manifest and legacy inputs in one merge; provide manifests for every source')
+    for stage in ('initial', 'regenerated') if mode == 'regenerated' else ('initial',):
+        metadata = {}
+        for root in runs:
+            _, metas = read_profiles(root / (stage + '_profiles'))
+            for name, info in metas.items():
+                if name in metadata and metadata[name] != info:
+                    raise MergeError(f'Incompatible typed profile metadata for {stage}/{name}')
+                metadata[name] = info
+    for folder in ('MAG', 'kmer_cluster_models'):
+        import hashlib
+        identities = []
+        for root in runs:
+            files = {}
+            if (root / folder).is_dir():
+                for path in (root / folder).rglob('*'):
+                    if path.is_file() and (path.name in {'catalog.tsv', 'mapping.manifest.json'} or path.suffix == '.joblib'):
+                        if path.suffix == '.joblib':
+                            files[str(path.relative_to(root / folder))] = _file_sha256(path)
+                            continue
+                        body = path.read_bytes()
+                        body = body.replace(str(root).encode(), b'<run>')
+                        files[str(path.relative_to(root / folder))] = hashlib.sha256(body).hexdigest()
+            identities.append(files)
+        if any(identities) and any(item != identities[0] for item in identities[1:]):
+            raise MergeError(f'Incompatible {folder} identities; matching labels do not identify the same fitted model/reference')
+    if mode == 'regenerated':
+        plans = [json.loads((root / 'regenerated/.regeneration.json').read_text())
+                 for root in runs if (root / 'regenerated/.regeneration.json').is_file()]
+        if plans and (len(plans) != len(runs) or any(p.get('schema_version') != 1 or p.get('configuration') != plans[0].get('configuration') for p in plans)):
+            raise MergeError('Incompatible regeneration provenance; merge initial artifacts and regenerate in a fresh branch')
+
+
+def _merge_regeneration_plans(runs, dest, mappings):
+    plans = []
+    references = {}
+    for index, (root, mapping) in enumerate(zip(runs, mappings), 1):
+        path = root / 'regenerated/.regeneration.json'
+        if not path.is_file():
+            continue
+        plan = json.loads(path.read_text())
+        for community in plan['communities']:
+            community['sample_id'] = mapping[community['sample_id']]
+            community['table_sample'] = mapping.get(community['table_sample'], community['table_sample'])
+            community['source_run'] = f'run{index}'
+            lineage = community.get('lineage') or {}
+            lineage['source_samples'] = [mapping.get(name, name) for name in lineage.get('source_samples', [])]
+            from samovar.seqio import _library_scope
+            for library in community['libraries']:
+                if library.get('pool'):
+                    library['pool'] = _library_scope(f'run{index}', library['pool'])
+        references.update({f'run{index}/{key}': value for key, value in plan.get('references', {}).items()})
+        plans.append(plan)
+    if plans:
+        merged = {'schema_version': 1, 'mode': 'merged', 'configuration': plans[0]['configuration'],
+                  'references': references, 'source_plans': plans,
+                  'communities': [c for plan in plans for c in plan['communities']]}
+        (dest / 'regenerated/.regeneration.json').write_text(json.dumps(merged, indent=2) + '\n')
+
+
 def _stage_run(src: Path, stage: Path, dest: Path, mode: str,
                mapping: Dict[str, str], label: str) -> None:
     """Stage names consistently; never rewrite or relink the source run."""
@@ -491,7 +684,16 @@ def _stage_run(src: Path, stage: Path, dest: Path, mode: str,
                     shutil.copy2(path, target)
                     continue
                 if "sample" in frame:
+                    original_samples = frame['sample'].astype(str).copy()
                     frame["sample"] = frame["sample"].map(lambda x: mapping.get(str(x), x))
+                    if {'seq', 'library_id', 'read_id'} <= set(frame):
+                        from samovar.seqio import _library_scope
+                        old = [_library_scope(sample, str(lib)) + '__' + str(read)
+                               for sample,lib,read in zip(original_samples,frame.library_id,frame.read_id)]
+                        new = [_library_scope(str(sample), str(lib)) + '__' + str(read)
+                               for sample,lib,read in zip(frame['sample'],frame.library_id,frame.read_id)]
+                        scoped = frame['seq'].astype(str).eq(pd.Series(old, index=frame.index))
+                        frame.loc[scoped,'seq'] = pd.Series(new,index=frame.index)[scoped]
                 frame.rename(columns={"N_" + old: "N_" + new for old, new in mapping.items()}, inplace=True)
                 frame.to_csv(target, index=False)
             else:
@@ -532,6 +734,7 @@ def merge_runs(
     sample_maps = _sample_maps(runs, mode_s, prefix_runs)
     samples = [target for mapping in sample_maps for target in mapping.values()]
     annotators = assert_matching_annotators(runs)
+    _check_artifact_compatibility(runs, mode_s)
     if dest.exists() and any(dest.iterdir()):
         if not force:
             raise MergeError(
@@ -552,6 +755,17 @@ def merge_runs(
         _write_combined(combined)
         _write_abundance(abundance)
     _rewrite_paths(dest, runs, dest)
+    _merge_profiles(runs, dest, mode_s, sample_maps)
+    _merge_manifests(runs, dest, mode_s, sample_maps)
+    if mode_s == 'regenerated':
+        _merge_regeneration_plans(runs, dest, sample_maps)
+    from samovar.branch import _copy_tree
+    for rel in ('MAG', 'kmer_cluster_models'):
+        if (primary / rel).exists():
+            _copy_tree(primary / rel, dest / rel)
+    _rewrite_paths(dest, runs, dest)
+    from samovar.branch import localize_inputs
+    localize_inputs(dest, dest)
     pipe = dest / ".log" / "samovar.sh"
     if pipe.is_file():
         write_active_pipeline(dest, "samovar.sh")
@@ -565,6 +779,7 @@ def merge_runs(
         "source_prepare_args": {str(src): load_prepare_hydra_args(src) for src in runs},
         "annotators": annotators,
         "checkpoints": marked,
+        "invalidated": ['resampled_training_table', 'trained_models', 'reprofiled_profiles', 'downstream_reports'],
         "next_step": (
             "viz_initial" if mode_s == "initial" else "viz_regenerated"
         ),

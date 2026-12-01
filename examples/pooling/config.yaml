@@ -1,7 +1,8 @@
-# Four biological samples, two taxonomic-binning pools.
+# Four biological samples, two shared binning/assembly pools.
 pool_groups:
   pool_a: ['1', '2']
   pool_b: ['3', '4']
 routing:
   initial:
     kraken2: {pool: pool}
+    assembly: {pool: pool}

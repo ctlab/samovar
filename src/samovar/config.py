@@ -275,6 +275,12 @@ def _portable_annotator_cmd(cmd: str, *, allow_python_script: bool = False) -> s
     In-tree modules are stored as ``python -m samovar.<module>``.
     Warns (does not fail) if some other token is not on PATH and not in config.
     """
+    if not allow_python_script:
+        from samovar.main_config import lookup_tool_record
+        from samovar.paths import load_config
+        token = (command_argv(cmd) or [''])[0]
+        record = lookup_tool_record(load_config(), token) or {}
+        allow_python_script = record.get('type') == 'profiler'
     from samovar.paths import resolve_executable
 
     text = (cmd or "").strip()
@@ -774,6 +780,15 @@ def record_reads_manifest(output_dir: str, manifest_path: str, rows: List[Dict[s
             previous = loaded
             old_hash = str((loaded.get("reads_manifest") or {}).get("sha256") or "")
     cleared: List[str] = []
+    files = {}
+    for row in rows:
+        path = Path(row['path'])
+        if path.is_file():
+            stat = path.stat()
+            files[str(path)] = [stat.st_size, stat.st_mtime_ns]
+    old_files = (previous.get('reads_manifest') or {}).get('files')
+    if old_hash == digest and old_files is not None and old_files != files:
+        raise ValueError('Manifest source files changed; use a fresh run or branch instead of stale read checkpoints')
     if old_hash and old_hash != digest:
         from samovar.exec_control import CHECKPOINT_STEPS, clear_checkpoints
 
@@ -783,7 +798,7 @@ def record_reads_manifest(output_dir: str, manifest_path: str, rows: List[Dict[s
             if name == "viz_reprofiled":
                 break
     shutil.copy2(manifest_path, log / "reads_manifest.tsv")
-    previous["reads_manifest"] = {"schema_version": 1, "sha256": digest}
+    previous["reads_manifest"] = {"schema_version": 1, "sha256": digest, 'files': files}
     stamp_path.write_text(json.dumps(previous, indent=2) + "\n", encoding="utf-8")
     return cleared
 
@@ -1373,6 +1388,9 @@ class PipelineConfig:
             manifest = load_manifest(parent)
             if manifest and (manifest.get("input") or {}).get("kind") == "fastq-bootstrap":
                 config.input_dir = str(Path(config.output_dir) / "initial")
+                child_manifest = Path(config.output_dir) / 'reads_manifest.tsv'
+                if child_manifest.is_file():
+                    config.reads_manifest = str(child_manifest)
                 rewritten = Path(config.output_dir) / ".log" / "bootstrap_truth.tsv"
                 if rewritten.is_file():
                     config.initial_ground_truth_table = str(rewritten)
@@ -3078,13 +3096,6 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
 
     try:
         config = PipelineConfig.from_args(args)
-        if config.reads_rows:
-            record_reads_manifest(config.output_dir, config.reads_manifest, config.reads_rows)
-            from samovar.seqio import stage_manifest_rows
-            from samovar.exec_control import should_skip
-
-            if not should_skip(config.output_dir, "setup_reads"):
-                stage_manifest_rows(config.reads_rows, Path(config.output_dir) / "initial")
         from samovar.repeats import prepare_package
 
         repeat_manifest = prepare_package(config)
@@ -3103,6 +3114,7 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
                 root,
                 args.input_dir or config.input_dir,
                 getattr(config, "initial_ground_truth_table", None),
+                rows=config.reads_rows,
             )
             manifest = load_manifest(root)
         for row in manifest["repeats"]:
@@ -3121,6 +3133,12 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
             setup_pipeline(child_args)
         print(f"Repeat package: {repeat_manifest}")
         return {"repeats": str(repeat_manifest)}
+    if config.reads_rows:
+        record_reads_manifest(config.output_dir, config.reads_manifest, config.reads_rows)
+        from samovar.seqio import stage_manifest_rows
+        from samovar.exec_control import should_skip
+        if not should_skip(config.output_dir, 'setup_reads'):
+            stage_manifest_rows(config.reads_rows, Path(config.output_dir) / 'initial')
     try:
         from samovar.genome_cache import remember_prepare_genome_paths
 
@@ -3163,6 +3181,10 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
         record_argv = sys.argv[1:]
         if added or branched:
             record_argv = _argv_from_args("prepare", _ns_to_dict(args))
+        elif getattr(args, '_repeat_child', False):
+            from samovar.repro import drop_argv_options, rewrite_output_dir_argv
+            record_argv = drop_argv_options(record_argv, {'--repeat'})
+            record_argv = rewrite_output_dir_argv(record_argv, config.output_dir)
         record_stage(
             "prepare",
             config.output_dir,

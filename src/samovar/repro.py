@@ -538,6 +538,19 @@ def patch_argv_overrides(argv: Sequence[str], stage: str, extra: Sequence[str]) 
     return out
 
 
+def drop_argv_options(argv: Sequence[str], flags: set) -> List[str]:
+    """Remove value options, accepting both --flag value and --flag=value."""
+    result = []
+    tokens = iter(argv)
+    for token in tokens:
+        if token.split('=', 1)[0] in flags:
+            if '=' not in token:
+                next(tokens, None)
+        else:
+            result.append(token)
+    return result
+
+
 def rewrite_output_dir_argv(argv: Sequence[str], output_dir: str) -> List[str]:
     out: List[str] = []
     i = 0
@@ -794,6 +807,25 @@ def export_run(
         payload.mkdir()
         db_map: List[str] = []
         if mode == "full":
+            source_root = hydra_root.parent
+            if (source_root / '.log/configs/config_init.yaml').is_file():
+                from samovar.branch import _copy_tree, localize_inputs
+                from samovar.merge import _rewrite_paths
+                portable = payload / 'run'
+                for rel in ('.log/configs', '.hydra', '.generate', 'initial', 'reads_manifest.tsv',
+                            'initial_profiles', 'regenerated_profiles', 'reprofiled_profiles',
+                            'MAG', 'kmer_cluster_models'):
+                    artifact = source_root / rel
+                    if artifact.exists():
+                        _copy_tree(artifact, portable / rel)
+                models = source_root / 'reprofiled_annotations'
+                if models.is_dir():
+                    for artifact in models.iterdir():
+                        if artifact.suffix in {'.json', '.joblib'} or artifact.name == 'resampled_training_table.csv':
+                            _copy_tree(artifact, portable / 'reprofiled_annotations' / artifact.name)
+                _rewrite_paths(portable, [source_root], portable)
+                localize_inputs(source_root, portable)
+                (payload / 'run.json').write_text(json.dumps({'version': 1, 'root': str(portable)}))
             databases = _plain(snap.get("databases"), {}) or {}
             for tool, rows in databases.items():
                 for row in rows or []:
@@ -933,7 +965,8 @@ def _bundle_readme(mode: str) -> str:
         "Hydra saved the composed config in .hydra/ (config.yaml, overrides.yaml).\n"
         "Used genomes are listed under genomes.used (not packed as FASTA).\n"
         "Databases are recorded as lazy-download recipes, not copied.\n"
-        "Relative inputs are resolved from the working directory saved in .hydra,\n"
+        "Full bundles include staged inputs, manifests, typed profiles and saved models.\n"
+        "Slim bundles resolve inputs from the working directory saved in .hydra,\n"
         "not from this folder. --output_dir is relative to where you run the command.\n\n"
         "  bash install.sh\n"
         "  samovar reproduce . --output_dir ./rerun\n"
@@ -1003,6 +1036,19 @@ def reproduce(
     wanted = [s for s in wanted if s]
     extra = [str(x) for x in (extra_overrides or []) if str(x).strip()]
     origin = _recorded_cwd(snap, hydra_root)
+    portable = work / 'payload' / 'run'
+    portable_stamp = work / 'payload' / 'run.json'
+    if portable_stamp.is_file():
+        stamp = json.loads(portable_stamp.read_text())
+        if stamp.get('version') != 1:
+            raise ValueError('Unsupported portable run bundle; export it again with this SAMOVAR version')
+        from samovar.merge import _rewrite_paths
+        if not dry_run:
+            from samovar.branch import _copy_tree
+            persistent = Path(output_dir).expanduser().resolve() / '.log' / 'reproduction_inputs'
+            _copy_tree(portable, persistent)
+            portable = persistent
+        _rewrite_paths(portable, [Path(stamp['root'])], portable)
     code = 0
     for stage in wanted:
         block = _plain(snap.get(stage), {}) or {}
@@ -1014,6 +1060,15 @@ def reproduce(
                 args[key] = value
         block = dict(block)
         block["args"] = args
+        if stage == 'prepare' and portable_stamp.is_file():
+            args['input_config'] = str(portable / '.log' / 'branch_input.yaml')
+            args['input_dir'] = str(portable / 'initial')
+            argv0 = list(block.get('argv') or _argv_from_args(stage, args))
+            argv0 = drop_argv_options(argv0, {'--input_dir', '--input-dir', '-i', '--input_config'})
+            if args.get('repeat') is None:
+                argv0 = drop_argv_options(argv0, {'--repeat'})
+            block['argv'] = patch_argv_overrides(argv0, stage, [
+                'prepare.input_config=' + args['input_config']])
         if extra:
             argv0 = list(block.get("argv") or _argv_from_args(stage, args))
             block["argv"] = patch_argv_overrides(argv0, stage, extra)

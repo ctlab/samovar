@@ -246,6 +246,9 @@ def _retarget_init_config(
     out["annotation_dir"] = str(dest / "initial_annotations")
     out["truth_table"] = ""
     out["profile_inputs"] = {}
+    # The new sample must never inherit the training run's read membership.
+    out['reads_manifest'] = ''
+    out['manifest_annotations'] = False
     if cfg.get("mag_catalog_root"):
         out["mag_catalog_root"] = str(dest / "MAG")
         # New samples are queries against the trained run's frozen reference,
@@ -270,6 +273,8 @@ def _retarget_annotation2iss(cfg: Dict[str, Any], dest: Path, cores: int) -> Dic
     out["abundance_dir"] = str(dest / "regenerated" / ".regenerated_abundance")
     out["output_dir"] = str(dest / "regenerated")
     out["cores"] = cores
+    out['run_dir'] = str(dest)
+    out['initial_reads_manifest'] = str(dest / 'reads_manifest.tsv')
     return out
 
 
@@ -301,7 +306,8 @@ def _run_annotators(
     cfg_path = dest / ".log" / "configs" / "config_init.yaml"
     _dump_yaml(cfg_path, config)
     snakefile = repo_root() / "workflow" / "annotators" / "Snakefile"
-    snakemake = shutil.which("snakemake")
+    from samovar.paths import resolve_executable
+    snakemake = resolve_executable('snakemake', tool_key='snakemake')
     if snakemake:
         cmd = [
             snakemake,
@@ -430,6 +436,8 @@ def apply_pipeline(
     if has_profilers and method != "none" and not full and not profile_model.is_file():
         raise MissingModelError(f"normal apply requires saved profile model {profile_model}")
     group_models = saved_group_models(state.root)
+    if not full and has_read_tools and state.model_path is None and group_models:
+        raise MissingModelError('Grouped models require an explicit new-sample group assignment; use a single saved model for apply')
     if not full and has_read_tools and state.model_path is None and not group_models:
         raise MissingModelError(
             f"normal apply requires {state.root}/reprofiled_annotations/trained_model.joblib"
@@ -481,6 +489,13 @@ def apply_pipeline(
     if (state.root / "kmer_cluster_models").is_dir():
         shutil.copytree(state.root / "kmer_cluster_models", dest / "kmer_cluster_models", dirs_exist_ok=True)
     init_cfg = _retarget_init_config(state.init_config, dest, cores, limit)
+    manifest = src_reads / 'reads_manifest.tsv'
+    if manifest.is_file():
+        from samovar.config import load_reads_manifest, write_reads_manifest
+        rows = load_reads_manifest(str(manifest))
+        init_cfg['reads_manifest'] = write_reads_manifest(str(dest / 'reads_manifest.tsv'), rows)
+    elif init_cfg.get('routing'):
+        raise IncompatibleInputError('Routed apply requires reads_manifest.tsv for the new input; training sample pools cannot be inherited')
     reference = (
         Path(state.regenerated_annotations)
         if state.regenerated_annotations is not None
@@ -492,7 +507,11 @@ def apply_pipeline(
     for step in steps:
         if step == "setup_reads":
             (dest / "initial").mkdir(parents=True, exist_ok=True)
-            link_or_copy_reads(src_reads, dest / "initial")
+            if init_cfg.get('reads_manifest'):
+                from samovar.seqio import stage_manifest_rows
+                stage_manifest_rows(rows, dest / 'initial')
+            else:
+                link_or_copy_reads(src_reads, dest / "initial")
             validate_fastq_directory(dest / "initial")
         elif step == "qc_initial":
             trim_stage(dest, "initial", qc_cfg)

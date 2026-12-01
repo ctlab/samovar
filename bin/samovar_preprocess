@@ -469,6 +469,8 @@ def main():
             'Positive integer. Omit it to keep one run directory. '
             '1 or more writes .log/repeats.json and out_0001… and does not '
             'prepare a pipeline in the package root. CLI overrides YAML repeat. '
+            'Ready FASTQ or manifest libraries are bootstrapped with paired ends together; '
+            'interleaved libraries become PE while retaining pool/hybrid metadata. '
             'A generated package must already come from samovar generate.'
         ),
     )
@@ -738,4 +740,4 @@ def main():
     print(f"Generated pipeline: {result['pipeline']}")
 
 if __name__ == "__main__":
-    main() 
+    main()

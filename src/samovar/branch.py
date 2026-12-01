@@ -174,8 +174,8 @@ def copy_run_until(
     dst = as_path(dest).resolve()
     if not src.is_dir():
         raise ValueError(f"branch source is not a directory: {src}")
-    if src == dst:
-        raise ValueError("branch source and destination must differ")
+    if src == dst or src in dst.parents or dst in src.parents:
+        raise ValueError("branch source and destination must not contain one another")
     gaps = check_startpoint(src, start=start_s)
     if gaps:
         raise ValueError(
@@ -190,7 +190,7 @@ def copy_run_until(
     dst.mkdir(parents=True, exist_ok=True)
 
     copied: List[str] = []
-    always = (".hydra", ".generate", ".database", "reads", "MAG", "kmer_cluster_models")
+    always = (".hydra", ".generate", ".database", "reads", "reads_manifest.tsv", "MAG", "kmer_cluster_models")
     for rel in always:
         piece = src / rel
         if piece.is_symlink() and not piece.exists():
@@ -219,6 +219,10 @@ def copy_run_until(
             _copy_tree(piece, dst / rel)
             copied.append(rel)
 
+    from samovar.merge import _rewrite_paths
+    _rewrite_paths(dst, [src], dst)
+    localize_inputs(src, dst)
+
     meta = {
         "source": str(src),
         "startpoint": start_s,
@@ -227,6 +231,111 @@ def copy_run_until(
     }
     write_branch_meta(dst, meta)
     return meta
+
+
+def localize_inputs(source: Path, dest: Path) -> Path:
+    """Give a copied run its own prepare input and staged manifest paths."""
+    from samovar.config import load_reads_manifest, write_reads_manifest, record_reads_manifest
+    from samovar.seqio import _library_scope, find_fastq_mate
+
+    cfgdir = dest / '.log' / 'configs'
+    def config(name):
+        path = cfgdir / name
+        return yaml.safe_load(path.read_text()) or {} if path.is_file() else {}
+    init = config('config_init.yaml')
+    scoring = config('config_scoring.yaml')
+    regen = config('config_annotation2iss.yaml')
+    args = load_prepare_hydra_args(source)
+    original = Path(str(args.get('input_config') or ''))
+    inputs = yaml.safe_load(original.read_text()) or {} if original.is_file() else {}
+    inputs['input_dir'] = str(dest / 'initial')
+    inputs['routing'] = {'initial': init.get('routing') or {},
+                         'regenerated': config('config_reannotate.yaml').get('routing') or {}}
+    inputs['regeneration'] = regen.get('regeneration') or {}
+    if regen.get('regeneration_mode'):
+        inputs['regeneration_mode'] = regen['regeneration_mode']
+    manifest = Path(str(init.get('reads_manifest') or ''))
+    if manifest.is_relative_to(dest) and not manifest.is_file():
+        original_manifest = source / manifest.relative_to(dest)
+        if original_manifest.is_file():
+            _copy_tree(original_manifest, manifest)
+    if manifest.is_file():
+        rows = load_reads_manifest(manifest)
+        normalized = []
+        for row in rows:
+            if row['layout'] == 'interleaved':
+                scope = _library_scope(row['sample_id'], row['library_id'])
+                pair = [find_fastq_mate(dest / 'initial', scope, mate) for mate in ('R1','R2')]
+                if all(pair):
+                    normalized.extend({**row, 'layout':'pe', 'mate':mate, 'path':str(path)}
+                                      for mate,path in zip(('R1','R2'),pair))
+                    continue
+            mate = row['mate'] or 'R1'
+            path = find_fastq_mate(dest / 'initial', _library_scope(row['sample_id'], row['library_id']), mate)
+            if path is None:
+                # A branch before setup may not have staged reads yet.
+                old = Path(row['path'])
+                path = dest / '.log' / 'inputs' / 'reads' / _library_scope(row['sample_id'], row['library_id']) / old.name
+                _copy_tree(old, path)
+            row['path'] = str(path)
+            normalized.append(row)
+        rows = normalized
+        target = dest / '.log' / 'inputs' / 'branch_reads_manifest.tsv'
+        inputs['reads_manifest'] = write_reads_manifest(str(target), rows)
+        if (dest / 'reads_manifest.tsv').is_file():
+            write_reads_manifest(str(dest / 'reads_manifest.tsv'), rows)
+        # Relocating an identical input is not a data change. Establish the new
+        # path stamp without clearing the copied completed stages.
+        stamp = dest / '.log' / 'artifact_schemas.json'
+        previous = stamp.read_text() if stamp.is_file() else None
+        if stamp.exists():
+            stamp.unlink()
+        record_reads_manifest(str(dest), str(target), rows)
+        if previous:
+            import json
+            merged = json.loads(previous)
+            merged.update(json.loads(stamp.read_text()))
+            stamp.write_text(json.dumps(merged, indent=2) + '\n')
+    for key in ('profile_inputs', 'profile_truth', 'profile_corrector', 'profile_references', 'initial_ground_truth_table'):
+        if key in scoring:
+            inputs[key] = scoring[key]
+    def capture(value, label):
+        if isinstance(value, dict):
+            return {key: capture(item, label + '_' + str(key)) for key, item in value.items()}
+        if isinstance(value, list):
+            return [capture(item, label + '_' + str(i)) for i, item in enumerate(value)]
+        if isinstance(value, str):
+            path = Path(value)
+            if path.is_relative_to(dest) and not path.is_file():
+                original = source / path.relative_to(dest)
+                if original.is_file():
+                    _copy_tree(original, path)
+        if isinstance(value, str) and Path(value).is_file():
+            path = Path(value)
+            if not path.is_relative_to(dest):
+                target = dest / '.log' / 'inputs' / label / path.name
+                _copy_tree(path, target)
+                sidecar = path.with_suffix('.profile.json')
+                if sidecar.is_file():
+                    _copy_tree(sidecar, target.with_suffix('.profile.json'))
+                return str(target)
+        return value
+    for key in ('profile_inputs', 'profile_truth', 'initial_ground_truth_table', 'samples_metadata'):
+        if key in inputs:
+            inputs[key] = capture(inputs[key], key)
+    if init.get('truth_table'):
+        inputs['initial_ground_truth_table'] = capture(init['truth_table'], 'read_truth')
+    path = dest / '.log' / 'branch_input.yaml'
+    path.write_text(yaml.safe_dump(inputs, sort_keys=False))
+    snapshot = dest / '.hydra' / 'config.yaml'
+    if snapshot.is_file():
+        data = yaml.safe_load(snapshot.read_text()) or {}
+        saved = (data.get('prepare') or {}).get('args') or {}
+        for key in ('resampling_config', 'samples_metadata', 'initial_ground_truth_table'):
+            if saved.get(key):
+                saved[key] = capture(saved[key], key)
+        snapshot.write_text(yaml.safe_dump(data, sort_keys=False))
+    return path
 
 
 def _overlay_cli(merged: Dict[str, Any], args: Any) -> Dict[str, Any]:
@@ -272,6 +381,9 @@ def maybe_merge_branch_prepare(args: Any) -> Tuple[Any, bool]:
     if start_s:
         merged["startpoint"] = canonicalize_step(str(start_s))
     merged["output_dir"] = out_dir
+    local_input = as_path(out_dir) / '.log' / 'branch_input.yaml'
+    if branched and local_input.is_file() and not getattr(args, 'input_config', None) and not getattr(args, 'input_dir', None):
+        merged['input_config'] = str(local_input)
     merged.pop("add_annotator", None)
     ns = Namespace(**merged)
     ns.add_annotator = False

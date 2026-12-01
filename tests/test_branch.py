@@ -227,7 +227,7 @@ def test_branch_preserves_inherited_input_config(tmp_path, monkeypatch):
     monkeypatch.setattr(branch, 'load_prepare_hydra_args', lambda _: {'input_config': config})
     args, branched = branch.maybe_merge_branch_prepare(_ns(output_dir=str(dest)))
     assert branched
-    assert args.input_config == config
+    assert args.input_config == str(dest / '.log' / 'branch_input.yaml')
     assert args.input_dir == str(dest / "initial")
     assert args._use_branch_initial is True
 
@@ -282,3 +282,78 @@ def test_changed_manifest_hash_clears_read_checkpoints_only_after_a_stamp(tmp_pa
     assert listed_done(run) == ["setup_reads"]
     record_reads_manifest(run, manifest, [{"sample_id": "s", "path": "/b"}])
     assert listed_done(run) == []
+
+
+def test_branch_localizes_manifest_truth_and_resampling_input(tmp_path):
+    import shutil
+    import json
+    from samovar.config import write_reads_manifest, load_reads_manifest
+
+    src = _seed_run(tmp_path / 'source')
+    external = tmp_path / 'external'
+    external.mkdir()
+    fastq = external / 'sample.fastq'
+    fastq.write_text('@r|taxid:562\nACGT\n+\nIIII\n')
+    manifest = write_reads_manifest(str(external / 'reads.tsv'), [
+        {'sample_id': 'S', 'library_id': 'ont', 'technology': 'ont', 'layout': 'se',
+         'mate': '', 'path': str(fastq), 'pool': 'p', 'settings': 'reads_generator=nanosim'}])
+    cfg = src / '.log/configs/config_init.yaml'
+    init = yaml.safe_load(cfg.read_text())
+    init['reads_manifest'] = manifest
+    cfg.write_text(yaml.safe_dump(init))
+    resampling = external / 'resampling.yaml'
+    resampling.write_text('columns: [taxID_dummy]\n')
+    snapshot = src / '.hydra/config.yaml'
+    saved = yaml.safe_load(snapshot.read_text())
+    saved['prepare']['args']['resampling_config'] = str(resampling)
+    snapshot.write_text(yaml.safe_dump(saved))
+    dest = tmp_path / 'branch'
+    copy_run_until(src, dest, 'regenerate_tables')
+    shutil.rmtree(src.parent)
+    shutil.rmtree(external)
+    inputs = yaml.safe_load((dest / '.log/branch_input.yaml').read_text())
+    rows = load_reads_manifest(inputs['reads_manifest'])
+    assert rows[0]['sample_id'] == 'S' and rows[0]['pool'] == 'p'
+    assert Path(rows[0]['path']).is_relative_to(dest)
+    assert Path(rows[0]['path']).read_text().startswith('@r|taxid:562')
+    hydra = yaml.safe_load((dest / '.hydra/config.yaml').read_text())
+    assert Path(hydra['prepare']['args']['resampling_config']).read_text() == 'columns: [taxID_dummy]\n'
+    stamp = json.loads((dest / '.log/artifact_schemas.json').read_text())
+    assert stamp['reads_manifest']['schema_version'] == 1
+    assert 'combine_initial' in listed_done(dest)
+
+
+def test_full_export_reproduce_keeps_inputs_after_original_and_extraction_removed(tmp_path, monkeypatch):
+    import shutil
+    from samovar.repro import export_run, reproduce
+    from samovar.config import write_reads_manifest, load_reads_manifest
+    source = _seed_run(tmp_path / 'source')
+    truth = source / '.log' / 'bootstrap_truth.tsv'
+    truth.write_text('seq\ttaxid\nr\t562\n')
+    cfgpath = source / '.log/configs/config_init.yaml'
+    cfg = yaml.safe_load(cfgpath.read_text())
+    cfg['truth_table'] = str(truth)
+    cfg['reads_manifest'] = write_reads_manifest(str(source / '.log/inputs/owned_manifest.tsv'), [
+        {'sample_id':'S', 'library_id':'short', 'technology':'illumina', 'layout':'pe',
+         'mate':mate, 'path':str(source / 'initial' / f'1_full_{mate}.fastq')}
+        for mate in ('R1','R2')])
+    cfgpath.write_text(yaml.safe_dump(cfg))
+    archive = tmp_path / 'full.tgz'
+    export_run(source, archive, mode='full')
+    shutil.rmtree(source.parent)
+    captured = []
+    monkeypatch.setattr('samovar.repro.compare_tools', lambda snap: [])
+    def replay(stage, block, output_dir, **kwargs):
+        if stage == 'prepare':
+            inputs = yaml.safe_load(Path(block['args']['input_config']).read_text())
+            read = Path(inputs['input_dir']) / '1_full_R1.fastq'
+            assert read.read_text() == '@r\nA\n+\nI\n'
+            assert Path(inputs['initial_ground_truth_table']).read_text() == 'seq\ttaxid\nr\t562\n'
+            rows = load_reads_manifest(inputs['reads_manifest'])
+            assert len(rows) == 2
+            assert all(Path(row['path']).is_file() and Path(row['path']).is_relative_to(Path(output_dir)) for row in rows)
+            captured.append(read)
+        return 0
+    monkeypatch.setattr('samovar.repro.run_recorded_stage', replay)
+    assert reproduce(archive, str(tmp_path / 'reproduced'), install=False) == 0
+    assert captured and captured[0].is_file()  # Temporary archive extraction has gone.

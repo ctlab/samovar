@@ -271,7 +271,7 @@ def test_apply_missing_model(tmp_path, monkeypatch):
         apply_pipeline(reads, source, tmp_path / "out", full=False)
 
 
-def test_apply_copies_group_models_without_a_single_joblib(tmp_path, monkeypatch):
+def test_apply_rejects_group_models_without_new_sample_assignment(tmp_path, monkeypatch):
     source = _source_pipeline(tmp_path, monkeypatch, with_model=False)
     models = source / "reprofiled_annotations"
     models.mkdir(parents=True)
@@ -282,10 +282,9 @@ def test_apply_copies_group_models_without_a_single_joblib(tmp_path, monkeypatch
         "samovar.apply.configured_steps",
         lambda state, *, full: ["reprofile"],
     )
-    apply_pipeline(reads, source, tmp_path / "out", full=False)
-    copied = tmp_path / "out" / "reprofiled_annotations" / "trained_model_gut.joblib"
-    assert copied.read_bytes() == b"group-model"
-    assert not (tmp_path / "out" / "reprofiled_annotations" / "trained_model.joblib").exists()
+    with pytest.raises(MissingModelError, match='new-sample group assignment'):
+        apply_pipeline(reads, source, tmp_path / "out", full=False)
+    assert not (tmp_path / 'out').exists()
 
 
 @pytest.mark.optional

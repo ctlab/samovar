@@ -765,6 +765,11 @@ def stage_manifest_rows(rows: Sequence[Mapping[str, str]], dest_dir: PathLike) -
         layout = str(row.get("layout") or "")
         if layout == "interleaved":
             staged = _link_staged_read(src, dest / f"{stem}{ext}")
+            r1, r2 = dest / f'{stem}_R1{ext}', dest / f'{stem}_R2{ext}'
+            if r1.is_file() and r2.is_file():
+                _park_interleaved(staged, dest)
+                written.extend((r1, r2))
+                continue
             written.extend(_publish_interleaved_pairs(staged, dest, stem))
             continue
         if layout == "pe":
@@ -1715,7 +1720,7 @@ def bootstrap_fastq_directory(
                                     f"truth table taxid {table_tax} disagrees with header taxid {header_tax} for {source_id}"
                                 )
                             tax = table_tax or header_tax
-                            output_id = f"b{repeat_id}_{draw:06d}|src:{source_id}"
+                            output_id = f"b{repeat_id}_{draw:06d}|library:{sample}|src:{source_id}"
                             if tax:
                                 output_id = f"{output_id}|taxid:{tax}"
                             rest = header.decode().split(maxsplit=1)

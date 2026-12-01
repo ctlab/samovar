@@ -95,7 +95,7 @@ def _normalize_colnames(columns: Iterable) -> list:
     prepared = []
     for col in columns:
         name = str(col)
-        name = name.replace("taxid", "taxID")
+        name = re.sub(r'^taxid', 'taxID', name, flags=re.IGNORECASE)
         name = re.sub(r"\.\.\.[0-9]+$", "", name)
         stripped = re.sub(r"_[0-9]+$", "", name)
         prepared.append((name, stripped))
@@ -240,7 +240,8 @@ def read_annotation_dir(
             continue
         if manifest.is_file() and "seq" not in tmp and "taxid" in tmp and any(str(c).startswith("N_") for c in tmp):
             continue  # An older profile CSV is not a per-read annotation.
-        tmp["sample"] = sample_name
+        if 'sample' not in tmp.columns:
+            tmp["sample"] = sample_name
         frames.append(tmp)
     if not frames:
         for path in sorted(data_dir.glob("combined_annotation_table*.csv")):

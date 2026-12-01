@@ -80,6 +80,11 @@ def test_external_profiler_import_and_production_launch(external_kraken_profiler
         type="external_profile", cmd="external_profile", run_name="named_profile", db_path=str(db))]}))
     cfg = PipelineConfig.from_args(Namespace(input_config=str(settings), input_dir=None,
                                             output_dir=str(wrapper.parent / "run"), kraken2=None, kaiju=None))
+    if paired:
+        import shlex
+        cfg = PipelineConfig.from_args(Namespace(input_config=None, input_dir=None,
+            output_dir=str(wrapper.parent / 'cli_run'), kraken2=None, kaiju=None,
+            cmd_named_profile=[[shlex.join(['external_profile', str(db)])]]))
     ann = cfg.annotators[0]
     assert ann.output_level == "profile"
     assert "not on PATH" not in capsys.readouterr().err

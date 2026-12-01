@@ -20,6 +20,8 @@ Header-only truth is included. ``--cleanup-tmp`` removes scratch dirs such as ``
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import shutil
 import sys
@@ -350,15 +352,47 @@ def should_skip(output_dir: PathLike, name: str, redo: Optional[bool] = None) ->
         return False
     if not (checkpoint_dir(output_dir) / f"{name}.done").is_file():
         return False
+    if name == 'reprofile':
+        signature = checkpoint_dir(output_dir) / 'reprofile.signature.json'
+        if signature.is_file():
+            saved = json.loads(signature.read_text())
+            if saved.get('version') != 1:
+                raise ValueError('Unsupported model checkpoint schema; rerun reprofile with --redo')
+            if saved != _model_signature(as_path(output_dir)):
+                clear_checkpoints(output_dir, 'reprofile')
+                clear_checkpoints(output_dir, 'viz_reprofiled')
+                return False
     return not (
         missing_profile_checkpoint_outputs(output_dir, name)
         or missing_read_checkpoint_outputs(output_dir, name)
     )
 
 
+def _model_signature(root: Path) -> dict:
+    """Fast model/config lineage check; never hash large CAT or model files."""
+    configs = {}
+    for filename in ('config_reprofiling.yaml', 'config_scoring.yaml'):
+        path = root / '.log' / 'configs' / filename
+        if path.is_file():
+            configs[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+    files = []
+    for stage in ('initial', 'regenerated'):
+        files += list((root / (stage + '_annotations')).glob('combined_annotation_table*.csv'))
+        files += list((root / (stage + '_profiles')).glob('*.json'))
+    files += list((root / 'reprofiled_annotations').glob('*.joblib'))
+    files += list((root / 'reprofiled_profiles').glob('*.json'))
+    return {'version': 1, 'configs': configs,
+            'files': {str(path.relative_to(root)): [path.stat().st_size, path.stat().st_mtime_ns] for path in files}}
+
+
 def mark_done(output_dir: PathLike, name: str) -> Path:
     dest = checkpoint_dir(output_dir)
     dest.mkdir(parents=True, exist_ok=True)
+    if name == 'reprofile':
+        signature = dest / 'reprofile.signature.json'
+        pending = signature.with_suffix('.pending.json')
+        pending.write_text(json.dumps(_model_signature(as_path(output_dir)), sort_keys=True))
+        pending.replace(signature)
     marker = dest / f"{name}.done"
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     fd, tmp_name = tempfile.mkstemp(

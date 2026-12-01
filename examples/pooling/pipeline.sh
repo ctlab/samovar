@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Four samples: pooled Kraken2 binning and per-sample assembly features.
+# Four samples: pooled binning/assembly, with original-sample mapping.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../common.sh
@@ -33,7 +33,7 @@ samovar generate --genome_dir "$SAMOVAR/data/test_genomes/meta" \
 samovar prepare --input_config "$SCRIPT_DIR/config.yaml" --output_dir "$output_dir" \
   --kraken2-test 'kraken2 pooling_test' --assembly-test 'assembly .' \
   --assembler megahit --gene-caller identity --binner identity --binner-qc identity \
-  --binner-combine identity --mag-taxonomy identity --aligner identity --mag-quantifier identity \
+  --binner-combine identity --mag-taxonomy identity --aligner minimap2 --mag-quantifier identity \
   --test-genomes --max-genomes 4 --N_reads "$reads" --N 1 --no-gpu --cores "$cores"
 samovar exec --output_dir "$output_dir"
 samovar multiqc --output_dir "$output_dir" -- --interactive

@@ -58,6 +58,22 @@ FASTQ counts, since simulation and filtering can change realized reads. Do not
 patch generated configuration or silently substitute another mode to meet a
 requested depth.
 
+For manifest inputs, keep biological sample IDs separate from library/file
+names. `--repeat` bootstraps each library independently, keeps PE mates together,
+and normalizes interleaved input to PE. Verify each child's manifest retains
+technology, pool and hybrid roles and points at that child's files. A changed
+bootstrap source requires a fresh package.
+
+Regeneration depth counts community fragments across all libraries, not each
+mate or library. Compatible libraries inherit realized initial proportions;
+`regeneration.library_weights` can override them. Conflicting library models,
+layouts or technologies require an explicit `regeneration.template`. Direct
+communities retain their source sample/profile; global concat creates a new
+synthetic pool and keeps original pools only as provenance. Inspect generated
+`reads_manifest.tsv` and `.regeneration.json` rather than inferring lineage
+from FASTQ names. Native profilers currently need a single-library regenerated
+template; unsupported combinations must fail rather than flatten libraries.
+
 A successful prepare produces configuration and `.log/samovar.sh` in the run;
 it does not mean analysis has run. Inspect the generated config/script and
 citations for the intended input, tools, database identities, resources and

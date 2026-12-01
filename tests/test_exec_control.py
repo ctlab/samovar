@@ -574,3 +574,26 @@ def test_empty_regen_with_positive_abundance_is_an_error(tmp_path):
     ok.mkdir(parents=True)
     ok.joinpath("a_concat_weighted_R1.fastq").write_text("@r\nAC\n+\nII\n")
     assert exec_control_main(["regen-reads", str(ok.parent)]) == 0
+
+
+def test_model_lineage_change_invalidates_only_reprofiling(tmp_path):
+    from samovar.exec_control import mark_done, should_skip, listed_done
+    cfg = tmp_path / '.log/configs/config_reprofiling.yaml'
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('reprofiler: rfc2\n')
+    models = tmp_path / 'reprofiled_annotations'
+    models.mkdir()
+    model = models / 'trained_model.joblib'
+    model.write_bytes(b'fitted categorical model')
+    mark_done(tmp_path, 'regenerate_reads')
+    mark_done(tmp_path, 'reprofile')
+    mark_done(tmp_path, 'viz_reprofiled')
+    assert should_skip(tmp_path, 'reprofile')
+    model.write_bytes(b'changed schema')
+    assert not should_skip(tmp_path, 'reprofile')
+    assert 'regenerate_reads' in listed_done(tmp_path)
+    assert 'viz_reprofiled' not in listed_done(tmp_path)
+    mark_done(tmp_path, 'reprofile')
+    assert should_skip(tmp_path, 'reprofile')
+    cfg.write_text('reprofiler: rfc2\nresampling: {columns: [taxID_A]}\n')
+    assert not should_skip(tmp_path, 'reprofile')

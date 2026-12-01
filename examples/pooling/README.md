@@ -12,17 +12,19 @@ and `library_id`; `seq` is the unique scoped fragment key.
 
 The script builds a small Kraken2 index from bundled genomes, generates reads,
 then uses the ordinary prepare/exec and MultiQC commands. The configuration
-selects pooling only for initial Kraken2. Assembly features run per biological
-sample, and regenerated annotation uses the ordinary direct path. Pooling of
-regenerated communities needs its own explicit manifest and routing selection.
+selects initial pooling for Kraken2 and assembly. Each pool is assembled and
+binned once, then its reference is mapped separately for each biological
+sample/library. Regeneration writes its own manifest and inherits routing:
+global concat creates one synthetic community/pool while retaining original
+sample/pool provenance.
 
-MEGAHIT is real. As in the assembly example, downstream gene/bin/taxonomy and
-mapping slots use baselines; this demonstrates integration and does not validate
+MEGAHIT, minimap2 and samtools are real. Downstream gene/bin/taxonomy and
+quantification slots use baselines; this demonstrates integration and does not validate
 MAG quality or biological taxonomy. Empty assemblies are allowed. Native
 sample-level profiler results cannot be depooled.
 
 Requirements: installed ISS, Snakemake, Kraken2 (including its builder),
-MEGAHIT and MultiQC. Executables come from the SAMOVAR install config.
+MEGAHIT, minimap2, samtools and MultiQC. Executables come from the SAMOVAR install config.
 Outputs default to `examples_outdir/pooling`. To keep a validation run elsewhere:
 
 ```bash

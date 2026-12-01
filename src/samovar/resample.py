@@ -32,9 +32,7 @@ def _frame(table: Any) -> pd.DataFrame:
 
 def _canonical_columns(columns) -> list[str]:
     """Map ``taxID_<tool>_<n>`` onto the single-database name ML already uses."""
-    from samovar.reprofiling import standardize_taxid_columns
-
-    probe = standardize_taxid_columns(pd.DataFrame(columns=[str(column) for column in columns]))
+    probe = standardize_frames(pd.DataFrame(columns=[str(column) for column in columns]))[0]
     return [str(column) for column in probe.columns]
 
 
@@ -79,9 +77,15 @@ def validate_resampling_block(block: Mapping[str, Any], output_dir=None) -> None
 
 
 def standardize_frames(*frames: pd.DataFrame) -> list[pd.DataFrame]:
-    from samovar.reprofiling import standardize_taxid_columns
+    from samovar.reprofiling import standardize_taxid_columns, annotator_taxid_columns
+    from samovar.annotation_io import _normalize_colnames
 
-    return [standardize_taxid_columns(frame) for frame in frames]
+    result = []
+    for frame in frames:
+        columns = annotator_taxid_columns(frame)
+        renamed = frame.rename(columns=dict(zip(columns, _normalize_colnames(columns))))
+        result.append(standardize_taxid_columns(renamed))
+    return result
 
 
 def _validate_columns(initial: pd.DataFrame, pools: Mapping[str, pd.DataFrame], columns) -> list[str]:

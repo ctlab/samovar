@@ -197,6 +197,9 @@ def prepare_identity(config: Any) -> Optional[tuple]:
     if getattr(config, "input_dir", None):
         kind = "reads"
         parts.append("reads:" + str(Path(config.input_dir).resolve()))
+    if getattr(config, 'reads_rows', None):
+        kind = 'reads'
+        parts.append('manifest:' + json.dumps(config.reads_rows, sort_keys=True))
     profiles = getattr(config, "profile_inputs", None) or {}
     if profiles:
         kind = kind or "profiles"
@@ -405,9 +408,45 @@ def _supplied_repeat_blocked(kind: str, count: int) -> None:
         )
 
 
-def write_fastq_bootstrap(root: Path, src: str, truth_table: Optional[str] = None) -> None:
+def _stage_bootstrap_manifest(rows, folder):
+    from samovar.seqio import stage_manifest_rows, find_fastq_mate, _library_scope
+    stage_manifest_rows(rows, Path(folder))
+    normalized = []
+    for row in rows:
+        for mate in ('R1', 'R2') if row['layout'] == 'interleaved' else (row['mate'] or 'R1',):
+            path = find_fastq_mate(folder, _library_scope(row['sample_id'], row['library_id']), mate)
+            normalized.append({**row, 'path': str(path),
+                               'layout': 'pe' if row['layout'] == 'interleaved' else row['layout'],
+                               'mate': mate if row['layout'] in {'pe', 'interleaved'} else ''})
+    return normalized
+
+
+def write_fastq_bootstrap(root: Path, src: str, truth_table: Optional[str] = None, *, rows=None) -> None:
     """Fill each child ``initial/`` with a with-replacement draw of ``src``."""
     from samovar.seqio import bootstrap_fastq_directory
+
+    if rows:
+        import tempfile
+        from samovar.config import write_reads_manifest
+        scratch = Path(root) / '.tmp'
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch, prefix='bootstrap_') as folder:
+            normalized = _stage_bootstrap_manifest(rows, folder)
+            write_fastq_bootstrap(root, folder, truth_table)
+            for child in load_manifest(root)['repeats']:
+                child_root = Path(root) / child['out_dir']
+                output = []
+                for row in normalized:
+                    name = Path(row['path']).name.removesuffix('.gz')
+                    output.append({**row, 'path': str((child_root / 'initial' / name).resolve()),
+                                   'repeat_id': child['repeat_id']})
+                write_reads_manifest(str(child_root / 'reads_manifest.tsv'), output)
+            data = load_manifest(root)
+            source = write_reads_manifest(str(Path(root) / '.log' / 'bootstrap_source_manifest.tsv'), rows)
+            data['input'].pop('source_dir', None)
+            data['input']['source_manifest'] = source
+            _atomic_json(manifest_path(root), data)
+        return
 
     data = load_manifest(root)
     if data is None:
@@ -415,6 +454,11 @@ def write_fastq_bootstrap(root: Path, src: str, truth_table: Optional[str] = Non
     base = int(data["base_seed"])
     for row in data["repeats"]:
         seed = repeat_seed(base, int(row["repeat_id"]), "fastq-bootstrap")
+        child_inputs = Path(root) / row['out_dir'] / 'initial'
+        from samovar.seqio import is_fastq_name
+        expected = [p.name.removesuffix('.gz') for p in Path(src).iterdir() if p.is_file() and is_fastq_name(p.name)]
+        if (row.get('bootstrap') or {}).get('seed') == seed and expected and all((child_inputs / name).is_file() for name in expected):
+            continue
         info = bootstrap_fastq_directory(
             src,
             Path(root) / row["out_dir"] / "initial",
@@ -427,6 +471,7 @@ def write_fastq_bootstrap(root: Path, src: str, truth_table: Optional[str] = Non
         row["bootstrap"] = info
     data["input"]["method"] = "index-with-replacement"
     data["input"]["draw"] = "source-count"
+    data['input']['source_dir'] = str(Path(src).resolve())
     _atomic_json(manifest_path(root), data)
 
 
@@ -1088,7 +1133,10 @@ def exec_package(
             failed += 1
             continue
         if stages.get("pipeline") == "succeeded" and not redo:
-            continue
+            from samovar.exec_control import should_skip
+            signature = child / '.log/checkpoints/reprofile.signature.json'
+            if not signature.is_file() or should_skip(child, 'reprofile'):
+                continue
         set_repeat_state(root, row["repeat_id"], "running", stage="pipeline")
         cmd = ["bash", str(exec_script), "--directory", str(child)]
         if redo:
@@ -1129,6 +1177,14 @@ def prepare_package(config: Any) -> Optional[Path]:
             "repeat package does not match this request: "
             f"manifest repeat={existing['repeat']}, request repeat={repeat}"
         )
+    if existing and (existing.get('input') or {}).get('kind') == 'fastq-bootstrap' and not getattr(config, 'input_dir', None) and not getattr(config, 'reads_rows', None):
+        source = existing['input']
+        if source.get('source_manifest'):
+            from samovar.config import load_reads_manifest
+            config.reads_manifest = source['source_manifest']
+            config.reads_rows = load_reads_manifest(config.reads_manifest)
+        elif source.get('source_dir'):
+            config.input_dir = source['source_dir']
     identity = prepare_identity(config)
     own_initial = (root / "initial").resolve()
     generated_here = (
@@ -1157,21 +1213,42 @@ def prepare_package(config: Any) -> Optional[Path]:
     if kind == "reads":
         from samovar.seqio import assert_bootstrap_fastq
 
-        assert_bootstrap_fastq(
-            config.input_dir,
-            getattr(config, "initial_ground_truth_table", None),
-        )
+        if getattr(config, 'reads_rows', None):
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix='samovar-bootstrap-check-') as folder:
+                _stage_bootstrap_manifest(config.reads_rows, folder)
+                assert_bootstrap_fastq(folder, getattr(config, 'initial_ground_truth_table', None))
+        else:
+            assert_bootstrap_fastq(config.input_dir, getattr(config, 'initial_ground_truth_table', None))
         kind = "fastq-bootstrap"
     _supplied_repeat_blocked(kind, int(repeat))
-    return publish_package(
+    fingerprint = None
+    if kind == 'fastq-bootstrap':
+        from samovar.seqio import list_r1_files, find_fastq_mate, sample_name_from_r1
+        rows = getattr(config, 'reads_rows', None) or []
+        files = [Path(row['path']) for row in rows]
+        if not files:
+            for path in list_r1_files(config.input_dir):
+                files.append(path)
+                mate = find_fastq_mate(config.input_dir, sample_name_from_r1(path), 'R2')
+                if mate is not None:
+                    files.append(mate)
+        fingerprint = {str(path.resolve()): [path.stat().st_size, path.stat().st_mtime_ns] for path in files}
+        old = root / '.log' / 'bootstrap_inputs.json'
+        if old.is_file() and json.loads(old.read_text()) != fingerprint:
+            raise ValueError('Bootstrap source files changed; create a fresh repeat package')
+    published = publish_package(
         root,
         count=repeat,
-        base_seed=int(getattr(config, "regeneration_seed", None) or 42),
+        base_seed=int(config.regeneration_seed if getattr(config, 'regeneration_seed', None) is not None else 42),
         kind=kind,
         identity=ident,
         settings={"mode": getattr(config, "mode", "full")},
         adopt_without_identity=adopt,
     )
+    if fingerprint is not None:
+        _atomic_json(root / '.log' / 'bootstrap_inputs.json', fingerprint)
+    return published
 
 
 if __name__ == "__main__":
