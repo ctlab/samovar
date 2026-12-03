@@ -379,6 +379,7 @@ def _model_signature(root: Path) -> dict:
     for stage in ('initial', 'regenerated'):
         files += list((root / (stage + '_annotations')).glob('combined_annotation_table*.csv'))
         files += list((root / (stage + '_profiles')).glob('*.json'))
+        files += list((root / (stage + '_profiles')).glob('*.csv'))
     files += list((root / 'reprofiled_annotations').glob('*.joblib'))
     files += list((root / 'reprofiled_profiles').glob('*.json'))
     return {'version': 1, 'configs': configs,

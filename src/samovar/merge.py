@@ -149,6 +149,7 @@ def sample_names_for_run(output_dir: PathLike, mode: str) -> List[str]:
     root = as_path(output_dir)
     mode_s = canonicalize_mode(mode)
     names: List[str] = []
+    manifested = set()
     from samovar.config import load_reads_manifest
     for filename in ('config_init.yaml', 'config_reannotate.yaml') if mode_s == 'regenerated' else ('config_init.yaml',):
         cfgpath = root / '.log' / 'configs' / filename
@@ -156,10 +157,12 @@ def sample_names_for_run(output_dir: PathLike, mode: str) -> List[str]:
         manifest = Path(str(cfg.get('reads_manifest') or ''))
         if manifest.is_file():
             names.extend(row['sample_id'] for row in load_reads_manifest(manifest))
+            manifested.add('initial' if filename == 'config_init.yaml' else 'regenerated')
     for stage in ('initial_profiles', 'regenerated_profiles') if mode_s == 'regenerated' else ('initial_profiles',):
         names.extend(_abundance_sample_names(root / stage))
-    names.extend(list_fastq_samples(root / "initial"))
-    names.extend(list_fastq_samples(root / "initial_trimmed"))
+    if 'initial' not in manifested:
+        names.extend(list_fastq_samples(root / "initial"))
+        names.extend(list_fastq_samples(root / "initial_trimmed"))
     names.extend(_annotation_sample_names(root / "initial_annotations"))
     names.extend(_abundance_sample_names(root / "initial_abundance"))
     names.extend(
@@ -168,8 +171,9 @@ def sample_names_for_run(output_dir: PathLike, mode: str) -> List[str]:
         )
     )
     if mode_s == "regenerated":
-        names.extend(list_fastq_samples(root / "regenerated"))
-        names.extend(list_fastq_samples(root / "regenerated_trimmed"))
+        if 'regenerated' not in manifested:
+            names.extend(list_fastq_samples(root / "regenerated"))
+            names.extend(list_fastq_samples(root / "regenerated_trimmed"))
         names.extend(_annotation_sample_names(root / "regenerated_annotations"))
         names.extend(
             _abundance_sample_names(
@@ -489,6 +493,13 @@ def _sample_maps(runs: Sequence[Path], mode: str, prefix_runs: bool) -> List[Dic
 
 
 def _sample_filename(name: str, mapping: Dict[str, str]) -> Optional[str]:
+    from samovar.seqio import _library_scope, is_fastq_name
+
+    if is_fastq_name(name):
+        for sample in sorted(mapping, key=len, reverse=True):
+            old = _library_scope(sample, '')
+            if name.startswith(old):
+                return _library_scope(mapping[sample], '') + name[len(old):]
     for sample in sorted(mapping, key=len, reverse=True):
         if name == sample or any(name.startswith(sample + sep) for sep in ("_", ".")):
             return mapping[sample] + name[len(sample):]
