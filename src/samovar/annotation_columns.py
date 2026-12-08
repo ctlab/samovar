@@ -93,6 +93,25 @@ def feat_annotator_columns(columns: Iterable) -> List:
     return [col for col in columns if is_feat_column(col)]
 
 
+def confidence_columns(columns: Iterable) -> dict:
+    """Bind each optional ``<output>_confidence`` to its exact raw/combined output.
+
+    Unbound legacy fields such as ``confidence`` and ``feat_confidence`` are
+    not output-specific confidence and do not enter consensus decisions.
+    """
+    columns = list(columns)
+    bindings = {}
+    for col in columns:
+        name = _name(col)
+        if not name.lower().endswith('_confidence') or name.lower() == 'feat_confidence':
+            continue
+        target = name[:-len('_confidence')]
+        if target not in columns or not (is_tax_column(target) or is_allowed_feature_column(target)):
+            raise ValueError(f'Confidence column {name!r} has no tax/feature output {target!r}')
+        bindings[col] = target
+    return bindings
+
+
 def is_allowed_feature_column(col) -> bool:
     """Raw feature columns a custom table may emit.
 
@@ -146,6 +165,8 @@ def classify_raw_columns(columns: Iterable) -> Tuple[Optional[object], List, Lis
     seq_col = None
     tax_cols: List = []
     feat_cols: List = []
+    columns = list(columns)
+    confidence_columns(columns)
     for col in columns:
         name = _name(col)
         low = name.lower()
@@ -186,7 +207,7 @@ def prefix_tool_columns(df: pd.DataFrame, tool: str, run_id: int) -> pd.DataFram
     Tax: ``taxID_{tool}_{run_id}[_id]``. Feature: ``feat_{tool}_{run_id}[_id]``.
     Feature ``id`` is omitted only when the extractor emits a single unnamed column.
     """
-    if df is None or df.empty:
+    if df is None:
         return pd.DataFrame()
     work = df.copy()
     seq_col, tax_cols, feat_cols = classify_raw_columns(work.columns)
@@ -219,6 +240,9 @@ def prefix_tool_columns(df: pd.DataFrame, tool: str, run_id: int) -> pd.DataFram
     if "seq" in work.columns:
         cols.append("seq")
     cols.extend(keep)
+    for col, target in confidence_columns(work.columns).items():
+        rename[col] = rename[target] + '_confidence'
+        cols.append(col)
     out = work.loc[:, [c for c in cols if c in work.columns]].rename(columns=rename)
     return out
 

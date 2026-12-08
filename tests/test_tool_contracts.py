@@ -103,8 +103,8 @@ def test_annotator_contract(request, tmp_path, tiny_fastq):
         if callable(parse):
             frame = parse(str(out))
         else:
-            frame = pd.read_table(out, header=None)
-            frame.columns = ["seq", "taxID"]
+            from samovar.parse_annotators import read_custom_raw
+            frame = read_custom_raw(str(out))
     else:
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
         import subprocess
@@ -129,6 +129,8 @@ def test_annotator_contract(request, tmp_path, tiny_fastq):
         )
         frame = inst.parse_output(str(out))
     assert "seq" in frame.columns
+    from samovar.annotation_columns import confidence_columns
+    confidence_columns(frame.columns)
     cols_l = {c.lower() for c in frame.columns}
     has_tax = "taxid" in cols_l or any(str(c).lower().startswith("taxid") for c in frame.columns)
     has_feat = any(

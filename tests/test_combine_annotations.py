@@ -203,6 +203,45 @@ def test_combine_merges_headered_features(tmp_path, combiner):
     assert int(by_seq.loc["readB|taxid:562|", "taxID_kaiju_0"]) == 562
 
 
+@pytest.mark.parametrize('incremental', [False, True])
+def test_bound_confidence_survives_combine_and_restore(tmp_path, combiner, incremental):
+    from samovar.annotation_columns import confidence_columns
+
+    reports, ann = tmp_path / 'reports', tmp_path / 'ann'
+    reports.mkdir()
+    source = reports / 's1_demo.custom_demo.out'
+    _write_features(source,
+                    ['seq', 'taxID_species', 'taxID_genus', 'feat_gc',
+                     'taxID_species_confidence', 'taxID_genus_confidence', 'feat_gc_confidence'],
+                    [('a', '562', '561', '.4', '.9', '', '.8'),
+                     ('b', '0', '561', '.5', '', '.6', '')])
+    if incremental:
+        _ingest(source, ann, reports / 'demo.ingested')
+    else:
+        subprocess.check_call([str(combiner), '-i', str(reports), '-o', str(ann), '-s', '1', '--chunk-rows', '1'])
+    expected = {'taxID_demo_0_species_confidence': 'taxID_demo_0_species',
+                'taxID_demo_0_genus_confidence': 'taxID_demo_0_genus',
+                'feat_demo_0_gc_confidence': 'feat_demo_0_gc'}
+    for restore in (False, True):
+        data = pd.read_csv(ann / 's1.annotation.csv').set_index('seq')
+        assert confidence_columns(data.columns) == expected
+        assert data.loc['a', 'taxID_demo_0_species_confidence'] == .9
+        assert pd.isna(data.loc['b', 'taxID_demo_0_species_confidence'])
+        assert pd.isna(data.loc['a', 'taxID_demo_0_genus_confidence'])
+        assert data.loc['a', 'feat_demo_0_gc_confidence'] == .8
+        normalized = read_annotation_dir(ann)
+        assert len(confidence_columns(normalized.columns)) == 3
+        if not restore:
+            finalize_annotations(ann)
+            sidecar = ann / 's1.annotation.csv.tools'
+            if incremental:
+                assert sidecar.is_file()
+            sidecar.unlink(missing_ok=True)  # Batch mode already has no sidecar.
+            extra = reports / 's1_z.custom_z.out'
+            _write_custom(extra, [('a', '562'), ('b', '4932')])
+            _ingest(extra, ann, reports / 'z.ingested')
+
+
 def test_combine_assembly_mag_id_feature(tmp_path, combiner):
     reports = tmp_path / "reports"
     out = tmp_path / "ann"

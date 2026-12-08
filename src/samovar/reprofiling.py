@@ -20,7 +20,7 @@ from typing import Any, Optional
 from collections import Counter
 
 from samovar.memory import parallel_jobs, predict_threads, proba_chunk_rows, read_csv_memmap
-from samovar.annotation_columns import IDENTITY_COLUMNS
+from samovar.annotation_columns import IDENTITY_COLUMNS, is_tax_column
 
 def _tool_name_from_column(col: str) -> Optional[str]:
     """Extract annotator name from taxid/taxID column labels, never from feat_."""
@@ -134,6 +134,16 @@ def standardize_taxid_columns(df, legacy_names=None):
         for new_name, cols in _tax_output_groups(tool, items, legacy_names).items():
             numeric = df[cols].apply(pd.to_numeric, errors="coerce")
             coalesced = numeric.bfill(axis=1).iloc[:, 0]
+            confidence_cols = [col + '_confidence' for col in cols]
+            if any(col in df for col in confidence_cols):
+                confidence = df.reindex(columns=confidence_cols).copy()
+                confidence.columns = cols
+                # Keep the confidence of the same output used for the vote;
+                # a missing confidence must not be borrowed from another output.
+                selected = numeric.notna() & numeric.notna().cumsum(axis=1).eq(1)
+                values = confidence.where(selected).sum(axis=1, min_count=1)
+                df.drop(columns=confidence_cols, errors='ignore', inplace=True)
+                df[new_name + '_confidence'] = values
             drop_cols = [c for c in cols if c != new_name]
             if drop_cols:
                 df = df.drop(columns=drop_cols)
@@ -188,7 +198,7 @@ def preprocess_data(df, drop_missing_true: bool = True, *, preprocessing=None):
     df.drop(columns=list(IDENTITY_COLUMNS), errors='ignore', inplace=True)
     
     # Convert taxID columns to categorical and handle NA values
-    taxid_cols = [col for col in df.columns if col.startswith('taxid_')]
+    taxid_cols = [col for col in df.columns if is_tax_column(col)]
     for col in taxid_cols:
         digits = df[col].astype("string").str.extract(r"(\d+)", expand=False)
         df[col] = pd.to_numeric(digits, errors="coerce").fillna(0).astype(int)
@@ -206,6 +216,9 @@ def preprocess_data(df, drop_missing_true: bool = True, *, preprocessing=None):
         features = {}
         for col in df.columns:
             if col == "true":
+                continue
+            if col.lower().endswith('_confidence'):
+                features[col] = None
                 continue
             numeric = pd.to_numeric(df[col], errors="coerce")
             categorical = col == "read_type" or col == "MAG_ID" or col.endswith("_MAG_ID")
@@ -242,10 +255,15 @@ def preprocess_data(df, drop_missing_true: bool = True, *, preprocessing=None):
             continue
         output_features.append(col)
         if col not in df.columns:
-            df[col] = 0 if categories is None else -1
+            df[col] = 0 if categories is None and not col.lower().endswith('_confidence') else -1
         elif encoded is None:
             if categories is None:
-                df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+                numeric = pd.to_numeric(df[col], errors="coerce")
+                if col.lower().endswith('_confidence'):
+                    numeric = numeric.replace([np.inf, -np.inf], np.nan)
+                    df[col] = numeric.fillna(-1)
+                else:
+                    df[col] = numeric.fillna(0)
             else:
                 df[col] = _category_values(df[col], col).map(categories).fillna(-1).astype(int)
     df = df[[*output_features, *(["true"] if "true" in df.columns else [])]]

@@ -111,7 +111,10 @@ def _normalize_colnames(columns: Iterable) -> list:
             out.append(name)
         else:
             out.append(stripped)
-    return out
+    renamed = dict(zip((name for name, _ in prepared), out))
+    return [renamed[name[:-len('_confidence')]] + '_confidence'
+            if name.lower().endswith('_confidence') and name[:-len('_confidence')] in renamed else result
+            for (name, _), result in zip(prepared, out)]
 
 
 def _coalesce_duplicate_columns(df: pd.DataFrame) -> pd.DataFrame:

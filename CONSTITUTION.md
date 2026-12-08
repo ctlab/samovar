@@ -117,8 +117,9 @@ modes rather than inferred from their names.
   and confidence columns must not be scored as taxonomic predictions.
 - Reuse the canonical annotation names (`seq`, `sample`, `true`, tool-specific
   `taxID_*`/`feat_*`) and typed profiles (`taxid`, `N_<sample>` plus metadata).
-  Final confidence naming is part of the pending annotation-contract update;
-  examples in the design sketch do not rename existing columns.
+  Optional confidence is named `<output>_confidence`, using the exact raw
+  output name and following its tool-specific name after combination.
+  Unbound legacy confidence fields are not implicitly bound to an output.
 - Combined annotation tables preserve read/sample identity and the distinct
   outputs of each tool/database invocation. Incremental ingestion must not
   discard previously completed columns.

@@ -893,7 +893,7 @@ def read_metaphlan_raw(file_path: str, db_path: Optional[str] = None) -> pd.Data
 
 def trim_raw_tool_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Keep ``seq`` plus tax and feature columns; drop classified/taxa/k-mer."""
-    if df is None or df.empty:
+    if df is None:
         return pd.DataFrame(columns=["seq"])
     seq_col, tax_cols, feat_cols = classify_raw_columns(df.columns)
     cols = []
@@ -908,6 +908,8 @@ def trim_raw_tool_frame(df: pd.DataFrame) -> pd.DataFrame:
         cols.append(col)
     for col in feat_cols:
         cols.append(col)
+    from samovar.annotation_columns import confidence_columns
+    cols.extend(confidence_columns(df.columns))
     if not cols:
         return pd.DataFrame(columns=["seq"])
     out = df.loc[:, [c for c in cols if c in df.columns]].rename(columns=rename)
@@ -940,7 +942,7 @@ def read_custom_raw(file_path: str) -> pd.DataFrame:
             df.columns = names[: df.shape[1]]
     except (pd.errors.EmptyDataError, pd.errors.ParserError, FileNotFoundError):
         return pd.DataFrame(columns=["seq", "taxID"])
-    if df is None or df.empty:
+    if df is None:
         return pd.DataFrame(columns=["seq", "taxID"])
     out = trim_raw_tool_frame(df)
     if "seq" in out.columns:
@@ -1070,6 +1072,9 @@ def read_annotation(file_path_type: Dict[str, str], trimmed: bool = True) -> pd.
         if trimmed:
             tax = tax_annotator_columns(labeled.columns)
             keep = tax or feat_annotator_columns(labeled.columns) or list(labeled.columns)
+            from samovar.annotation_columns import confidence_columns
+            keep = list(keep) + [col for col, target in confidence_columns(labeled.columns).items()
+                                 if target in keep and col not in keep]
             labeled = labeled[keep]
         res = pd.concat([res, labeled], axis=1)
     return res
@@ -1162,7 +1167,9 @@ class Annotation:
         obj.DataFrame = pd.DataFrame() if df is None else df.copy()
         if not obj.DataFrame.empty:
             frame = obj.DataFrame
-            numeric = [col for col in frame.columns if pd.api.types.is_numeric_dtype(frame[col])]
+            from samovar.annotation_columns import confidence_columns
+            confidence = confidence_columns(frame.columns)
+            numeric = [col for col in frame.columns if col not in confidence and pd.api.types.is_numeric_dtype(frame[col])]
             if numeric:
                 frame[numeric] = frame[numeric].fillna(0)
             for col in numeric:
@@ -1171,7 +1178,7 @@ class Annotation:
                 values = frame[col]
                 if bool((values.dropna() == values.dropna().round()).all()):
                     frame[col] = values.astype("int64")
-            text = [col for col in frame.columns if col not in numeric]
+            text = [col for col in frame.columns if col not in numeric and col not in confidence]
             if text:
                 frame[text] = frame[text].fillna("0")
             obj.DataFrame = frame
@@ -1373,11 +1380,15 @@ class Annotation:
         Returns:
             DataFrame with exported annotations
         """
-        df_return = self.DataFrame.loc[:, [col for col in self.DataFrame if col.startswith('taxID')]]
+        from samovar.annotation_columns import confidence_columns
+        keep = tax_annotator_columns(self.DataFrame.columns) + feat_annotator_columns(self.DataFrame.columns)
+        keep += list(confidence_columns(self.DataFrame.columns))
+        df_return = self.DataFrame.loc[:, keep].copy()
         lencol = [col for col in self.DataFrame if col.startswith('len')]
         if len(lencol) > 0:
             df_return['length'] = self.DataFrame.loc[:, lencol[0]].to_list()
-        df_return["true"] = self.true_annotation
+        if len(self.true_annotation) == len(df_return):
+            df_return["true"] = self.true_annotation
         if file is not None:
             df_return.to_csv(file)
         return df_return
