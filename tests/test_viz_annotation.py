@@ -28,6 +28,32 @@ def test_read_annotation_dir_skips_combined(tmp_path):
     assert "taxID_kaiju" in df.columns
 
 
+def test_reporting_csv_preserves_unchanged_inputs_and_never_publishes_partial_data(tmp_path, monkeypatch):
+    from samovar.annotation_io import write_annotation_csv
+    target = tmp_path / 'annotations/combined_annotation_table.csv'
+    frame = pd.DataFrame({'seq': ['a'], 'taxID_a': [562]})
+    write_annotation_csv(frame, target)
+    target.chmod(0o640)
+    stamp = target.stat().st_mtime_ns
+    write_annotation_csv(frame, target)
+    assert target.stat().st_mtime_ns == stamp
+    frame['taxID_a'] = 9606
+    write_annotation_csv(frame, target)
+    assert pd.read_csv(target).taxID_a.tolist() == [9606]
+    assert target.stat().st_mode & 0o777 == 0o640
+    original = target.read_bytes()
+
+    def fail(_frame, path, **kwargs):
+        Path(path).write_text('unfinished')
+        raise OSError('serialization failed')
+
+    monkeypatch.setattr(pd.DataFrame, 'to_csv', fail)
+    with pytest.raises(OSError, match='serialization failed'):
+        write_annotation_csv(frame, target)
+    assert target.read_bytes() == original
+    assert not list((target.parent / '.tmp').iterdir())
+
+
 def test_read_annotation_dir_skips_empty_and_unreadable(tmp_path):
     pd.DataFrame({"seq": ["r1"], "taxID_kaiju_0": [562]}).to_csv(
         tmp_path / "ok.annotation.csv", index=False

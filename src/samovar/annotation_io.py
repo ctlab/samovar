@@ -10,11 +10,30 @@ import re
 import csv
 import sqlite3
 import tempfile
+import filecmp
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Union
 
 import pandas as pd
+
+
+def write_annotation_csv(data: pd.DataFrame, path: Union[str, Path]) -> Path:
+    """Publish a complete CSV, preserving its stamp when bytes are unchanged."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    scratch = target.parent / '.tmp'
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='annotation_csv_', dir=scratch) as directory:
+        pending = Path(directory) / target.name
+        data.to_csv(pending, index=False)
+        if target.is_file():
+            if filecmp.cmp(pending, target, shallow=False):
+                return target
+            pending.chmod(stat.S_IMODE(target.stat().st_mode))
+        pending.replace(target)
+    return target
 
 
 @contextmanager

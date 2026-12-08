@@ -581,6 +581,8 @@ def test_model_lineage_change_invalidates_only_reprofiling(tmp_path):
     cfg = tmp_path / '.log/configs/config_reprofiling.yaml'
     cfg.parent.mkdir(parents=True)
     cfg.write_text('reprofiler: rfc2\n')
+    scoring = cfg.with_name('config_scoring.yaml')
+    scoring.write_text('consensus: {strategy: abstain}\nviz: {full: false}\nprofile_truth: null\n')
     models = tmp_path / 'reprofiled_annotations'
     models.mkdir()
     model = models / 'trained_model.joblib'
@@ -588,6 +590,8 @@ def test_model_lineage_change_invalidates_only_reprofiling(tmp_path):
     mark_done(tmp_path, 'regenerate_reads')
     mark_done(tmp_path, 'reprofile')
     mark_done(tmp_path, 'viz_reprofiled')
+    assert should_skip(tmp_path, 'reprofile')
+    scoring.write_text('consensus: {strategy: mean}\nviz: {full: true}\nprofile_truth: null\n')
     assert should_skip(tmp_path, 'reprofile')
     model.write_bytes(b'changed schema')
     assert not should_skip(tmp_path, 'reprofile')
@@ -597,3 +601,38 @@ def test_model_lineage_change_invalidates_only_reprofiling(tmp_path):
     assert should_skip(tmp_path, 'reprofile')
     cfg.write_text('reprofiler: rfc2\nresampling: {columns: [taxID_A]}\n')
     assert not should_skip(tmp_path, 'reprofile')
+    mark_done(tmp_path, 'reprofile')
+    scoring.write_text('profile_truth: {path: changed-truth.csv, kind: abundance}\n')
+    assert not should_skip(tmp_path, 'reprofile')
+
+
+def test_legacy_model_signature_stays_strict_until_actual_refit(tmp_path):
+    import json
+    from samovar.exec_control import mark_done, should_skip, _model_signature
+    configs = tmp_path / '.log/configs'
+    configs.mkdir(parents=True)
+    scoring = configs / 'config_scoring.yaml'
+    scoring.write_text('consensus: {strategy: abstain}\n')
+    source = tmp_path / 'regenerated_annotations/combined_annotation_table.csv'
+    source.parent.mkdir()
+    source.write_text('seq,taxID_a,true\nr0,562,562\n')
+    model = tmp_path / 'reprofiled_annotations/trained_model.joblib'
+    model.parent.mkdir()
+    model.write_bytes(b'fitted legacy fixture')
+    mark_done(tmp_path, 'reprofile')
+    signature = tmp_path / '.log/checkpoints/reprofile.signature.json'
+    signature.write_text(json.dumps(_model_signature(tmp_path, version=1)))
+    assert should_skip(tmp_path, 'reprofile')
+    scoring.write_text('consensus: {strategy: mean}\n')
+    assert not should_skip(tmp_path, 'reprofile')
+    mark_done(tmp_path, 'reprofile')  # the pipeline writes this after fitting
+    assert json.loads(signature.read_text())['version'] == 2
+    assert should_skip(tmp_path, 'reprofile')
+    source.write_text('seq,taxID_a,true\nr0,9606,9606\n')
+    assert not should_skip(tmp_path, 'reprofile')
+    mark_done(tmp_path, 'reprofile')
+    saved = json.loads(signature.read_text())
+    saved['version'] = 99
+    signature.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match='Unsupported model checkpoint schema'):
+        should_skip(tmp_path, 'reprofile')

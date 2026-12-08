@@ -15,7 +15,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from samovar.annotation_io import annotator_columns, read_annotation_dir
+from samovar.annotation_io import annotator_columns, read_annotation_dir, write_annotation_csv
 from samovar.annotation_columns import is_feat_column, is_tax_column
 from samovar.parse_annotators import (
     ensure_taxid_name_map,
@@ -995,8 +995,7 @@ def compare_annotations(
             file=sys.stderr,
         )
         if csv_file:
-            Path(csv_file).parent.mkdir(parents=True, exist_ok=True)
-            data.to_csv(csv_file, index=False)
+            write_annotation_csv(data, csv_file)
         return data
     require_viz_backend()
     tax_cols = [c for c in data.columns if is_tax_column(c)]
@@ -1006,8 +1005,7 @@ def compare_annotations(
             file=sys.stderr,
         )
         if csv_file:
-            Path(csv_file).parent.mkdir(parents=True, exist_ok=True)
-            data.to_csv(csv_file, index=False)
+            write_annotation_csv(data, csv_file)
         return data
     type_list = list(types)
     if not annotation_stage_allows_correlation(annotation_dir, output_dir):
@@ -1029,8 +1027,7 @@ def compare_annotations(
         consensus=consensus,
     )
     if csv_file:
-        Path(csv_file).parent.mkdir(parents=True, exist_ok=True)
-        data.to_csv(csv_file, index=False)
+        write_annotation_csv(data, csv_file)
     return data
 
 

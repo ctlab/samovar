@@ -356,9 +356,12 @@ def should_skip(output_dir: PathLike, name: str, redo: Optional[bool] = None) ->
         signature = checkpoint_dir(output_dir) / 'reprofile.signature.json'
         if signature.is_file():
             saved = json.loads(signature.read_text())
-            if saved.get('version') != 1:
+            version = saved.get('version')
+            if version not in (1, 2):
                 raise ValueError('Unsupported model checkpoint schema; rerun reprofile with --redo')
-            if saved != _model_signature(as_path(output_dir)):
+            # Legacy hashes cannot reveal the old report settings. Keep v1
+            # strict until a real fit writes the new dependency signature.
+            if saved != _model_signature(as_path(output_dir), version=version):
                 clear_checkpoints(output_dir, 'reprofile')
                 clear_checkpoints(output_dir, 'viz_reprofiled')
                 return False
@@ -368,13 +371,22 @@ def should_skip(output_dir: PathLike, name: str, redo: Optional[bool] = None) ->
     )
 
 
-def _model_signature(root: Path) -> dict:
+def _model_signature(root: Path, *, version: int = 2) -> dict:
     """Fast model/config lineage check; never hash large CAT or model files."""
     configs = {}
     for filename in ('config_reprofiling.yaml', 'config_scoring.yaml'):
         path = root / '.log' / 'configs' / filename
         if path.is_file():
-            configs[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+            body = path.read_bytes()
+            if version == 2 and filename == 'config_scoring.yaml':
+                import yaml
+                settings = yaml.safe_load(body) or {}
+                # These policies only read annotations to produce reports.
+                # Truth, profile correction and all other dependencies stay.
+                for key in ('consensus', 'viz'):
+                    settings.pop(key, None)
+                body = yaml.safe_dump(settings, sort_keys=True).encode()
+            configs[filename] = hashlib.sha256(body).hexdigest()
     files = []
     for stage in ('initial', 'regenerated'):
         files += list((root / (stage + '_annotations')).glob('combined_annotation_table*.csv'))
@@ -382,7 +394,7 @@ def _model_signature(root: Path) -> dict:
         files += list((root / (stage + '_profiles')).glob('*.csv'))
     files += list((root / 'reprofiled_annotations').glob('*.joblib'))
     files += list((root / 'reprofiled_profiles').glob('*.json'))
-    return {'version': 1, 'configs': configs,
+    return {'version': version, 'configs': configs,
             'files': {str(path.relative_to(root)): [path.stat().st_size, path.stat().st_mtime_ns] for path in files}}
 
 
