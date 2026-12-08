@@ -145,12 +145,46 @@ def normalize_consensus_config(settings=None) -> dict:
     """Validate the consensus decision policy independently of ML prediction."""
     out = {'strategy': 'abstain'}
     if settings is not None:
-        if not isinstance(settings, dict) or set(settings) - set(out):
-            raise ValueError('consensus must be a mapping with strategy')
+        if not isinstance(settings, dict) or set(settings) - {'strategy', 'confidence'}:
+            raise ValueError('consensus must be a mapping with strategy and optional confidence')
         out.update(settings)
-    if out['strategy'] != 'abstain':
-        raise ValueError('Unsupported consensus.strategy; available: abstain')
+    if out['strategy'] not in ('abstain', 'mean'):
+        raise ValueError('Unsupported consensus.strategy; available: abstain, mean')
+    declarations = out.get('confidence', {})
+    if not isinstance(declarations, dict):
+        raise ValueError('consensus.confidence must map output names to scale/calibration')
+    for output, info in declarations.items():
+        if (not isinstance(info, dict) or set(info) != {'scale', 'calibration'}
+                or info['scale'] not in ('probability', 'percent')
+                or not isinstance(info['calibration'], str) or not info['calibration'].strip()):
+            raise ValueError(f'Consensus confidence {output!r} requires scale probability/percent and nonempty calibration')
     return out
+
+
+def _mean_consensus_confidence(frame, columns, policy):
+    """Internal confidence on the full sample, independent of evaluation truth."""
+    samples = (frame['sample'].astype('string').fillna('') if 'sample' in frame
+               else pd.Series('', index=frame.index))
+    means = np.full((len(frame), len(columns)), np.nan)
+    calibrations, context = [], []
+    for j, col in enumerate(columns):
+        info = policy.get('confidence', {}).get(col, {})
+        calibrations.append(info.get('calibration', ''))
+        bound = str(col) + '_confidence'
+        values = (pd.to_numeric(frame[bound], errors='coerce').astype(float)
+                  if info and bound in frame else pd.Series(np.nan, index=frame.index))
+        if info.get('scale') == 'percent':
+            values = values / 100
+        values = values.where(np.isfinite(values) & values.between(0, 1))
+        summary = values.groupby(samples, sort=True).agg(['mean', 'count', 'size'])
+        means[:, j] = samples.map(summary['mean']).to_numpy(dtype=float, na_value=np.nan)
+        for sample, row in summary.iterrows():
+            context.append(dict(sample=sample, output=col, scale=info.get('scale', ''),
+                                calibration=info.get('calibration', ''),
+                                context='sample_before_truth_filter_and_sampling',
+                                mean_confidence=row['mean'], n_observed=int(row['count']),
+                                n_context=int(row['size']), coverage=row['count'] / row['size']))
+    return means, np.asarray(calibrations, dtype=object), context
 
 
 def resolve_consensus(frame: pd.DataFrame, annotators: Sequence[str], settings=None) -> pd.DataFrame:
@@ -167,11 +201,13 @@ def resolve_consensus(frame: pd.DataFrame, annotators: Sequence[str], settings=N
     result['source'] = 'abstain'
     result['reason'] = 'no_votes'
     result['fallback'] = ''
-    cols = list(dict.fromkeys(c for c in annotators if c in frame
+    result['selected_output'] = ''
+    result['confidence'] = np.nan
+    cols = sorted(set(c for c in annotators if c in frame
                              and not is_meta_column(c) and not is_feat_column(c)
                              and not _is_combination(c)
                              and 'confidence' not in str(c).lower()
-                             and not str(c).lower().endswith(('_conf', '_abstain_reason'))))
+                             and not str(c).lower().endswith(('_conf', '_abstain_reason'))), key=str)
     if not cols or frame.empty:
         return result
 
@@ -195,6 +231,29 @@ def resolve_consensus(frame: pd.DataFrame, annotators: Sequence[str], settings=N
     result.loc[unique, 'taxID_consensus'] = np.asarray(uniq, dtype=object)[best[unique]]
     result.loc[unique, ['source', 'reason']] = ['vote_count', 'unique_majority']
     result.loc[ambiguous, 'reason'] = 'unresolved_tie'
+    if policy['strategy'] == 'mean':
+        means, calibrations, context = _mean_consensus_confidence(frame, cols, policy)
+        result.attrs['confidence_context'] = context
+        usable = tied & np.isfinite(means)
+        have = usable.any(axis=1)
+        first = calibrations[usable.argmax(axis=1)]
+        comparable = (~usable | (calibrations == first[:, None])).all(axis=1)
+        ranked = np.where(usable, means, -np.inf)
+        maximum = ranked.max(axis=1)
+        top = usable & (ranked == maximum[:, None])
+        output = top.argmax(axis=1)
+        selected = codes[np.arange(len(frame)), output]
+        same_taxon = (~top | (codes == selected[:, None])).all(axis=1)
+        resolved = ambiguous & have & comparable & same_taxon
+        result.loc[ambiguous, 'source'] = 'mean_confidence'
+        result.loc[ambiguous & ~have, 'reason'] = 'missing_confidence'
+        result.loc[ambiguous & have & ~comparable, 'reason'] = 'incompatible_calibration'
+        result.loc[resolved, 'taxID_consensus'] = np.asarray(uniq, dtype=object)[selected[resolved]]
+        result.loc[resolved, 'reason'] = 'mean_confidence'
+        result.loc[resolved, 'confidence'] = maximum[resolved]
+        # The taxon is already resolved. A stable representative only identifies
+        # the source when equal-confidence outputs support that same taxon.
+        result.loc[resolved, 'selected_output'] = np.asarray(cols, dtype=object)[output[resolved]]
     return result
 
 

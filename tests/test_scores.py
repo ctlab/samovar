@@ -1,6 +1,7 @@
 """Accuracy purity, F1 purity, and annotator quality barplots."""
 
 import pandas as pd
+import numpy as np
 import pytest
 
 from samovar.kreport import KReportTaxonomy
@@ -129,6 +130,87 @@ def test_consensus_diagnostics_excludes_truth_features_and_confidence():
     pd.testing.assert_frame_equal(result, resolve_consensus(changed, list(reversed(frame.columns))))
     assert resolve_consensus(frame, []).taxID_consensus.tolist() == ['0'] * 3
     assert resolve_consensus(frame.iloc[:0], list(frame)).empty
+
+
+def _mean_policy(columns):
+    return {'strategy': 'mean', 'confidence': {
+        col: {'scale': 'probability', 'calibration': 'contract-probability-v1'} for col in columns}}
+
+
+def test_mean_confidence_uses_full_sample_valid_mask_and_explicit_units():
+    from samovar.scores import resolve_consensus
+    cols = ['taxID_a', 'taxID_b']
+    frame = pd.DataFrame({'seq': list('abcdef'), 'sample': ['s1'] * 3 + ['s2'] * 3,
+                          'taxID_a': [562] * 6, 'taxID_b': [9606] * 6,
+                          'taxID_a_confidence': [.9, np.nan, .3, 0, .1, np.inf],
+                          'taxID_b_confidence': [55] * 3 + [20] * 3, 'true': [562] * 6})
+    policy = _mean_policy(cols)
+    policy['confidence']['taxID_b']['scale'] = 'percent'
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['562'] * 3 + ['9606'] * 3
+    context = pd.DataFrame(result.attrs['confidence_context']).set_index(['sample', 'output'])
+    assert context.loc[('s1', 'taxID_a'), 'mean_confidence'] == pytest.approx(.6)
+    assert context.loc[('s2', 'taxID_a'), 'mean_confidence'] == pytest.approx(.05)
+    assert context.loc[('s2', 'taxID_a'), 'n_observed'] == 2
+    assert context.loc[('s2', 'taxID_a'), 'coverage'] == pytest.approx(2 / 3)
+    changed = resolve_consensus(frame.assign(true=0), list(reversed(cols)), policy)
+    assert changed.taxID_consensus.tolist() == result.taxID_consensus.tolist()
+    assert changed.selected_output.tolist() == result.selected_output.tolist()
+    # Sampling would select the .3 row, where a local/subset mean would lose.
+    sampled = score_annotators(frame.iloc[:3], cols, metrics_sample=1, seed=0, consensus=policy)
+    assert sampled.set_index('annotator').loc['SAMOVAR', 'accuracy'] == 1
+
+
+def test_mean_ranks_outputs_not_taxon_weight_sums_or_less_popular_candidates():
+    from samovar.scores import resolve_consensus
+    cols = ['taxID_a1', 'taxID_a2', 'taxID_b1', 'taxID_b2', 'taxID_c']
+    frame = pd.DataFrame(dict(zip(cols, [[562], [562], [9606], [9606], [4932]])))
+    for col, value in zip(cols, [.6, .6, .9, .1, 1]):
+        frame[col + '_confidence'] = value
+    result = resolve_consensus(frame, cols, _mean_policy(cols))
+    assert result.taxID_consensus.tolist() == ['9606']
+    assert result.selected_output.tolist() == ['taxID_b1']
+    frame['taxID_a1_confidence'], frame['taxID_a2_confidence'] = .95, .95
+    shared = resolve_consensus(frame, list(reversed(cols)), _mean_policy(cols))
+    assert shared.taxID_consensus.tolist() == ['562']
+    assert shared.selected_output.tolist() == ['taxID_a1']
+    # A unique vote-count winner ignores the higher-confidence minority.
+    frame['taxID_c'] = 562
+    assert resolve_consensus(frame, cols, _mean_policy(cols)).taxID_consensus.tolist() == ['562']
+
+
+def test_mean_equal_missing_and_incompatible_confidence():
+    from samovar.scores import resolve_consensus
+    cols = ['taxID_a', 'taxID_b']
+    frame = pd.DataFrame({'taxID_a': [562], 'taxID_b': [9606],
+                          'taxID_a_confidence': [.9], 'taxID_b_confidence': [.9]})
+    policy = _mean_policy(cols)
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['0']
+    assert result.confidence.isna().all()
+    frame['taxID_a_confidence'], frame['taxID_b_confidence'] = 0, np.nan
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['562']
+    assert result.confidence.tolist() == [0]
+    frame['taxID_a_confidence'] = np.inf
+    assert resolve_consensus(frame, cols, policy).reason.tolist() == ['missing_confidence']
+    frame['taxID_a_confidence'], frame['taxID_b_confidence'] = .9, .8
+    policy['confidence']['taxID_b']['calibration'] = 'incompatible-reference'
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['0']
+    assert result.reason.tolist() == ['incompatible_calibration']
+    assert resolve_consensus(frame, cols, {'strategy': 'mean'}).reason.tolist() == ['missing_confidence']
+
+
+@pytest.mark.parametrize('declaration', [
+    {'scale': 'raw', 'calibration': 'unknown'},
+    {'scale': 'probability'},
+    {'scale': 'probability', 'calibration': ''},
+])
+def test_mean_requires_an_explicit_comparable_confidence_contract(declaration):
+    from samovar.scores import normalize_consensus_config
+    with pytest.raises(ValueError, match='scale probability/percent'):
+        normalize_consensus_config({'strategy': 'mean', 'confidence': {'taxID_a': declaration}})
 
 
 def test_default_scores_skip_opal_and_split_read_types_once():

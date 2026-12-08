@@ -688,6 +688,11 @@ def viz_annotation(
         results['consensus'] = decisions
         if out_dir:
             decisions.to_csv(out_dir / 'consensus_assignments.csv', index=False)
+            context_path = out_dir / 'consensus_confidence.csv'
+            if decisions.attrs.get('confidence_context'):
+                pd.DataFrame(decisions.attrs['confidence_context']).to_csv(context_path, index=False)
+            else:
+                context_path.unlink(missing_ok=True)
     if not skip_rank:
         work = remap_taxid_dataframe(work, rank=rank, cache_path=cache_file)
     rank_used = None if skip_rank else str(rank)

@@ -296,7 +296,7 @@ def localize_inputs(source: Path, dest: Path) -> Path:
             merged = json.loads(previous)
             merged.update(json.loads(stamp.read_text()))
             stamp.write_text(json.dumps(merged, indent=2) + '\n')
-    for key in ('profile_inputs', 'profile_truth', 'profile_corrector', 'profile_references', 'initial_ground_truth_table'):
+    for key in ('profile_inputs', 'profile_truth', 'profile_corrector', 'profile_references', 'initial_ground_truth_table', 'consensus'):
         if key in scoring:
             inputs[key] = scoring[key]
     def capture(value, label):

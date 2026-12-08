@@ -2351,6 +2351,13 @@ class PipelineConfig:
         if self.scoring_tools is not None:
             scoring_config['scoring_tools'] = self.scoring_tools
         scoring_path = configs_dir / 'config_scoring.yaml'
+        if scoring_path.is_file():
+            from samovar.scores import normalize_consensus_config
+            previous = yaml.safe_load(scoring_path.read_text()) or {}
+            if normalize_consensus_config(previous.get('consensus')) != self.consensus:
+                from samovar.exec_control import clear_checkpoints
+                for stage in ('viz_initial', 'viz_regenerated', 'viz_reprofiled'):
+                    clear_checkpoints(str(base_path), stage)
         with open(scoring_path, 'w') as f:
             yaml.dump(scoring_config, f)
         configs['scoring'] = str(scoring_path)

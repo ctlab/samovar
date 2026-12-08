@@ -919,3 +919,19 @@ def test_directory_input_without_a_manifest_is_unchanged(tmp_path, monkeypatch):
     assert config.reads_manifest is None
     assert config.reads_rows is None
     assert config.input_dir == str(reads.resolve())
+
+
+def test_consensus_policy_change_only_invalidates_report_checkpoints(tmp_path):
+    from samovar.exec_control import mark_done, listed_done
+    config = PipelineConfig(input_dir=str(tmp_path / 'reads'), output_dir=str(tmp_path))
+    config.generate_configs(str(tmp_path))
+    checkpoints = ['setup_reads', 'annotate_initial', 'reprofile',
+                   'viz_initial', 'viz_regenerated', 'viz_reprofiled']
+    for name in checkpoints:
+        mark_done(tmp_path, name)
+    config.consensus = {'strategy': 'mean', 'confidence': {
+        'taxID_a': {'scale': 'probability', 'calibration': 'contract-probability-v1'}}}
+    config.generate_configs(str(tmp_path))
+    assert set(listed_done(tmp_path)) == {'setup_reads', 'annotate_initial', 'reprofile'}
+    saved = yaml.safe_load((tmp_path / '.log/configs/config_scoring.yaml').read_text())
+    assert saved['consensus'] == config.consensus

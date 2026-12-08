@@ -301,6 +301,12 @@ def test_branch_localizes_manifest_truth_and_resampling_input(tmp_path):
     init = yaml.safe_load(cfg.read_text())
     init['reads_manifest'] = manifest
     cfg.write_text(yaml.safe_dump(init))
+    scoring_path = src / '.log/configs/config_scoring.yaml'
+    scoring = yaml.safe_load(scoring_path.read_text())
+    policy = {'strategy': 'mean', 'confidence': {
+        'taxID_dummy': {'scale': 'probability', 'calibration': 'contract-probability-v1'}}}
+    scoring['consensus'] = policy
+    scoring_path.write_text(yaml.safe_dump(scoring))
     resampling = external / 'resampling.yaml'
     resampling.write_text('columns: [taxID_dummy]\n')
     snapshot = src / '.hydra/config.yaml'
@@ -312,6 +318,7 @@ def test_branch_localizes_manifest_truth_and_resampling_input(tmp_path):
     shutil.rmtree(src.parent)
     shutil.rmtree(external)
     inputs = yaml.safe_load((dest / '.log/branch_input.yaml').read_text())
+    assert inputs['consensus'] == policy
     rows = load_reads_manifest(inputs['reads_manifest'])
     assert rows[0]['sample_id'] == 'S' and rows[0]['pool'] == 'p'
     assert Path(rows[0]['path']).is_relative_to(dest)
