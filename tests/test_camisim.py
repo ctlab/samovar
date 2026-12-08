@@ -471,6 +471,9 @@ def test_harvest_prefers_pooled_mates(tmp_path):
     (raw / "sample0_5622.fq").write_text("@g2\nTT\n+\nII\n")
     rows = [{"genome_ID": "562", "NCBI_ID": "562"}]
     assert _mate_kind(raw / "sample_0_02.fq", rows) == "R2"
+    for index in range(4):
+        for extension in ('.fq', '.fastq.gz'):
+            assert _mate_kind(raw / f"sample_{index}{extension}", rows) == "R1"
     out = tmp_path / "initial"
     written = _harvest_camisim_reads(tmp_path / "raw", out, rows, "wgsim", 1)
     r1 = (out / "1_wgsim_R1.fastq").read_text()

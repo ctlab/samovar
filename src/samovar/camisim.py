@@ -1660,6 +1660,8 @@ def _mate_kind(path: Path, rows: Optional[Sequence[Dict[str, str]]] = None) -> s
     pooled = _POOLED_PAIRED.match(name)
     if pooled:
         return "R2" if pooled.group(2) == "2" else "R1"
+    if _POOLED_SINGLE.match(name):
+        return "R1"  # sample_2.fq is sample index 2, not the second mate.
     lower = name.lower()
     if re.search(r"(?:_r2|r2|_02)(?:\.(?:fq|fastq))", lower):
         return "R2"
