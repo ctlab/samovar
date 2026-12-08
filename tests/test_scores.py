@@ -161,22 +161,25 @@ def test_mean_confidence_uses_full_sample_valid_mask_and_explicit_units():
     assert sampled.set_index('annotator').loc['SAMOVAR', 'accuracy'] == 1
 
 
-def test_mean_ranks_outputs_not_taxon_weight_sums_or_less_popular_candidates():
+@pytest.mark.parametrize('strategy', ['mean', 'local'])
+def test_confidence_ranks_outputs_not_taxon_weight_sums_or_less_popular_candidates(strategy):
     from samovar.scores import resolve_consensus
     cols = ['taxID_a1', 'taxID_a2', 'taxID_b1', 'taxID_b2', 'taxID_c']
     frame = pd.DataFrame(dict(zip(cols, [[562], [562], [9606], [9606], [4932]])))
     for col, value in zip(cols, [.6, .6, .9, .1, 1]):
         frame[col + '_confidence'] = value
-    result = resolve_consensus(frame, cols, _mean_policy(cols))
+    policy = _mean_policy(cols)
+    policy['strategy'] = strategy
+    result = resolve_consensus(frame, cols, policy)
     assert result.taxID_consensus.tolist() == ['9606']
     assert result.selected_output.tolist() == ['taxID_b1']
     frame['taxID_a1_confidence'], frame['taxID_a2_confidence'] = .95, .95
-    shared = resolve_consensus(frame, list(reversed(cols)), _mean_policy(cols))
+    shared = resolve_consensus(frame, list(reversed(cols)), policy)
     assert shared.taxID_consensus.tolist() == ['562']
     assert shared.selected_output.tolist() == ['taxID_a1']
     # A unique vote-count winner ignores the higher-confidence minority.
     frame['taxID_c'] = 562
-    assert resolve_consensus(frame, cols, _mean_policy(cols)).taxID_consensus.tolist() == ['562']
+    assert resolve_consensus(frame, cols, policy).taxID_consensus.tolist() == ['562']
 
 
 def test_mean_equal_missing_and_incompatible_confidence():
@@ -211,6 +214,40 @@ def test_mean_requires_an_explicit_comparable_confidence_contract(declaration):
     from samovar.scores import normalize_consensus_config
     with pytest.raises(ValueError, match='scale probability/percent'):
         normalize_consensus_config({'strategy': 'mean', 'confidence': {'taxID_a': declaration}})
+
+
+@pytest.mark.parametrize('unusable', [np.nan, np.inf, -1, 2, 'invalid'])
+def test_local_confidence_overrides_mean_and_partial_values_use_mean_fallback(unusable):
+    from samovar.scores import resolve_consensus
+    cols = ['taxID_a', 'taxID_b']
+    frame = pd.DataFrame({'taxID_a': [562] * 5, 'taxID_b': [9606] * 5,
+                          'taxID_a_confidence': [.1, 1, 1, unusable, .5],
+                          'taxID_b_confidence': [.8, .1, .1, .1, .5], 'true': [562] * 5})
+    policy = {**_mean_policy(cols), 'strategy': 'local', 'fallback': 'mean'}
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['9606', '562', '562', '562', '0']
+    assert result.source.tolist() == ['local_confidence'] * 3 + ['mean_confidence', 'local_confidence']
+    assert result.fallback.tolist() == ['', '', '', 'missing_local_confidence', '']
+    assert result.loc[3, 'confidence'] == pytest.approx(.65)
+    assert result.loc[4, 'reason'] == 'unresolved_tie'
+    assert pd.isna(result.loc[4, 'confidence'])
+    other = resolve_consensus(frame.assign(true=9606), list(reversed(cols)), policy)
+    assert other.taxID_consensus.tolist() == result.taxID_consensus.tolist()
+
+
+def test_local_incompatible_calibration_is_explicit_fallback_not_raw_comparison():
+    from samovar.scores import resolve_consensus, normalize_consensus_config
+    cols = ['taxID_a', 'taxID_b']
+    policy = {**_mean_policy(cols), 'strategy': 'local'}
+    policy['confidence']['taxID_b']['calibration'] = 'another-context'
+    frame = pd.DataFrame({'taxID_a': [562], 'taxID_b': [9606],
+                          'taxID_a_confidence': [.9], 'taxID_b_confidence': [.1]})
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['0']
+    assert result.fallback.tolist() == ['incompatible_local_calibration']
+    assert result.reason.tolist() == ['incompatible_calibration']
+    with pytest.raises(ValueError, match='consensus.fallback'):
+        normalize_consensus_config({**policy, 'fallback': 'unavailable-quality-provider'})
 
 
 def test_default_scores_skip_opal_and_split_read_types_once():
