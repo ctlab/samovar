@@ -145,7 +145,7 @@ def normalize_consensus_config(settings=None) -> dict:
     """Validate the consensus decision policy independently of ML prediction."""
     out = {'strategy': 'abstain'}
     if settings is not None:
-        if not isinstance(settings, dict) or set(settings) - {'strategy', 'confidence', 'fallback'}:
+        if not isinstance(settings, dict) or set(settings) - {'strategy', 'confidence', 'fallback', 'min_confidence'}:
             raise ValueError('consensus must be a mapping with strategy and optional confidence')
         out.update(settings)
     if out['strategy'] not in ('abstain', 'mean', 'local'):
@@ -154,6 +154,14 @@ def normalize_consensus_config(settings=None) -> dict:
         out.setdefault('fallback', 'mean')
     if out.get('fallback', 'mean') != 'mean':
         raise ValueError('Unsupported consensus.fallback; available: mean')
+    minimum = out.get('min_confidence')
+    if minimum is None:
+        out.pop('min_confidence', None)
+    elif (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
+          or not np.isfinite(minimum) or not 0 <= minimum <= 1):
+        raise ValueError('consensus.min_confidence must be finite in [0, 1] or null')
+    elif out['strategy'] == 'abstain':
+        raise ValueError('consensus.min_confidence requires mean or local strategy')
     declarations = out.get('confidence', {})
     if not isinstance(declarations, dict):
         raise ValueError('consensus.confidence must map output names to scale/calibration')
@@ -193,6 +201,31 @@ def _consensus_confidence(frame, columns, policy):
     return local, means, np.asarray(calibrations, dtype=object), context
 
 
+def _summarize_consensus(result, policy):
+    """Count assignments on the original rows, not the scored truth subset."""
+    result['abstained'] = result['taxID_consensus'].eq('0')
+    samples = (result['sample'].astype('string').fillna('') if 'sample' in result
+               else pd.Series('', index=result.index))
+    # Group only the counts, without copying context metadata for every sample.
+    counts = pd.DataFrame({'sample': samples.to_numpy(),
+                           'abstained': result['abstained'].to_numpy(),
+                           'reason': result['reason'].to_numpy()})
+    summary = []
+    for sample, group in counts.groupby('sample', sort=True):
+        n = len(group)
+        abstained = int(group['abstained'].sum())
+        row = dict(sample=sample, strategy=policy['strategy'],
+                   min_confidence=policy.get('min_confidence'), n_reads=n,
+                   n_classified=n - abstained, n_abstained=abstained,
+                   coverage=(n - abstained) / n, abstention_rate=abstained / n)
+        for reason in ('no_votes', 'unresolved_tie', 'missing_confidence',
+                       'incompatible_calibration', 'low_confidence'):
+            row['n_' + reason] = int(group['reason'].eq(reason).sum())
+        summary.append(row)
+    result.attrs['consensus_summary'] = summary
+    return result
+
+
 def resolve_consensus(frame: pd.DataFrame, annotators: Sequence[str], settings=None) -> pd.DataFrame:
     """One decision per read; only classified maximum-count candidates compete.
 
@@ -209,13 +242,14 @@ def resolve_consensus(frame: pd.DataFrame, annotators: Sequence[str], settings=N
     result['fallback'] = ''
     result['selected_output'] = ''
     result['confidence'] = np.nan
+    result['min_confidence'] = np.nan
     cols = sorted(set(c for c in annotators if c in frame
                              and not is_meta_column(c) and not is_feat_column(c)
                              and not _is_combination(c)
                              and 'confidence' not in str(c).lower()
                              and not str(c).lower().endswith(('_conf', '_abstain_reason'))), key=str)
     if not cols or frame.empty:
-        return result
+        return _summarize_consensus(result, policy)
 
     k = len(cols)
     toks = np.empty((len(frame), k), dtype=object)
@@ -263,13 +297,19 @@ def resolve_consensus(frame: pd.DataFrame, annotators: Sequence[str], settings=N
         result.loc[ambiguous, 'source'] = np.where(use_mean[ambiguous], 'mean_confidence', 'local_confidence')
         result.loc[ambiguous & ~have, 'reason'] = 'missing_confidence'
         result.loc[ambiguous & have & ~comparable, 'reason'] = 'incompatible_calibration'
+        if policy.get('min_confidence') is not None:
+            minimum = float(policy['min_confidence'])
+            result.loc[ambiguous, 'min_confidence'] = minimum
+            low = ambiguous & have & comparable & (maximum < minimum)
+            resolved &= ~low
+            result.loc[low, 'reason'] = 'low_confidence'
         result.loc[resolved, 'taxID_consensus'] = np.asarray(uniq, dtype=object)[selected[resolved]]
         result.loc[resolved, 'reason'] = result.loc[resolved, 'source']
         result.loc[resolved, 'confidence'] = maximum[resolved]
         # The taxon is already resolved. A stable representative only identifies
         # the source when equal-confidence outputs support that same taxon.
         result.loc[resolved, 'selected_output'] = np.asarray(cols, dtype=object)[output[resolved]]
-    return result
+    return _summarize_consensus(result, policy)
 
 
 def majority_vote(frame: pd.DataFrame, annotators: Sequence[str], *, settings=None) -> pd.Series:

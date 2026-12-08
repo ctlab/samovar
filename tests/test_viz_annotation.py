@@ -395,3 +395,21 @@ def test_consensus_is_selected_once_before_rank_mapping_and_sampling(tmp_path, m
     assert not ensemble_purity.empty
     assert ensemble_purity.majority_pred.eq(0).all()
     assert ensemble_purity.n_majority.eq(0).all()
+    summary = pd.read_csv(tmp_path / 'consensus_summary.csv')
+    assert summary.n_reads.sum() == 2
+    assert summary.n_abstained.sum() == 2
+
+
+def test_fitted_predictions_remove_stale_consensus_reports(tmp_path, monkeypatch):
+    import samovar.scores as scores
+    monkeypatch.setattr(scores, 'save_scores_barplot', lambda *a, **k: None)
+    monkeypatch.setattr(scores, 'save_scores_altair', lambda *a, **k: None)
+    names = ['consensus_assignments.csv', 'consensus_confidence.csv', 'consensus_summary.csv']
+    for name in names:
+        (tmp_path / name).write_text('obsolete report')
+    frame = pd.DataFrame({'taxID_a': [562], 'taxID_b': [9606],
+                          'taxID_SAMOVAR': [562], 'true': [562]})
+    result = viz_annotation(frame, type=['scores'], rank='none', use_names=False,
+                             output_dir=str(tmp_path), metrics=['accuracy'])
+    assert result['scores'].set_index('annotator').loc['SAMOVAR', 'accuracy'] == 1
+    assert all(not (tmp_path / name).exists() for name in names)

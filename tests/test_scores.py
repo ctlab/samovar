@@ -250,6 +250,42 @@ def test_local_incompatible_calibration_is_explicit_fallback_not_raw_comparison(
         normalize_consensus_config({**policy, 'fallback': 'unavailable-quality-provider'})
 
 
+@pytest.mark.parametrize('strategy', ['mean', 'local'])
+def test_consensus_threshold_is_explicit_and_preserves_unique_majorities(strategy):
+    from samovar.scores import resolve_consensus
+    cols = ['taxID_a', 'taxID_b', 'taxID_c']
+    samples = ['below', 'boundary', 'majority', 'equal', 'missing', 'no_votes']
+    frame = pd.DataFrame({'sample': samples, 'taxID_a': [562] * 5 + [0],
+                          'taxID_b': [9606] * 5 + [0], 'taxID_c': [0, 0, 562, 0, 0, 0],
+                          'taxID_a_confidence': [.1, .5, 0, .7, np.nan, .9],
+                          'taxID_b_confidence': [.2, .3, .99, .7, np.inf, .9],
+                          'taxID_c_confidence': [1, 1, 0, 1, np.nan, .9]})
+    policy = {**_mean_policy(cols), 'strategy': strategy, 'min_confidence': .5}
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['0', '562', '562', '0', '0', '0']
+    assert result.reason.tolist() == ['low_confidence', strategy + '_confidence',
+                                     'unique_majority', 'unresolved_tie', 'missing_confidence', 'no_votes']
+    assert result.confidence.dropna().tolist() == [.5]
+    assert result.abstained.tolist() == [True, False, False, True, True, True]
+    context = pd.DataFrame(result.attrs['consensus_summary']).set_index('sample')
+    assert context.n_reads.sum() == 6 and context.n_classified.sum() == 2
+    assert context.n_abstained.sum() == 4
+    assert context.loc['below', 'n_low_confidence'] == 1
+    assert context.loc['majority', 'coverage'] == 1
+    assert context.loc['missing', 'n_missing_confidence'] == 1
+    unfiltered = resolve_consensus(frame, cols, {**policy, 'min_confidence': None})
+    assert unfiltered.loc[0, 'taxID_consensus'] == '9606'
+    other = resolve_consensus(frame.assign(true=0), list(reversed(cols)), policy)
+    assert other.taxID_consensus.tolist() == result.taxID_consensus.tolist()
+
+
+@pytest.mark.parametrize('value', [True, -.1, 1.1, np.inf, np.nan, '0.5'])
+def test_consensus_threshold_requires_a_normalized_finite_value(value):
+    from samovar.scores import normalize_consensus_config
+    with pytest.raises(ValueError, match='consensus.min_confidence'):
+        normalize_consensus_config({'strategy': 'mean', 'min_confidence': value})
+
+
 def test_default_scores_skip_opal_and_split_read_types_once():
     df = pd.DataFrame(
         {
