@@ -679,14 +679,16 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
             'references': references,
             'configuration': {'regeneration': config.get('regeneration') or {}, 'N_reads': config.get('N_reads'),
                               'seed': seed, 'mode': config.get('regeneration_mode', 'direct')}}
+    if config.get('_selected_regeneration_modes'):
+        plan['configuration']['selected_modes'] = config['_selected_regeneration_modes']
     manifest = []
     with tempfile.TemporaryDirectory(prefix='regeneration_', dir=scratch) as folder:
         for sample, table in sample_tables.items():
-            libraries, lineage = community_libraries(config, templates, sample)
             for source in annotator_cols:
                 column = 'N_' + source if 'N_' + source in table else None
                 if column is None:
                     continue
+                libraries, lineage = community_libraries(config, templates, sample, source)
                 community = _library_scope(sample, source)
                 requested_depth = total_amount if total_amount is not None else config.get('N_reads')
                 depth = int(requested_depth if requested_depth is not None else round(table[column].sum())) if table[column].sum() > 0 else 0

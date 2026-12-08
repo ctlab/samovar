@@ -1208,12 +1208,26 @@ def process_annotation_tables(
 
     annotator_cols: Dict[str, str] = {}
     from samovar.regenerate import library_templates, community_libraries
+    modes = regen_cfg.get('table_reads_generators') or []
+    if len(modes) > 1:
+        import json
+        selection_path = Path(abund) / 'table_selection.json'
+        if not selection_path.is_file():
+            raise ValueError(f'Missing regeneration table selection: {selection_path}')
+        selection = json.loads(selection_path.read_text())
+        selected = selection.get('winner_by_annotator') or {}
+        if not selected and selection.get('winner') in modes:
+            selected = {path.stem: selection['winner'] for path in Path(abund).glob('*.csv')}
+        if not selected or any(mode not in modes for mode in selected.values()):
+            raise ValueError(f'Invalid regeneration table selection: {selection_path}')
+        regen_cfg['_selected_regeneration_modes'] = selected
     templates = library_templates(regen_cfg)
     regen_cfg['_library_templates'] = templates
-    for community in sample_tables if templates else []:
-        libraries, _ = community_libraries(regen_cfg, templates, community)
-        if len(libraries) > 1 and any(tool.get('output_level') == 'profile' for tool in regen_cfg.get('source_tools') or []):
-            raise ValueError('Native profilers require an explicit single-library regeneration.template')
+    for community, table in sample_tables.items() if templates else []:
+        for col in _n_columns(table):
+            libraries, _ = community_libraries(regen_cfg, templates, community, str(col)[2:])
+            if len(libraries) > 1 and any(tool.get('output_level') == 'profile' for tool in regen_cfg.get('source_tools') or []):
+                raise ValueError('Native profilers require an explicit single-library regeneration.template')
     taxid_totals: Dict[str, int] = {}
     for table in sample_tables.values():
         for col in _n_columns(table):

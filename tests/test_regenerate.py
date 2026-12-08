@@ -1211,6 +1211,17 @@ def test_mode_aware_library_templates(tmp_path, mode, lineage):
     assert {lib['pool'] for lib in libraries} == ({'p_a'} if mode == 'direct' else {'synthetic_community'})
 
 
+def test_library_templates_follow_each_annotator_winner(tmp_path):
+    from samovar.regenerate import library_templates, community_libraries
+    cfg = {'initial_reads_manifest': _template_manifest(tmp_path), 'run_dir': str(tmp_path),
+           'regeneration_mode': 'direct', '_selected_regeneration_modes': {'first': 'direct', 'second': 'bootstrap'}}
+    templates = library_templates(cfg)
+    assert community_libraries(cfg, templates, 'a', 'first')[1]['kind'] == 'direct'
+    assert community_libraries(cfg, templates, 'a', 'second')[1]['kind'] == 'synthetic'
+    with pytest.raises(ValueError, match='No selected regeneration mode'):
+        community_libraries(cfg, templates, 'a', 'missing')
+
+
 @pytest.mark.parametrize('profile_sample', ['1', '1_full'])
 def test_library_template_uses_observed_initial_sample(tmp_path, profile_sample):
     from samovar.config import write_reads_manifest
@@ -1269,6 +1280,17 @@ def test_regeneration_resume_rejects_changed_plan_and_reference(tmp_path):
                                    'fasta_sha256': _file_sha256(reference, decompress=True)}}}
     (folder / '.regeneration.json').write_text(json.dumps(plan))
     validate_regeneration_resume(config)
+    selection_dir = folder / '.regenerated_abundance'
+    selection_dir.mkdir()
+    selection = selection_dir / 'table_selection.json'
+    selection.write_text(json.dumps({'winner_by_annotator': {'kaiju': 'bootstrap'}}))
+    plan['configuration']['selected_modes'] = {'kaiju': 'bootstrap'}
+    (folder / '.regeneration.json').write_text(json.dumps(plan))
+    validate_regeneration_resume(config)
+    selection.write_text(json.dumps({'winner_by_annotator': {'kaiju': 'glm'}}))
+    with pytest.raises(ValueError, match='configuration changed'):
+        validate_regeneration_resume(config)
+    selection.write_text(json.dumps({'winner_by_annotator': {'kaiju': 'bootstrap'}}))
     os.utime(reference, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
     validate_regeneration_resume(config)  # Republishing identical FASTA is safe.
     Path(str(reference) + '.gz').write_bytes(gzip.compress(reference.read_bytes(), mtime=1))

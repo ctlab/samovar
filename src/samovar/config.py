@@ -2159,8 +2159,6 @@ class PipelineConfig:
         validate_regeneration_resume(config)
         if config.regeneration and (not isinstance(config.regeneration, dict) or set(config.regeneration) - {'template', 'library_weights'}):
             raise ValueError('regeneration accepts template and library_weights')
-        if (config.reads_manifest or config.regeneration or (Path(config.output_dir) / '.generate' / 'generate.sh').is_file()) and len(config.regeneration_modes or []) > 1:
-            raise ValueError('Mode-aware library templates require one table_reads_generator; select a mode explicitly')
         if config.routing:
             known = {"annotator"} | {ann.run_name for ann in config.annotators} | {ann.type for ann in config.annotators}
             for stage, routes in config.routing.items():

@@ -1002,6 +1002,15 @@ def validate_regeneration_resume(config):
     plan = json.loads(path.read_text())
     requested = {'regeneration': config.regeneration or {}, 'N_reads': config.regeneration_n_reads,
                  'seed': config.regeneration_seed, 'mode': config.regeneration_mode}
+    if 'selected_modes' in plan.get('configuration', {}):
+        selection_path = Path(config.output_dir) / 'regenerated' / '.regenerated_abundance' / 'table_selection.json'
+        if not selection_path.is_file():
+            raise ValueError('Regeneration table selection is missing; cannot resume')
+        selection = json.loads(selection_path.read_text())
+        selected = selection.get('winner_by_annotator') or {}
+        if not selected and selection.get('winner'):
+            selected = {path.stem: selection['winner'] for path in selection_path.parent.glob('*.csv')}
+        requested['selected_modes'] = selected
     if plan.get('configuration') != requested:
         raise ValueError('Regeneration library configuration changed after simulation; use a fresh run or branch before regeneration')
     for reference in plan.get('references', {}).values():
@@ -1119,9 +1128,13 @@ def library_templates(config):
     return samples
 
 
-def community_libraries(config, samples, community):
+def community_libraries(config, samples, community, source=None):
     """Mode-aware lineage and a single compatible sequencing template."""
-    kind, mode = resolve_regeneration_mode(config.get('regeneration_mode', 'direct'))
+    selected = config.get('_selected_regeneration_modes') or {}
+    mode_name = selected.get(source, config.get('regeneration_mode', 'direct'))
+    if selected and source not in selected:
+        raise ValueError(f'No selected regeneration mode for annotator {source!r}')
+    kind, mode = resolve_regeneration_mode(mode_name)
     template = (config.get('regeneration') or {}).get('template')
     original = sorted(key for key in samples if key != '__explicit__')
     direct = kind == 'builtin' and mode == 'direct'
