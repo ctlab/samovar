@@ -659,6 +659,16 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
     templates = config.get('_library_templates') or library_templates(config)
     if not templates:
         return False
+    communities = {}
+    for sample, table in sample_tables.items():
+        for source in annotator_cols:
+            if 'N_' + source not in table:
+                continue
+            name = f'{sample}_{source}'
+            identity = (sample, source)
+            if name in communities and communities[name] != identity:
+                raise ValueError(f'Regenerated sample name {name!r} is ambiguous for {communities[name]!r} and {identity!r}')
+            communities[name] = identity
     output = Path(output_dir)
     scratch = output / '.tmp'
     scratch.mkdir(parents=True, exist_ok=True)
@@ -689,7 +699,7 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
                 if column is None:
                     continue
                 libraries, lineage = community_libraries(config, templates, sample, source)
-                community = _library_scope(sample, source)
+                community = f'{sample}_{source}'
                 requested_depth = total_amount if total_amount is not None else config.get('N_reads')
                 depth = int(requested_depth if requested_depth is not None else round(table[column].sum())) if table[column].sum() > 0 else 0
                 if depth < 0:

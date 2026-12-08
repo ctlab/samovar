@@ -377,7 +377,8 @@ def test_regeneration_templates_preserve_libraries_and_actual_truth(tmp_path, mo
     run()
     rows = load_reads_manifest(str(output/'reads_manifest.tsv'))
     assert len(rows) == 3
-    assert len({row['sample_id'] for row in rows}) == 1
+    assert {row['sample_id'] for row in rows} == {'community_' + source}
+    assert all('%255F' not in Path(row['path']).name for row in rows)
     assert {row['layout'] for row in rows} == {'se','pe'}
     assert len({row['pool'] for row in rows}) == 1
     for row in rows:
@@ -407,3 +408,15 @@ def test_abundance_loader_keeps_communities_from_all_source_tools(tmp_path):
     assert set(tables)=={'a','b'}
     assert list(tables['a'].columns)==['taxid','N_tool_1']
     assert list(tables['b'].columns)==['taxid','N_tool_2']
+
+
+def test_regenerated_community_name_collision_is_rejected(tmp_path):
+    import pandas as pd
+    from samovar.reads_generators import simulate_from_sample_tables
+
+    tables = {'a_b': pd.DataFrame({'taxid': ['1'], 'N_c': [1]}),
+              'a': pd.DataFrame({'taxid': ['1'], 'N_b_c': [1]})}
+    with pytest.raises(ValueError, match='sample name.*ambiguous'):
+        simulate_from_sample_tables(tables, {}, str(tmp_path),
+                                    annotator_cols={'c': 'N_c', 'b_c': 'N_b_c'},
+                                    config={'initial_reads_manifest': 'present', '_library_templates': {'a': [{}]}})
