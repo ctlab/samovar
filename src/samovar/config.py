@@ -880,6 +880,7 @@ class PipelineConfig:
     scoring_tools: Optional[List[str]] = None
     scoring_tool_flags: Optional[Dict[str, str]] = None
     viz: Optional[Dict] = None
+    consensus: Optional[Dict] = None
     reprofiler: str = "rfc2"
     gpu: bool = False
     no_gpu: bool = False
@@ -912,6 +913,8 @@ class PipelineConfig:
         from samovar.viz_annotation import normalize_viz_config
 
         self.viz = normalize_viz_config(self.viz)
+        from samovar.scores import normalize_consensus_config
+        self.consensus = normalize_consensus_config(self.consensus)
         if self.annotators is None:
             self.annotators = []
         if self.genome_dirs is None:
@@ -2025,6 +2028,8 @@ class PipelineConfig:
             if value is not None:
                 viz[key] = value
         config.viz = normalize_viz_config(viz)
+        from samovar.scores import normalize_consensus_config
+        config.consensus = normalize_consensus_config(input_config.get('consensus'))
 
         cli_start = getattr(args, "startpoint", None)
         if cli_start:
@@ -2331,6 +2336,7 @@ class PipelineConfig:
         scoring_config = {
             'output_dir': str(base_path),
             'viz': self.viz,
+            'consensus': self.consensus,
             'seed': self.regeneration_seed,
             'cores': int(self.cores),
             'profile_truth': self.profile_truth,
@@ -3193,6 +3199,7 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
             argv=record_argv,
             extra={
                 "viz": config.viz,
+                "consensus": config.consensus,
                 "multiqc": config.multiqc,
                 "reads_manifest": config.reads_manifest,
                 "routing": config.routing or {},

@@ -391,6 +391,7 @@ def _viz_and_score(
             types=("f1", "cv", "scores") if viz["full"] else ("scores",),
             opal=viz["opal"],
             metrics_sample=viz["metrics_sample"],
+            consensus=scoring_cfg.get('consensus'),
             metrics=viz["metrics"],
             seed=int(scoring_cfg.get("seed", 42)),
             threads=int(scoring_cfg.get("cores", 1)),

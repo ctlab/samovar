@@ -361,3 +361,37 @@ def test_read_quality_metrics_reject_profile_r2():
 
     with pytest.raises(ValueError, match="Unknown viz metrics: r2"):
         normalize_viz_config({"metrics": ["r2"]})
+
+
+def test_consensus_is_selected_once_before_rank_mapping_and_sampling(tmp_path, monkeypatch):
+    import samovar.scores as scores
+    import samovar.viz_annotation as viz
+    calls = []
+    original = scores.resolve_consensus
+
+    def resolve(*args, **kwargs):
+        calls.append(len(args[0]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(scores, 'resolve_consensus', resolve)
+    monkeypatch.setattr(scores, 'save_scores_barplot', lambda *a, **k: None)
+    monkeypatch.setattr(scores, 'save_scores_altair', lambda *a, **k: None)
+    monkeypatch.setattr(viz, 'remap_taxid_dataframe',
+                        lambda frame, **kwargs: frame.replace({'562': '2', '9606': '2'}))
+    frame = pd.DataFrame({'seq': ['a', 'b'], 'sample': ['s', 's'],
+                          'taxID_one': ['562', '9606'], 'taxID_two': ['9606', '562'],
+                          'true': ['562', '562']})
+    result = viz.viz_annotation(frame, type=['scores'], output_dir=str(tmp_path),
+                                use_names=False, rank='genus', metrics_sample=1,
+                                metrics=['accuracy', 'accuracy_purity', 'f1_purity'])
+    assert calls == [2]
+    assert result['consensus'].taxID_consensus.tolist() == ['0', '0']
+    exported = pd.read_csv(tmp_path / 'consensus_assignments.csv', dtype=str)
+    assert exported.taxID_consensus.tolist() == ['0', '0']
+    ensemble = result['scores'].set_index('annotator').loc['SAMOVAR']
+    assert ensemble['accuracy'] == 0
+    purity = pd.read_csv(tmp_path / 'purity_by_taxon.csv')
+    ensemble_purity = purity.loc[purity.annotator == 'SAMOVAR']
+    assert not ensemble_purity.empty
+    assert ensemble_purity.majority_pred.eq(0).all()
+    assert ensemble_purity.n_majority.eq(0).all()

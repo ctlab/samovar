@@ -17,7 +17,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from samovar.annotation_columns import is_feat_column, select_scoring_annotators
+from samovar.annotation_columns import is_feat_column, is_meta_column, select_scoring_annotators
 
 
 def profile_scores(predicted, reference, predicted_metadata, reference_metadata):
@@ -141,18 +141,40 @@ SCORE_COLUMNS = (
 )
 
 
-def majority_vote(frame: pd.DataFrame, annotators: Sequence[str]) -> pd.Series:
-    """Per-read consensus: mode of non-unclassified votes, else unclassified."""
-    is_special_taxon, normalize_taxon_token = _taxon_helpers()
-    if not annotators:
-        return pd.Series(dtype=str)
-    cols = [c for c in annotators if c in frame.columns]
-    if not cols:
-        return pd.Series(dtype=str)
-    if len(frame) == 0:
-        return pd.Series(dtype=object)
+def normalize_consensus_config(settings=None) -> dict:
+    """Validate the consensus decision policy independently of ML prediction."""
+    out = {'strategy': 'abstain'}
+    if settings is not None:
+        if not isinstance(settings, dict) or set(settings) - set(out):
+            raise ValueError('consensus must be a mapping with strategy')
+        out.update(settings)
+    if out['strategy'] != 'abstain':
+        raise ValueError('Unsupported consensus.strategy; available: abstain')
+    return out
 
-    # Same tie-break as the row walk: the first column among the tied labels.
+
+def resolve_consensus(frame: pd.DataFrame, annotators: Sequence[str], settings=None) -> pd.DataFrame:
+    """One decision per read; only classified maximum-count candidates compete.
+
+    Output order never breaks a tie. Confidence is not an extra taxonomic vote
+    and evaluation truth is never used to select a prediction.
+    """
+    policy = normalize_consensus_config(settings)
+    is_special_taxon, _ = _taxon_helpers()
+    result = frame.loc[:, [c for c in ('seq', 'sample', 'library_id', 'read_id') if c in frame]].copy()
+    result['taxID_consensus'] = '0'
+    result['strategy'] = policy['strategy']
+    result['source'] = 'abstain'
+    result['reason'] = 'no_votes'
+    result['fallback'] = ''
+    cols = list(dict.fromkeys(c for c in annotators if c in frame
+                             and not is_meta_column(c) and not is_feat_column(c)
+                             and not _is_combination(c)
+                             and 'confidence' not in str(c).lower()
+                             and not str(c).lower().endswith(('_conf', '_abstain_reason'))))
+    if not cols or frame.empty:
+        return result
+
     k = len(cols)
     toks = np.empty((len(frame), k), dtype=object)
     for j, c in enumerate(cols):
@@ -162,13 +184,23 @@ def majority_vote(frame: pd.DataFrame, annotators: Sequence[str]) -> pd.Series:
     special = np.array([is_special_taxon(u) for u in uniq], dtype=bool)[codes]
     valid = ~special
     no_classified = ~valid.any(axis=1)
-    valid[no_classified] = True
     counts = np.zeros((len(frame), k), dtype=np.int32)
     for j in range(k):
         counts[:, j] = ((codes == codes[:, [j]]) & valid).sum(axis=1)
     counts[~valid] = -1
     best = codes[np.arange(len(frame)), counts.argmax(axis=1)]
-    return pd.Series(np.asarray(uniq, dtype=object)[best], index=frame.index)
+    tied = (counts == counts.max(axis=1)[:, None]) & valid
+    ambiguous = (tied & (codes != best[:, None])).any(axis=1)
+    unique = ~no_classified & ~ambiguous
+    result.loc[unique, 'taxID_consensus'] = np.asarray(uniq, dtype=object)[best[unique]]
+    result.loc[unique, ['source', 'reason']] = ['vote_count', 'unique_majority']
+    result.loc[ambiguous, 'reason'] = 'unresolved_tie'
+    return result
+
+
+def majority_vote(frame: pd.DataFrame, annotators: Sequence[str], *, settings=None) -> pd.Series:
+    """Compatibility API for the shared deterministic consensus resolver."""
+    return resolve_consensus(frame, annotators, settings)['taxID_consensus']
 
 
 def _confusion(true: Iterable, pred: Iterable) -> pd.DataFrame:
@@ -494,6 +526,7 @@ def score_annotators(
     metrics_sample: int = 0,
     seed: int = 0,
     _split_read_types: bool = True,
+    consensus=None,
 ) -> pd.DataFrame:
     """Score each annotator plus optional majority-vote SAMOVAR ensemble.
 
@@ -508,9 +541,15 @@ def score_annotators(
     names them. ``metrics_sample`` above 0 draws a seeded subset and records
     ``n_sampled``; 0 scores every row.
     """
+    consensus = normalize_consensus_config(consensus)
     names = [n for n in annotators if str(n).lower() != "read_type" and not is_feat_column(n)]
     names = select_scoring_annotators(work, names)
     tools = tool_annotators(names)
+    if (include_consensus and work is not None and len(tools) >= 2
+            and not any(_is_combination(n) for n in names)):
+        work = work.copy()
+        work[ENSEMBLE_NAME] = majority_vote(work, tools, settings=consensus)
+        names.append(ENSEMBLE_NAME)
     frame = work
     n_sampled = 0
     if (
@@ -567,9 +606,6 @@ def score_annotators(
         stats["n_sampled"] = float(len(scored) if scored is not None else n_sampled)
         rows.append({"annotator": label, **stats})
 
-    have_ensemble_col = any(
-        _is_combination(n) and n in frame.columns for n in names
-    ) if frame is not None else False
     seen_labels = set()
     for name in names:
         if frame is None or name not in frame.columns:
@@ -579,16 +615,6 @@ def score_annotators(
             continue
         seen_labels.add(label.lower())
         _add(name, frame[name])
-
-    have = {str(r["annotator"]).lower() for r in rows}
-    if (
-        include_consensus
-        and len(tools) >= 2
-        and ENSEMBLE_NAME.lower() not in have
-        and not have_ensemble_col
-        and frame is not None
-    ):
-        _add(ENSEMBLE_NAME, majority_vote(frame, tools))
 
     table = pd.DataFrame(rows)
     if table.empty:
@@ -625,6 +651,7 @@ def score_annotators(
                     metrics_sample=0,
                     seed=seed,
                     _split_read_types=False,
+                    consensus=consensus,
                 )
                 if sub_tab.empty:
                     continue

@@ -103,15 +103,32 @@ def test_majority_vote_prefers_classified():
         }
     )
     votes = majority_vote(df, ["kaiju", "kraken2"])
-    assert list(votes) == ["562", "562", "9606"]
+    assert list(votes) == ["562", "0", "9606"]
 
 
-def test_majority_vote_tie_keeps_the_first_column():
+def test_majority_vote_tie_abstains_independently_of_column_order():
     df = pd.DataFrame({"a": ["562", "0"], "b": ["9606", "9606"], "c": ["562", "0"]})
     assert list(majority_vote(df, ["a", "b", "c"])) == ["562", "9606"]
     tied = pd.DataFrame({"a": ["111"], "b": ["222"]})
-    assert list(majority_vote(tied, ["a", "b"])) == ["111"]
-    assert list(majority_vote(tied, ["b", "a"])) == ["222"]
+    assert list(majority_vote(tied, ["a", "b"])) == ["0"]
+    assert list(majority_vote(tied, ["b", "a"])) == ["0"]
+
+
+def test_consensus_diagnostics_excludes_truth_features_and_confidence():
+    from samovar.scores import resolve_consensus
+    frame = pd.DataFrame({
+        'seq': ['a', 'b', 'c'], 'taxID_one': [562, 562, 0],
+        'taxID_two': [9606, 562, 0], 'true': [562, 9606, 562],
+        'feat_gc': [562, 562, 562], 'taxID_two_confidence': [.9, .9, .9],
+        'taxID_SAMOVAR': [562, 562, 562],
+    })
+    result = resolve_consensus(frame, list(frame))
+    assert result.taxID_consensus.tolist() == ['0', '562', '0']
+    assert result.reason.tolist() == ['unresolved_tie', 'unique_majority', 'no_votes']
+    changed = frame.assign(true=9606)
+    pd.testing.assert_frame_equal(result, resolve_consensus(changed, list(reversed(frame.columns))))
+    assert resolve_consensus(frame, []).taxID_consensus.tolist() == ['0'] * 3
+    assert resolve_consensus(frame.iloc[:0], list(frame)).empty
 
 
 def test_default_scores_skip_opal_and_split_read_types_once():

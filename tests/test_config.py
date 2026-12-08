@@ -664,6 +664,7 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
     configs = config.generate_configs(config.output_dir)
     saved = yaml.safe_load(Path(configs["scoring"]).read_text())
     assert saved["viz"] == config.viz
+    assert saved['consensus'] == config.consensus == {'strategy': 'abstain'}
     assert saved["cores"] == 2 and saved["seed"] == 42
     script = Path(config.generate_pipeline(config.output_dir)).read_text()
     calls = [line for line in script.splitlines() if line.strip().startswith("--config ")]

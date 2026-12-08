@@ -656,6 +656,7 @@ def viz_annotation(
     metrics: Optional[Sequence[str]] = None,
     seed: int = 42,
     threads: Optional[int] = None,
+    consensus=None,
 ) -> dict:
     """Mirror ``viz_annotation()`` in R: F1 / R2 / CV / confidence / scores plots."""
     results: dict = {}
@@ -672,6 +673,21 @@ def viz_annotation(
         cache_name = "taxid_genera_map.tsv" if rank_key in {"genus", "genera", "g"} else f"taxid_{rank_key}_map.tsv"
         cache_file = str(out_dir / cache_name)
     work = data.copy()
+    from samovar.scores import (
+        ENSEMBLE_NAME, canonical_annotator_name, normalize_consensus_config,
+        resolve_consensus, tool_annotators,
+    )
+    consensus = normalize_consensus_config(consensus)
+    selected = annotator_columns(work)
+    tools = tool_annotators(selected)
+    if len(tools) >= 2 and not any(canonical_annotator_name(c) == ENSEMBLE_NAME for c in selected):
+        decisions = resolve_consensus(work, tools, consensus)
+        # Remap the chosen prediction together with all other outputs; scoring
+        # and purity plots below consume it rather than resolving a second tie.
+        work['taxID_SAMOVAR'] = decisions['taxID_consensus']
+        results['consensus'] = decisions
+        if out_dir:
+            decisions.to_csv(out_dir / 'consensus_assignments.csv', index=False)
     if not skip_rank:
         work = remap_taxid_dataframe(work, rank=rank, cache_path=cache_file)
     rank_used = None if skip_rank else str(rank)
@@ -725,7 +741,6 @@ def viz_annotation(
         ENSEMBLE_NAME,
         has_usable_truth,
         is_platform_read_type,
-        majority_vote,
         rows_with_usable_truth,
         tool_annotators,
     )
@@ -750,7 +765,8 @@ def viz_annotation(
         )
 
         scores_table = score_annotators(
-            work, annotators, opal=opal, metrics_sample=metrics_sample, metrics=metrics, seed=seed
+            work, annotators, opal=opal, metrics_sample=metrics_sample, metrics=metrics,
+            seed=seed, consensus=consensus,
         )
         results["scores"] = scores_table
         if out_dir and not scores_table.empty:
@@ -764,14 +780,17 @@ def viz_annotation(
             save_scores_altair(scores_table, out_dir / "scores.html")
             if truth_frame is not None and metrics is not None and set(metrics) & {"accuracy_purity", "f1_purity"}:
                 taxon_frames = []
-                tools = tool_annotators(annotators)
+                ensemble_col = next((c for c in annotators
+                                     if canonical_annotator_name(c) == ENSEMBLE_NAME), None)
                 seen = set()
                 for name in scores_table["annotator"].astype(str):
                     if name in seen:
                         continue
                     seen.add(name)
                     if name == ENSEMBLE_NAME and name not in work.columns:
-                        pred = majority_vote(work, tools).reindex(truth_frame.index)
+                        if ensemble_col is None:
+                            continue
+                        pred = work[ensemble_col].reindex(truth_frame.index)
                     elif name not in work.columns:
                         continue
                     else:
@@ -946,6 +965,7 @@ def compare_annotations(
     metrics: Optional[Sequence[str]] = None,
     seed: int = 42,
     threads: Optional[int] = None,
+    consensus=None,
 ) -> pd.DataFrame:
     """CLI analog of ``workflow/compare_annotations.R``."""
     from samovar.annotation_correlation import (
@@ -996,6 +1016,7 @@ def compare_annotations(
         metrics=metrics,
         seed=seed,
         threads=threads,
+        consensus=consensus,
     )
     if csv_file:
         Path(csv_file).parent.mkdir(parents=True, exist_ok=True)
@@ -1040,6 +1061,7 @@ def _run_annotator_compare(args, config, viz) -> None:
         metrics=viz["metrics"],
         seed=args.seed if args.seed is not None else int(config.get("seed", 42)),
         threads=args.threads if args.threads is not None else int(config.get("cores", 1)),
+        consensus=config.get('consensus'),
     )
     if args.output_dir and data is not None and not data.empty and "true" in data.columns:
         from samovar.scores import report_rank_fragments
@@ -1062,7 +1084,7 @@ def _add_annotator_score_flags(parser) -> None:
     parser.add_argument("--show-top", "--show_top", dest="show_top", type=int, default=0)
     parser.add_argument("--rank", default="genus")
     parser.add_argument("--split", action="store_true")
-    parser.add_argument("--config", help="Stage YAML containing a viz mapping")
+    parser.add_argument("--config", help="Stage YAML containing viz and consensus settings")
     parser.add_argument("--threads", "--cores", type=int, default=None,
                         help="Native Spearman threads; scalar metrics use vectorized counts")
     parser.add_argument("--seed", type=int, default=None)
