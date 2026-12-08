@@ -490,10 +490,15 @@ def apply_pipeline(
         shutil.copytree(state.root / "kmer_cluster_models", dest / "kmer_cluster_models", dirs_exist_ok=True)
     init_cfg = _retarget_init_config(state.init_config, dest, cores, limit)
     manifest = src_reads / 'reads_manifest.tsv'
+    if (not manifest.is_file() and src_reads.name == 'initial'
+            and (src_reads.parent / '.generate').is_dir()):
+        # generate publishes its manifest beside initial/, not inside it.
+        manifest = src_reads.parent / 'reads_manifest.tsv'
     if manifest.is_file():
         from samovar.config import load_reads_manifest, write_reads_manifest
         rows = load_reads_manifest(str(manifest))
         init_cfg['reads_manifest'] = write_reads_manifest(str(dest / 'reads_manifest.tsv'), rows)
+        init_cfg['manifest_annotations'] = True
     elif init_cfg.get('routing'):
         raise IncompatibleInputError('Routed apply requires reads_manifest.tsv for the new input; training sample pools cannot be inherited')
     reference = (

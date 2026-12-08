@@ -535,6 +535,15 @@ def _merge_profiles(runs, dest, mode, mappings):
                     cfg.write_text(yaml.safe_dump(data, sort_keys=False))
 
 
+def _has_regenerated_data(root):
+    """Apply may refit on source training tables without producing new reads."""
+    return (any((root / 'regenerated_annotations').glob('*.csv'))
+            or any((root / 'regenerated_profiles').glob('*.csv'))
+            or (root / 'regenerated/.regeneration.json').is_file()
+            or (root / 'regenerated/reads_manifest.tsv').is_file()
+            or bool(list_fastq_samples(root / 'regenerated')))
+
+
 def _merge_manifests(runs, dest, mode, mappings):
     from samovar.config import load_reads_manifest, write_reads_manifest, record_reads_manifest
     from samovar.seqio import _library_scope, find_fastq_mate, sample_name_from_r1, _stem_before_r2
@@ -544,6 +553,8 @@ def _merge_manifests(runs, dest, mode, mappings):
             continue
         rows = []
         for index, (root, mapping) in enumerate(zip(runs, mappings), 1):
+            if stage == 'regenerated' and not _has_regenerated_data(root):
+                continue
             cfgpath = root / '.log' / 'configs' / filename
             cfg = yaml.safe_load(cfgpath.read_text()) or {} if cfgpath.is_file() else {}
             manifest = Path(str(cfg.get('reads_manifest') or ''))
@@ -600,6 +611,8 @@ def _check_artifact_compatibility(runs, mode):
     for filename in ('config_init.yaml', 'config_reannotate.yaml') if mode == 'regenerated' else ('config_init.yaml',):
         manifests = []
         for root in runs:
+            if filename == 'config_reannotate.yaml' and not _has_regenerated_data(root):
+                continue
             path = root / '.log/configs' / filename
             cfg = yaml.safe_load(path.read_text()) or {} if path.is_file() else {}
             manifests.append(Path(str(cfg.get('reads_manifest') or '')).is_file())
@@ -631,9 +644,10 @@ def _check_artifact_compatibility(runs, mode):
         if any(identities) and any(item != identities[0] for item in identities[1:]):
             raise MergeError(f'Incompatible {folder} identities; matching labels do not identify the same fitted model/reference')
     if mode == 'regenerated':
+        regenerated_runs = [root for root in runs if _has_regenerated_data(root)]
         plans = [json.loads((root / 'regenerated/.regeneration.json').read_text())
-                 for root in runs if (root / 'regenerated/.regeneration.json').is_file()]
-        if plans and (len(plans) != len(runs) or any(p.get('schema_version') != 1 or p.get('configuration') != plans[0].get('configuration') for p in plans)):
+                 for root in regenerated_runs if (root / 'regenerated/.regeneration.json').is_file()]
+        if plans and (len(plans) != len(regenerated_runs) or any(p.get('schema_version') != 1 or p.get('configuration') != plans[0].get('configuration') for p in plans)):
             raise MergeError('Incompatible regeneration provenance; merge initial artifacts and regenerate in a fresh branch')
 
 

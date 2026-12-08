@@ -2221,6 +2221,7 @@ class PipelineConfig:
         init_annotator_config = {
             'pool_groups': self.pool_groups,
             'reads_manifest': str(base_path / '.log' / 'inputs' / 'pooled_reads_manifest.tsv') if self.pool_groups else (self.reads_manifest or ''),
+            'manifest_annotations': bool(self.reads_manifest),
             'routing': (self.routing or {}).get('initial', {}),
             'mag_catalog_root': str(base_path / 'MAG'),
             'mag_catalog_phase': 'initial',
