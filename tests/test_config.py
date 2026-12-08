@@ -157,6 +157,22 @@ def test_prepare_rejects_collision_with_existing_run(tmp_path, monkeypatch):
     assert not (out / ".log").exists()
 
 
+@pytest.mark.parametrize('inherited', [False, True])
+def test_branch_preserves_inherited_manifest_annotation_mode(tmp_path, inherited):
+    from samovar.branch import write_branch_meta
+
+    configs = tmp_path / '.log' / 'configs'
+    configs.mkdir(parents=True)
+    (configs / 'config_init.yaml').write_text(yaml.safe_dump({'manifest_annotations': inherited}))
+    annotations = tmp_path / 'initial_annotations'
+    annotations.mkdir()
+    (annotations / 'combined_annotation_table.csv').write_text('sample,seq\nA,r1\n')
+    write_branch_meta(tmp_path, {'startpoint': 'reprofile'})
+    config = PipelineConfig(input_dir='', output_dir=str(tmp_path), reads_manifest=str(tmp_path / 'reads_manifest.tsv'))
+    path = config.generate_configs(str(tmp_path))['init_annotator']
+    assert yaml.safe_load(Path(path).read_text())['manifest_annotations'] is inherited
+
+
 def test_generate_configs(tmp_path):
     test_output_dir = str(tmp_path / "run")
     os.makedirs(test_output_dir, exist_ok=True)
