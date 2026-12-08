@@ -1211,6 +1211,29 @@ def test_mode_aware_library_templates(tmp_path, mode, lineage):
     assert {lib['pool'] for lib in libraries} == ({'p_a'} if mode == 'direct' else {'synthetic_community'})
 
 
+@pytest.mark.parametrize('profile_sample', ['1', '1_full'])
+def test_library_template_uses_observed_initial_sample(tmp_path, profile_sample):
+    from samovar.config import write_reads_manifest
+    from samovar.regenerate import library_templates, community_libraries
+
+    reads = tmp_path / '1_full.fastq'
+    reads.write_text('@r1\nACGT\n+\nIIII\n')
+    manifest = write_reads_manifest(str(tmp_path / 'reads_manifest.tsv'), [{
+        'sample_id': '1', 'library_id': 'illumina', 'technology': 'illumina',
+        'layout': 'se', 'mate': '', 'path': str(reads),
+    }])
+    observed = tmp_path / 'initial_abundance'
+    observed.mkdir()
+    pd.DataFrame({'taxid': [562], 'N_' + profile_sample: [1]}).to_csv(observed / 'tool.csv', index=False)
+    cfg = {'initial_reads_manifest': manifest, 'observed_abundance_dir': str(observed),
+           'regeneration_mode': 'direct'}
+    templates = library_templates(cfg)
+    assert set(templates) == {profile_sample}
+    libraries, lineage = community_libraries(cfg, templates, profile_sample)
+    assert lineage['source_samples'] == [profile_sample]
+    assert libraries[0]['weight'] == 1
+
+
 def test_incompatible_templates_need_explicit_selection(tmp_path):
     from samovar.regenerate import library_templates, community_libraries
     cfg = {'initial_reads_manifest': _template_manifest(tmp_path, conflict=True), 'run_dir': str(tmp_path), 'regeneration_mode': 'concat'}

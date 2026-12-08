@@ -1028,6 +1028,12 @@ def library_templates(config):
     if not isinstance(settings, dict) or set(settings) - {'template', 'library_weights'}:
         raise ValueError('regeneration accepts template and library_weights')
     samples = {}
+    profile_samples = set()
+    observed = config.get('observed_abundance_dir')
+    if observed:
+        for table in Path(observed).glob('*.csv'):
+            profile_samples.update(str(col)[2:] for col in pd.read_csv(table, nrows=0).columns
+                                   if str(col).startswith('N_'))
     records = iter_generations(Path(config.get('run_dir') or Path(path).parent)) if path else []
     if path and Path(path).is_file():
         for row in load_reads_manifest(path):
@@ -1059,7 +1065,11 @@ def library_templates(config):
             weight = sum(1 for _ in iter_fastq_records(source))
             if row['layout'] == 'interleaved' and source == Path(row['path']):
                 weight /= 2
-            samples.setdefault(row['sample_id'], []).append({
+            sample = row['sample_id']
+            legacy_sample = sample_name_from_r1(row['path'])
+            if sample not in profile_samples and legacy_sample in profile_samples:
+                sample = legacy_sample
+            samples.setdefault(sample, []).append({
                 'library_id': row['library_id'], 'technology': row['technology'],
                 'layout': 'pe' if row['layout'] == 'interleaved' else row['layout'],
                 'hybrid': row.get('hybrid', ''), 'reads_generator': generator,
