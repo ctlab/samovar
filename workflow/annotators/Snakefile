@@ -616,26 +616,25 @@ if BATCH_KAIJU:
                     {params.ingest}
                     """
 
-            _pending_runtime = [
-                f"{config['output_dir']}/runtime/samples/{_kaiju_run}/kaiju/{sample}.tsv"
-                for sample in _pending_samples
-            ]
-            rule:
-                name:
-                    f"kaiju_runtime_{_kaiju_run}"
-                input:
-                    expand(_marker, sample=_pending_samples)
-                output:
-                    _pending_runtime
-                threads:
-                    1
-                resources:
-                    mem_mb=128
-                params:
-                    bench = f"{config['output_dir']}/runtime/batches/{_kaiju_run}.kaiju.tsv"
-                shell:
-                    '"$PYTHON_PATH" -c "import sys; from pathlib import Path; from samovar.runtime import publish_shared_benchmark; '
-                    'publish_shared_benchmark(Path(sys.argv[1]), [Path(p) for p in sys.argv[2:]])" {params.bench:q} {output:q}'
+        # The named target must also exist when all samples are already ingested.
+        _runtime_samples = list(_pending) if _pending else list(SAMPLES)
+        rule:
+            name:
+                f"kaiju_runtime_{_kaiju_run}"
+            input:
+                expand(_marker, sample=_runtime_samples)
+            output:
+                [f"{config['output_dir']}/runtime/samples/{_kaiju_run}/kaiju/{sample}.tsv"
+                 for sample in _runtime_samples]
+            threads:
+                1
+            resources:
+                mem_mb=128
+            params:
+                bench = f"{config['output_dir']}/runtime/batches/{_kaiju_run}.kaiju.tsv"
+            shell:
+                '"$PYTHON_PATH" -c "import sys; from pathlib import Path; from samovar.runtime import publish_shared_benchmark; '
+                'publish_shared_benchmark(Path(sys.argv[1]), [Path(p) for p in sys.argv[2:]])" {params.bench:q} {output:q}'
 
         if _settled:
             _settled_samples = list(_settled)
