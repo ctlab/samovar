@@ -574,9 +574,11 @@ def numeric_taxid_from_fasta(path: PathLike) -> str:
     return ""
 
 
-def _file_sha256(path: Path) -> str:
+def _file_sha256(path: Path, *, decompress: bool = False) -> str:
+    import gzip
+
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with (gzip.open(path, 'rb') if decompress and is_gzip_path(path) else path.open("rb")) as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()

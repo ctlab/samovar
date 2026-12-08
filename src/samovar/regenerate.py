@@ -1005,8 +1005,15 @@ def validate_regeneration_resume(config):
     if plan.get('configuration') != requested:
         raise ValueError('Regeneration library configuration changed after simulation; use a fresh run or branch before regeneration')
     for reference in plan.get('references', {}).values():
-        stat = Path(reference['path']).stat()
+        path = Path(reference['path'])
+        if not path.is_file() and reference.get('fasta_sha256'):
+            path = Path(str(path) + '.gz')  # Catalog harvesting compresses run-local FASTA.
+        stat = path.stat()
         if (stat.st_size, stat.st_mtime_ns) != (reference['size'], reference['mtime_ns']):
+            from samovar.genome_index import _file_sha256
+            checksum = reference.get('fasta_sha256')
+            if checksum and _file_sha256(path, decompress=True) == checksum:
+                continue
             raise ValueError(f"Selected regeneration reference changed: {reference['path']}")
 
 

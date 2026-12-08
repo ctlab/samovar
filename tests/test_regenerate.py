@@ -1225,9 +1225,12 @@ def test_incompatible_templates_need_explicit_selection(tmp_path):
 
 
 def test_regeneration_resume_rejects_changed_plan_and_reference(tmp_path):
+    import gzip
     import json
+    import os
     from types import SimpleNamespace
     from samovar.regenerate import validate_regeneration_resume
+    from samovar.genome_index import _file_sha256
 
     reference = tmp_path / '562.fna'
     reference.write_text('>ref\nACGT\n')
@@ -1239,9 +1242,15 @@ def test_regeneration_resume_rejects_changed_plan_and_reference(tmp_path):
     folder.mkdir()
     stat = reference.stat()
     plan = {'configuration': {'regeneration': {}, 'N_reads': 100, 'seed': 42, 'mode': 'direct'},
-            'references': {'562': {'path': str(reference), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns}}}
+            'references': {'562': {'path': str(reference), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns,
+                                   'fasta_sha256': _file_sha256(reference, decompress=True)}}}
     (folder / '.regeneration.json').write_text(json.dumps(plan))
     validate_regeneration_resume(config)
+    os.utime(reference, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+    validate_regeneration_resume(config)  # Republishing identical FASTA is safe.
+    Path(str(reference) + '.gz').write_bytes(gzip.compress(reference.read_bytes(), mtime=1))
+    reference.unlink()
+    validate_regeneration_resume(config)  # Catalog harvesting can compress the original path.
     for field, value in [('regeneration_n_reads', 200), ('regeneration_seed', 7),
                          ('regeneration_mode', 'concat'), ('regeneration', {'template': 'a'})]:
         old = getattr(config, field)

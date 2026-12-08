@@ -663,13 +663,15 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
     scratch = output / '.tmp'
     scratch.mkdir(parents=True, exist_ok=True)
     references = {}
+    from samovar.genome_index import _file_sha256
     for requested, path in available_genomes.items():
         actual = numeric_taxid_stem(resolve_reference_taxid(path))
         if not actual:
             raise ValueError(f'Cannot establish actual taxonomy of selected reference {path}')
         stat = Path(path).stat()
         references[str(requested)] = {'path': str(Path(path).resolve()), 'actual_taxid': actual,
-                                      'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns}
+                                      'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns,
+                                      'fasta_sha256': _file_sha256(Path(path), decompress=True)}
     plan = {'schema_version': 1, 'mode': config.get('regeneration_mode', 'direct'),
             'source_tools': config.get('source_tools') or [], 'communities': [],
             'source_profiles': {path.stem: str(path.resolve()) for path in Path(config['observed_abundance_dir']).glob('*.csv')}
