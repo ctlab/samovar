@@ -15,6 +15,10 @@ db="${SAMOVAR}/examples_outdir/phage/database"
 host="${SAMOVAR}/data/test_genomes/host/9606.fna"
 n_samples="${N_SAMPLES:-2}"
 total_reads="${TOTAL_READS:-2000}"
+prepare_depth=()
+if [[ -n "${SAMOVAR_N_READS:-}" ]]; then
+  prepare_depth=(--N_reads "$SAMOVAR_N_READS")
+fi
 
 mkdir -p "$db"
 # Rebuild only when phage_test is absent or its stored path is missing.
@@ -62,6 +66,7 @@ samovar generate \
   --cores 1
 samovar prepare \
   --output_dir "$part1" \
+  "${prepare_depth[@]}" \
   --kraken2-test "kraken2 phage_test" \
   --kaiju-test "kaiju phage_test"
 samovar exec --output_dir "$part1"
@@ -77,6 +82,7 @@ samovar generate \
   --cores 1
 samovar prepare \
   --output_dir "$part2" \
+  "${prepare_depth[@]}" \
   --kraken2-test "kraken2 phage_test" \
   --kaiju-test "kaiju phage_test"
 samovar exec --output_dir "$part2"
