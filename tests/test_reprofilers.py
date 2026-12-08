@@ -391,6 +391,8 @@ def test_saved_categorical_dictionaries(method, tmp_path):
 
     regenerated = pd.DataFrame({
         "seq": [f"r{i}" for i in range(90)],
+        "read_id": [f"source{i}" for i in range(90)],
+        "library_id": ["lib1", "lib2", "lib3"] * 30,
         "feat_assembly_0_MAG_ID": ["M0001", "M0002", "M0003"] * 30,
         "feat_label": ["a", "b", "c"] * 30,
         "feat_numeric": [1, 2, 3] * 30,
@@ -404,6 +406,7 @@ def test_saved_categorical_dictionaries(method, tmp_path):
         config={"feature_importance": "none", "cores": 2 if method == "linear" else 1},
     )
     model = joblib.load(tmp_path / method / "trained_model.joblib")
+    assert not {"seq", "sample", "read_id", "library_id"}.intersection(model.feature_names_in_)
     assert model.samovar_preprocessing_ == result.model.samovar_preprocessing_
     assert model.samovar_preprocessing_["version"] == 1
     processed = preprocess_for_model(subset, model)

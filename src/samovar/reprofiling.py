@@ -20,6 +20,7 @@ from typing import Any, Optional
 from collections import Counter
 
 from samovar.memory import parallel_jobs, predict_threads, proba_chunk_rows, read_csv_memmap
+from samovar.annotation_columns import IDENTITY_COLUMNS
 
 def _tool_name_from_column(col: str) -> Optional[str]:
     """Extract annotator name from taxid/taxID column labels, never from feat_."""
@@ -179,13 +180,12 @@ def preprocess_data(df, drop_missing_true: bool = True, *, preprocessing=None):
     # unless this model was trained on the old single ``taxid_<tool>`` column.
     df = standardize_taxid_columns(df, legacy_names=legacy)
     
-    # Remove seq column as it's not needed for prediction
-    if 'seq' in df.columns:
-        df.drop('seq', axis=1, inplace=True)
-    
-    # Remove sample column if present
-    if 'sample' in df.columns:
-        df.drop('sample', axis=1, inplace=True)
+    if schema is not None and IDENTITY_COLUMNS.intersection(schema.get('features', {})):
+        raise IncompatiblePreprocessingError(
+            "Saved model was trained on read/library identity columns; "
+            "retrain the reprofiler from regenerated annotations."
+        )
+    df.drop(columns=list(IDENTITY_COLUMNS), errors='ignore', inplace=True)
     
     # Convert taxID columns to categorical and handle NA values
     taxid_cols = [col for col in df.columns if col.startswith('taxid_')]

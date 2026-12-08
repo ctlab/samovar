@@ -12,8 +12,9 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
-META_COLUMNS = frozenset(
-    {"seq", "sample", "true", "read_type", "length", "classified", "taxa"}
+IDENTITY_COLUMNS = frozenset({"seq", "sample", "library_id", "read_id"})
+META_COLUMNS = IDENTITY_COLUMNS | frozenset(
+    {"true", "read_type", "length", "classified", "taxa"}
 )
 DROP_RAW_COLUMNS = frozenset(
     {
