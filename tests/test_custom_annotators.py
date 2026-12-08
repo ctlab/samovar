@@ -324,7 +324,8 @@ def test_custom_sh_centrifuge_with_mock_binary(tmp_path):
         pytest.fail(proc.stdout + "\n" + proc.stderr)
     assert str(db / "idx") in proc.stdout
     df = pd.read_table(out, header=None, names=["seq", "taxID"])
-    assert (df["taxID"].astype(str) == "562").all()
+    assert df["taxID"].astype(str).tolist() == ["562", "0"]
+    assert df.iloc[1]["seq"] == "other"
     assert "read0" in set(df["seq"].astype(str))
 
 

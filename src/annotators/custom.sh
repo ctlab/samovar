@@ -197,8 +197,8 @@ case "$TOOL" in
         --report-file "$TMP_DIR/centrifuge_report.tsv" "${EXTRA[@]}"
     fi
     
-    # Parse output: skip header (NR>1), only print classified reads (taxID != 0)
-    awk -F'\t' '{if ($3 != 0 && NR>1) print $1 "\t" $3}' "$TMP_DIR/centrifuge.out" > "$OUT"
+    # Retain unclassified fragments so pooled ingestion has complete membership.
+    awk -F'\t' 'NR>1 {print $1 "\t" $3}' "$TMP_DIR/centrifuge.out" > "$OUT"
     ;;
 
   # ----------------------------------------
