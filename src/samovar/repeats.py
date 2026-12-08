@@ -1177,6 +1177,12 @@ def prepare_package(config: Any) -> Optional[Path]:
             "repeat package does not match this request: "
             f"manifest repeat={existing['repeat']}, request repeat={repeat}"
         )
+    if existing is None and (root / '.generate' / 'generate.sh').is_file():
+        raise ValueError(
+            "--repeat cannot be applied to an existing single generated run; "
+            f"use samovar generate --repeat {repeat} with a new output directory, "
+            "then prepare that repeat package"
+        )
     if existing and (existing.get('input') or {}).get('kind') == 'fastq-bootstrap' and not getattr(config, 'input_dir', None) and not getattr(config, 'reads_rows', None):
         source = existing['input']
         if source.get('source_manifest'):
