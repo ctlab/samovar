@@ -2219,12 +2219,13 @@ class PipelineConfig:
 
         init_trimmed = str(base_path / "initial_trimmed")
         regen_trimmed = str(base_path / "regenerated_trimmed")
+        generated_manifest = str(base_path / 'reads_manifest.tsv') if (base_path / '.generate' / 'generate.sh').is_file() else ''
 
         # Generate initial annotator config
         init_annotator_config = {
             'pool_groups': self.pool_groups,
-            'reads_manifest': str(base_path / '.log' / 'inputs' / 'pooled_reads_manifest.tsv') if self.pool_groups else (self.reads_manifest or ''),
-            'manifest_annotations': bool(self.reads_manifest),
+            'reads_manifest': str(base_path / '.log' / 'inputs' / 'pooled_reads_manifest.tsv') if self.pool_groups else (self.reads_manifest or generated_manifest),
+            'manifest_annotations': bool(self.reads_manifest or generated_manifest),
             'routing': (self.routing or {}).get('initial', {}),
             'mag_catalog_root': str(base_path / 'MAG'),
             'mag_catalog_phase': 'initial',
