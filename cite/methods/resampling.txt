@@ -1,0 +1,3 @@
+contract: resampling
+md: Reads {verb} resampled with {tools}{cite_md}.
+tex: Reads {verb} resampled with {tools}{cite_tex}.
