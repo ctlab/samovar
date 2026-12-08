@@ -633,12 +633,9 @@ if BATCH_KAIJU:
                     mem_mb=128
                 params:
                     bench = f"{config['output_dir']}/runtime/batches/{_kaiju_run}.kaiju.tsv"
-                run:
-                    from pathlib import Path
-
-                    from samovar.runtime import publish_shared_benchmark
-
-                    publish_shared_benchmark(Path(params.bench), [Path(path) for path in output])
+                shell:
+                    '"$PYTHON_PATH" -c "import sys; from pathlib import Path; from samovar.runtime import publish_shared_benchmark; '
+                    'publish_shared_benchmark(Path(sys.argv[1]), [Path(p) for p in sys.argv[2:]])" {params.bench:q} {output:q}'
 
         if _settled:
             _settled_samples = list(_settled)
