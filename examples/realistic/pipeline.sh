@@ -27,6 +27,7 @@ if samovar_light_public_indexes; then
     --cores "${SAMOVAR_GENERATE_CORES:-4}"
   samovar prepare \
     --output_dir "$output_dir" \
+    "${samovar_example_prepare_limits[@]}" \
     --kraken2-test "kraken2 phage_test" \
     --kaiju-test "kaiju phage_test" \
     --max-genomes "${SAMOVAR_MAX_GENOMES:-40}" \
@@ -43,6 +44,7 @@ else
     --cores "${SAMOVAR_GENERATE_CORES:-4}"
   samovar prepare \
     --output_dir "$output_dir" \
+    "${samovar_example_prepare_limits[@]}" \
     --kraken2-test "kraken2 ${K2_NAME}" \
     --kaiju-test "kaiju ${KAIJU_NAME}" \
     --max-genomes "${SAMOVAR_MAX_GENOMES:-40}" \

@@ -30,6 +30,7 @@ samovar generate \
 
 samovar prepare \
     --output_dir "$output_dir" \
+    "${samovar_example_prepare_limits[@]}" \
     --test-genomes \
     --kraken2-test "kraken2 toy" \
     --kaiju-test "kaiju toy"

@@ -28,6 +28,15 @@ samovar_setup_env() {
   export PATH="${SAMOVAR}/bin${conda_bin:+:${conda_bin}}:${PATH}"
   export PYTHONPATH="${SAMOVAR}/src${PYTHONPATH:+:${PYTHONPATH}}"
   export NCBI_EMAIL="${NCBI_EMAIL:-${ENTREZ_EMAIL:-${SAMOVAR_EMAIL:-anonymous@example.com}}}"
+  samovar_example_generate_limits=()
+  samovar_example_prepare_limits=()
+  if [[ -n "${SAMOVAR_N_SAMPLES:-}" ]]; then
+    samovar_example_generate_limits+=(--n_samples "$SAMOVAR_N_SAMPLES")
+  fi
+  if [[ -n "${SAMOVAR_N_READS:-}" ]]; then
+    samovar_example_generate_limits+=(--total_reads "$SAMOVAR_N_READS")
+    samovar_example_prepare_limits+=(--N_reads "$SAMOVAR_N_READS")
+  fi
 }
 
 # Full run trees live under examples_outdir/<name>/, not under examples/<name>/.

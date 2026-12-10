@@ -68,6 +68,7 @@ samovar generate \
 
 samovar prepare \
     --output_dir "$output_dir" \
+    "${samovar_example_prepare_limits[@]}" \
     "${preprocess_args[@]}" \
     --cores "${SAMOVAR_CORES:-16}"
 

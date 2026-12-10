@@ -16,10 +16,12 @@ samovar_ensure_toy_annotators "$(samovar_toy_database_dir)"
 samovar generate \
     --genome_dir "$SAMOVAR/data/test_genomes/meta" \
     --host_genome "$SAMOVAR/data/test_genomes/host/9606.fna" \
-    --output_dir "$output_dir"
+    --output_dir "$output_dir" \
+    "${samovar_example_generate_limits[@]}"
 
 samovar prepare \
     --output_dir "$output_dir" \
+    "${samovar_example_prepare_limits[@]}" \
     --test-genomes \
     --kraken2-test "kraken2 toy" \
     --kaiju-test "kaiju toy"

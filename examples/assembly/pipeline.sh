@@ -23,6 +23,7 @@ gen_args=(
 )
 prep_args=(
   --output_dir "$output_dir"
+  "${samovar_example_prepare_limits[@]}"
   --assembly-test "assembly ."
   --assembler identity
   --gene-caller identity
