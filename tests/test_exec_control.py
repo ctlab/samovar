@@ -137,6 +137,39 @@ def test_profiler_checkpoint_uses_manifest_sample_id(tmp_path):
     assert missing_profiler_reports(tmp_path) == ['initial_reports/1_bracken.profile.csv']
 
 
+def test_partial_incremental_annotations_keep_completed_sentinels(tmp_path):
+    reads = tmp_path / 'initial'
+    reads.mkdir()
+    (reads / 'A.fastq').write_text('@r\nA\n+\nI\n')
+    configs = tmp_path / '.log' / 'configs'
+    configs.mkdir(parents=True)
+    (configs / 'config_init.yaml').write_text(
+        f'r1_dir: {reads}\noutput_dir: {tmp_path / "initial_reports"}\n'
+        'incremental_annotations: true\nrun_config:\n'
+        '  - {run_name: k2, type: kraken2, output_level: read, cmd: kraken2}\n'
+        '  - {run_name: other, type: kraken2, output_level: read, cmd: kraken2}\n')
+    reports = tmp_path / 'initial_reports'
+    reports.mkdir()
+    sentinel = reports / 'A_k2.kraken2.ingested'
+    sentinel.write_text('ok\n')
+    (reports / 'A_k2.kraken2.report').write_text('report\n')
+    annotations = tmp_path / 'initial_annotations'
+    annotations.mkdir()
+    (annotations / 'A.annotation.csv').write_text('seq\nr\n')
+    (annotations / 'A.annotation.csv.tools').write_text('A_k2.kraken2.out\n')
+    mark_done(tmp_path, 'annotate_initial')
+    assert exec_control_main(['skip', str(tmp_path), 'annotate_initial']) == 1
+    assert sentinel.read_text() == 'ok\n'
+    (reads / 'B.fastq').write_text('@b\nA\n+\nI\n')
+    assert exec_control_main(['skip', str(tmp_path), 'annotate_initial']) == 1
+    (reports / 'B_k2.kraken2.ingested').write_text('empty\n')
+    assert exec_control_main(['skip', str(tmp_path), 'annotate_initial']) == 1
+    (reports / 'B_k2.kraken2.ingested').write_text('ok\n')
+    with pytest.raises(ValueError, match='Incomplete incremental annotation tables.*B'):
+        exec_control_main(['skip', str(tmp_path), 'annotate_initial'])
+    assert sentinel.read_text() == 'ok\n'
+
+
 def test_deleted_per_read_outputs_rerun_their_owner(tmp_path):
     reads = tmp_path / "initial"
     reads.mkdir()
@@ -189,7 +222,7 @@ def test_deleted_per_read_outputs_rerun_their_owner(tmp_path):
     (reports / "B_k2.kraken2.ingested").write_text("ok\n", encoding="utf-8")
     (reports / "A_k2.kraken2.ingested").unlink()
     assert not should_skip(tmp_path, "annotate_initial")
-    assert not (reports / "B_k2.kraken2.ingested").exists()
+    assert (reports / "B_k2.kraken2.ingested").exists()
     (reports / "A_k2.kraken2.ingested").write_text("ok\n", encoding="utf-8")
     (reports / "B_k2.kraken2.ingested").write_text("ok\n", encoding="utf-8")
     mark_done(tmp_path, "annotate_initial")

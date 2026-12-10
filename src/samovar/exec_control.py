@@ -186,11 +186,11 @@ def _profile_samples(root: Path) -> List[str]:
 
 
 def _samples_with_reads(root: Path) -> List[str]:
-    from samovar.seqio import fastq_has_reads, find_fastq_mate
+    from samovar.seqio import fastq_has_reads, find_fastq_mate, list_fastq_samples
 
     folder = _sample_folder(root)
     found = []
-    for sample in _profile_samples(root):
+    for sample in list_fastq_samples(folder):
         path = find_fastq_mate(folder, sample)
         if path is not None and fastq_has_reads(path):
             found.append(sample)
@@ -267,8 +267,8 @@ def _drop_read_ingested(root: Path) -> None:
 def _missing_binner_outputs(root: Path) -> List[str]:
     """Expected per-read reports for samples that actually contain reads.
 
-    Incremental finalize deletes the per-sample CSVs. A later combine then has
-    nothing to read unless every sentinel is cleared and annotation reruns.
+    Incremental finalize deletes the per-sample CSVs. Rebuild only when no
+    combined table or partial per-sample data remains.
     """
     expected = _expected_read_outputs(root)
     missing_paths = [path for path in expected if not path.is_file()]
@@ -276,9 +276,23 @@ def _missing_binner_outputs(root: Path) -> List[str]:
         reports = _reports_dir(root)
         survivors = reports.is_dir() and any(reports.glob("*.ingested"))
         table = root / "initial_annotations" / "combined_annotation_table.csv"
-        if survivors and (missing_paths or not table.is_file()):
-            _drop_read_ingested(root)
-            missing_paths = [path for path in expected if not path.is_file()]
+        if survivors and not table.is_file():
+            annotations = root / 'initial_annotations'
+            parts = list(annotations.glob('*.annotation.csv')) if annotations.is_dir() else []
+            if not parts:
+                _drop_read_ingested(root)
+                missing_paths = [path for path in expected if not path.is_file()]
+            else:
+                sentinels = list(reports.glob('*.ingested'))
+                routed = any(path.name.endswith('.routed.ingested') for path in sentinels)
+                missing_parts = [sample for sample in _profile_samples(root)
+                                 if (routed or any(path.name.startswith(sample + '_') and path.read_text().strip() != 'empty'
+                                                   for path in sentinels))
+                                 if not (annotations / f'{sample}.annotation.csv').is_file()
+                                 or not (annotations / f'{sample}.annotation.csv.tools').is_file()]
+                if missing_parts:
+                    raise ValueError('Incomplete incremental annotation tables for samples: '
+                                     + ', '.join(missing_parts) + '; restore the missing tables or start a fresh run')
     missing = []
     for path in missing_paths:
         try:
