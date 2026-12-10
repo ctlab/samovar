@@ -425,3 +425,28 @@ def test_interleaved_gzip_matches_paired_reads(tmp_path):
         assert handle.read() == left
     with open_text(tmp_path / 's_bgi_R2.fastq.gz') as handle:
         assert handle.read() == right
+
+
+def test_manifest_working_reads_resolve_generated_and_scoped_names(tmp_path):
+    from samovar.seqio import manifest_working_read
+
+    reads = tmp_path / 'trimmed'
+    reads.mkdir()
+    row = {'sample_id': '1', 'library_id': 'illumina', 'path': str(tmp_path / '1_full_R1.fastq')}
+    r1 = reads / '1_full_R1.fastq'
+    r2 = reads / '1_full_R2.fastq'
+    r1.touch()
+    r2.touch()
+    assert manifest_working_read(reads, row, 'R1') == r1
+    row['path'] = str(tmp_path / '1_full_R2.fastq')
+    assert manifest_working_read(reads, row, 'R2') == r2
+    scoped = reads / '1__illumina_R2.fastq'
+    scoped.touch()
+    assert manifest_working_read(reads, row, 'R2') == scoped
+    r2.unlink()
+    scoped.unlink()
+    assert manifest_working_read(reads, row, 'R2') is None
+    single = reads / 'single.fastq'
+    single.touch()
+    row.update(sample_id='sample', path=str(tmp_path / 'single.fastq'))
+    assert manifest_working_read(reads, row, 'R1') == single

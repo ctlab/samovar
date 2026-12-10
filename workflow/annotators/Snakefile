@@ -6,7 +6,7 @@ from samovar.annotators_wrapper import get_annotator_instance, kaiju_batch_group
 from samovar.memory import annotator_job_threads, annotator_mem_mb, index_reserve_mb
 from samovar.tool_spec import annotator_priority, memory_tool_name
 from samovar.combine_tables import ambiguous_sample_run_stems
-from samovar.seqio import find_fastq_mate, list_fastq_samples, annotation_pool_rows
+from samovar.seqio import find_fastq_mate, list_fastq_samples, annotation_pool_rows, manifest_working_read
 
 try:
     workflow.rerun_triggers = ["mtime"]
@@ -17,7 +17,6 @@ except Exception:
 MANIFEST_SAMPLES = {}
 if config.get('manifest_annotations') and os.path.isfile(config.get('reads_manifest') or ''):
     from samovar.config import load_reads_manifest
-    from samovar.seqio import _library_scope
     for row in load_reads_manifest(config['reads_manifest']):
         MANIFEST_SAMPLES.setdefault(row['sample_id'], []).append(row)
     if any(run.get('output_level') == 'profile' for run in config.get('run_config', [])):
@@ -28,8 +27,8 @@ if config.get('manifest_annotations') and os.path.isfile(config.get('reads_manif
 def manifest_input(sample, mate):
     rows = MANIFEST_SAMPLES.get(sample, [])
     for row in rows:
-        if (row['mate'] or 'R1') == mate:
-            return find_fastq_mate(config['r1_dir'], _library_scope(sample, row['library_id']), mate)
+        if row['layout'] == 'interleaved' or (row['mate'] or 'R1') == mate:
+            return manifest_working_read(config['r1_dir'], row, mate)
     return None
 
 
@@ -49,6 +48,8 @@ def r2_input(wildcards):
     # is built without paired flags.
     found = manifest_input(wildcards.sample, 'R2') if MANIFEST_SAMPLES else find_fastq_mate(config["r2_dir"], wildcards.sample, "R2")
     if found is None:
+        if MANIFEST_SAMPLES and any(row['mate'] == 'R2' or row['layout'] == 'interleaved' for row in MANIFEST_SAMPLES[wildcards.sample]):
+            return ancient(os.path.join(config['r2_dir'], f"{wildcards.sample}_R2.fastq"))
         return []
     return ancient(str(found))
 

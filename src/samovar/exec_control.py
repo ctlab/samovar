@@ -172,8 +172,13 @@ def _sample_folder(root: Path) -> Path:
 
 
 def _profile_samples(root: Path) -> List[str]:
+    from samovar.config import load_reads_manifest
     from samovar.seqio import list_fastq_samples
 
+    config = _init_config(root)
+    manifest = Path(config.get('reads_manifest') or '')
+    if config.get('manifest_annotations') and manifest.is_file():
+        return sorted({row['sample_id'] for row in load_reads_manifest(str(manifest))})
     folder = _sample_folder(root)
     if not folder.is_dir():
         return []

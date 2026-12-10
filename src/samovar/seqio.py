@@ -709,6 +709,16 @@ def stage_pool_groups(manifest, output_dir, groups):
     return stage_manifest_rows(config.reads_rows, Path(output_dir) / "initial")
 
 
+def manifest_working_read(directory, row, mate):
+    """Resolve a manifest library against its QC working FASTQ names."""
+    scope = _library_scope(row['sample_id'], row['library_id'])
+    path = find_fastq_mate(directory, scope, mate)
+    if path is None:
+        original = sample_name_from_r1(row['path']) if mate == 'R1' else _stem_before_r2(Path(row['path']).name)
+        path = find_fastq_mate(directory, original, mate) if original else None
+    return path
+
+
 def annotation_pool_rows(config, run):
     """Plan compatible pooled inputs from the manifest and the QC working files."""
     route = (config.get("routing") or {}).get(run["run_name"])
@@ -735,11 +745,7 @@ def annotation_pool_rows(config, run):
         stem = _library_scope(row['sample_id'], row['library_id'])
         mates = ("R1", "R2") if row["layout"] == "interleaved" else (row.get("mate") or "R1",)
         for mate in mates:
-            path = find_fastq_mate(config["r1_dir"], stem, mate)
-            if path is None:
-                # Generated inputs may retain their original canonical names.
-                original = sample_name_from_r1(row["path"]) if mate == "R1" else _stem_before_r2(Path(row["path"]).name)
-                path = find_fastq_mate(config["r1_dir"], original, mate) if original else None
+            path = manifest_working_read(config["r1_dir"], row, mate)
             if path is None:
                 raise ValueError(f"QC working FASTQ is missing for {stem}/{mate}")
             layout = "pe" if row["layout"] == "interleaved" else row["layout"]

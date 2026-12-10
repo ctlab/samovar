@@ -109,6 +109,34 @@ def test_deleted_profiler_csv_reruns_annotate_and_downstream(tmp_path):
         raise AssertionError("partial profiler output was collected")
 
 
+def test_profiler_checkpoint_uses_manifest_sample_id(tmp_path):
+    import yaml
+    from samovar.config import write_reads_manifest
+    from samovar.exec_control import missing_profiler_reports
+
+    reads = tmp_path / 'initial_trimmed'
+    reads.mkdir()
+    r1 = reads / '1_full_R1.fastq'
+    r2 = reads / '1_full_R2.fastq'
+    for path in (r1, r2):
+        path.write_text('@r\nA\n+\nI\n')
+    rows = [{'sample_id': '1', 'library_id': 'illumina', 'path': str(path),
+             'technology': 'illumina', 'layout': 'pe', 'mate': mate,
+             'generation_id': '', 'repeat_id': ''} for path, mate in ((r1, 'R1'), (r2, 'R2'))]
+    manifest = write_reads_manifest(str(tmp_path / 'reads_manifest.tsv'), rows)
+    configs = tmp_path / '.log' / 'configs'
+    configs.mkdir(parents=True)
+    (configs / 'config_init.yaml').write_text(yaml.safe_dump({
+        'r1_dir': str(reads), 'reads_manifest': manifest, 'manifest_annotations': True,
+        'run_config': [{'run_name': 'bracken', 'output_level': 'profile'}]}))
+    reports = tmp_path / 'initial_reports'
+    reports.mkdir()
+    (reports / '1_bracken.profile.csv').write_text('taxid,N_1\n562,1\n')
+    assert missing_profiler_reports(tmp_path) == []
+    (reports / '1_bracken.profile.csv').unlink()
+    assert missing_profiler_reports(tmp_path) == ['initial_reports/1_bracken.profile.csv']
+
+
 def test_deleted_per_read_outputs_rerun_their_owner(tmp_path):
     reads = tmp_path / "initial"
     reads.mkdir()
