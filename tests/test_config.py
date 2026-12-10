@@ -157,6 +157,22 @@ def test_prepare_rejects_collision_with_existing_run(tmp_path, monkeypatch):
     assert not (out / ".log").exists()
 
 
+def test_generate_configs_preserves_existing_merge_manifest(tmp_path):
+    configs = tmp_path / '.log' / 'configs'
+    configs.mkdir(parents=True)
+    merged = tmp_path / '.log' / 'inputs' / 'initial_merged_manifest.tsv'
+    merged.parent.mkdir(parents=True)
+    merged.write_text('manifest\n')
+    (configs / 'config_init.yaml').write_text(yaml.safe_dump({'reads_manifest': str(merged)}))
+    generator = tmp_path / '.generate'
+    generator.mkdir()
+    (generator / 'generate.sh').touch()
+    config = PipelineConfig(input_dir='', output_dir=str(tmp_path))
+    result = yaml.safe_load(Path(config.generate_configs(str(tmp_path))['init_annotator']).read_text())
+    assert result['reads_manifest'] == str(merged)
+    assert result['manifest_annotations'] is True
+
+
 @pytest.mark.parametrize('inherited', [False, True])
 def test_branch_preserves_inherited_manifest_annotation_mode(tmp_path, inherited):
     from samovar.branch import write_branch_meta

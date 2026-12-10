@@ -2220,9 +2220,13 @@ class PipelineConfig:
         init_trimmed = str(base_path / "initial_trimmed")
         regen_trimmed = str(base_path / "regenerated_trimmed")
         generated_manifest = str(base_path / 'reads_manifest.tsv') if (base_path / '.generate' / 'generate.sh').is_file() else ''
+        inherited_init = configs_dir / 'config_init.yaml'
+        if not self.reads_manifest and generated_manifest and not Path(generated_manifest).is_file() and inherited_init.is_file():
+            recorded = str((yaml.safe_load(inherited_init.read_text()) or {}).get('reads_manifest') or '')
+            if recorded and Path(recorded).is_file():
+                generated_manifest = recorded
         manifest_annotations = bool(self.reads_manifest or generated_manifest)
         from samovar.branch import is_branch_dir
-        inherited_init = configs_dir / 'config_init.yaml'
         if is_branch_dir(base_path) and (base_path / 'initial_annotations' / 'combined_annotation_table.csv').is_file() and inherited_init.is_file():
             previous = yaml.safe_load(inherited_init.read_text()) or {}
             manifest_annotations = bool(previous.get('manifest_annotations', False))
