@@ -79,3 +79,25 @@ def test_compressed_run_view_points_to_shared_genome(tmp_path):
         stream.write('>562\nTGCA\n')
     with pytest.raises(FileExistsError, match='different reference'):
         stage_into_dir(other, result.parent)
+
+
+def test_genome_download_cli_links_selected_shared_reference(tmp_path, monkeypatch, capsys):
+    import gzip
+    from samovar.genome_fetcher import download_cli
+
+    source = tmp_path / "shared" / "562.fa.gz"
+    source.parent.mkdir()
+    with gzip.open(source, "wt") as handle:
+        handle.write(">562\nACGT\n")
+    view = tmp_path / "view with spaces"
+    calls = []
+    def download(tokens, dest, *args, **kwargs):
+        calls.append(dest)
+        return [str(source)]
+    monkeypatch.setattr("samovar.genome_fetcher.download_genomes", download)
+    assert download_cli(["562", "--link", "--output-dir", str(view)]) == 0
+    linked = view / "562.fa.gz"
+    assert linked.is_symlink() and linked.resolve() == source.resolve()
+    assert list(view.iterdir()) == [linked]
+    assert calls[0] != str(view)
+    assert str(linked) in capsys.readouterr().out

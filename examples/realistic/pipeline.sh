@@ -14,7 +14,7 @@ host="${SAMOVAR}/data/test_genomes/host/9606.fna"
 # Assemblies that sit in both phage_test indexes.
 phage_acc=(GCF_000819615.1 GCF_000840245.1 GCF_000836945.1 GCF_000844825.1)
 
-if samovar_light_public_indexes; then
+if [[ "${SAMOVAR_CI_LIGHT_INDEXES:-0}" == 1 ]]; then
   # phage_test is imported by examples/phage/pipeline.sh
   samovar generate \
     --accessions "${phage_acc[@]}" \
@@ -33,7 +33,10 @@ if samovar_light_public_indexes; then
     --max-genomes "${SAMOVAR_MAX_GENOMES:-40}" \
     --cores "${SAMOVAR_CORES:-16}"
 else
-  samovar_ensure_public_indexes
+  samovar import --ensure --type database --tool kraken2 --name standard_8GB \
+    --url https://genome-idx.s3.amazonaws.com/kraken/k2_standard_08_GB_20251015.tar.gz
+  samovar import --ensure --type database --tool kaiju --name refseq \
+    --url https://kaiju-idx.s3.eu-central-1.amazonaws.com/2024/kaiju_db_refseq_2024-08-14.tgz
   samovar generate \
     --accessions "${phage_acc[@]}" GCF_000005845.2 \
     --reindex 0 \
@@ -45,8 +48,8 @@ else
   samovar prepare \
     --output_dir "$output_dir" \
     "${samovar_example_prepare_limits[@]}" \
-    --kraken2-test "kraken2 ${K2_NAME}" \
-    --kaiju-test "kaiju ${KAIJU_NAME}" \
+    --kraken2-test "kraken2 standard_8GB" \
+    --kaiju-test "kaiju refseq" \
     --max-genomes "${SAMOVAR_MAX_GENOMES:-40}" \
     --cores "${SAMOVAR_CORES:-16}"
 fi

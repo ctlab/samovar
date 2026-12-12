@@ -87,7 +87,7 @@ show_usage() {
     echo "  apply       Apply a completed pipeline to one new sample (optional --full to refit)"
     echo "  merge       Combine two or more run directories (modes: initial, regenerated)"
     echo "  methods     Write methods.md from a prepared run (alias: samovar-method)"
-    echo "  score       Score annotators or profiles in a finished run (score annotators | score profiles)"
+    echo "  score       Score annotators, profiles or raw/corrected abundances (score annotators | profiles | correction)"
     echo "  help        Show this help message (also: -h, --help)"
     echo ""
     echo "Examples:"
@@ -327,12 +327,12 @@ case "${1:-}" in
                     "$PYTHON" -c 'import sys; from samovar.genome_fetcher import download_cli; raise SystemExit(download_cli(sys.argv[1:]))' "$@"
                 ;;
             help|-h|--help|"")
-                echo "Usage: samovar genome download [--output-dir DIR] ACCESSION_OR_TAXID ..."
+                echo "Usage: samovar genome download [--link] [--output-dir DIR] ACCESSION_OR_TAXID ..."
                 echo "  samovar genome download --output-dir genomes GCF_000819615.1 562"
                 ;;
             *)
                 echo "Error: Unknown genome command '${1:-}'"
-                echo "Usage: samovar genome download [--output-dir DIR] ACCESSION_OR_TAXID ..."
+                echo "Usage: samovar genome download [--link] [--output-dir DIR] ACCESSION_OR_TAXID ..."
                 exit 1
                 ;;
         esac

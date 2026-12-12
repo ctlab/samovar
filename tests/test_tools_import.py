@@ -26,6 +26,44 @@ def _tool_row(tools: dict, name: str):
     raise KeyError(name)
 
 
+def test_ensure_database_download_reuse_and_no_download(tmp_path, monkeypatch, capsys):
+    from samovar.paths import load_config
+
+    config = tmp_path / "install.json"
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(config))
+    dest = tmp_path / "database with spaces"
+    write_config({"databases": {"kraken2": {"tiny": {
+        "path": str(dest), "lazy-download": 'mkdir -p "$PREFIX/index"; for f in hash taxo opts; do printf index > "$PREFIX/index/$f.k2d"; done',
+    }}}}, also_repo_build=False)
+    monkeypatch.setattr("samovar.tools_import.update_config",
+                        lambda updates, **kwargs: update_config(updates, also_repo_build=False))
+    argv = ["--ensure", "--type", "database", "--tool", "kraken2", "--name", "tiny"]
+    assert import_main([*argv, "--no-download"]) == 1
+    assert not dest.exists()
+    assert import_main(argv) == 0
+    first = (dest / "index/hash.k2d").stat().st_mtime_ns
+    assert import_main([*argv, "--no-download"]) == 0
+    assert (dest / "index/hash.k2d").stat().st_mtime_ns == first
+    from samovar.db_spec import lookup_database_record
+    assert lookup_database_record(load_config(), "kraken2", "tiny")["path"] == str(dest / "index")
+    assert str(dest / "index") in capsys.readouterr().out
+    assert import_main(["--ensure", "--no-download", "--type", "database", "--tool", "kraken2",
+                        "--name", "existing", "--exec-path", str(dest / "index")]) == 0
+    assert lookup_database_record(load_config(), "kraken2", "existing")["path"] == str(dest / "index")
+
+
+@pytest.mark.parametrize("recipe", ["exit 7", 'printf partial > "$PREFIX/hash.k2d"'])
+def test_ensure_database_rejects_failed_or_incomplete_download(tmp_path, monkeypatch, recipe):
+    config = tmp_path / "install.json"
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(config))
+    write_config({"databases": {"kraken2": {"tiny": {
+        "path": str(tmp_path / "db"), "lazy-download": recipe,
+    }}}}, also_repo_build=False)
+    before = config.read_bytes()
+    assert import_main(["--ensure", "--type", "database", "--tool", "kraken2", "-n", "tiny"]) == 1
+    assert config.read_bytes() == before
+
+
 def test_import_metaphlan_records_bowtie_dependencies(tmp_path, monkeypatch):
     metaphlan = tmp_path / "metaphlan"
     metaphlan.write_text("#!/bin/sh\nexit 0\n")

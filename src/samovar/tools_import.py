@@ -478,6 +478,38 @@ def import_database(
     return stored
 
 
+def ensure_database(*, tool: str, name: str, path: str = "", url: str = "", download: bool = True) -> str:
+    """Reuse this catalog index, or run its stored download recipe and register it."""
+    from samovar.db_spec import lazy_download_for, lookup_database_record, ready_catalog_database
+    from samovar.paths import user_config_dir
+
+    cfg = load_config()
+    rec = lookup_database_record(cfg, tool, name) or {}
+    dest = Path(path or rec.get("path") or (user_config_dir() / "databases" / tool / name)).expanduser().absolute()
+    candidate = {"databases": {tool: {name: {"path": str(dest)}}}}
+    ready = ready_catalog_database(tool, name, cfg) or ready_catalog_database(tool, name, candidate)
+    if ready:
+        if str(rec.get("path") or "") != ready:
+            import_database(name=name, tool=tool, exec_path=ready, flags=str(rec.get("flags") or ""),
+                            lazy_download=str(rec.get("lazy-download") or ""), url=url or str(rec.get("url") or ""))
+        return ready
+    if not download:
+        raise FileNotFoundError(f"Database {tool}/{name} is not installed; download is disabled")
+    recipe = rec.get("lazy-download") or lazy_download_for(tool, name, str(rec.get("_version") or ""), url or rec.get("url") or "")
+    if not recipe:
+        raise ValueError(f"Database {tool}/{name} has no download recipe; build or import it first")
+    dest.mkdir(parents=True, exist_ok=True)
+    # Recipes use PREFIX, as in reproduction bundles; their logs are not CLI data.
+    subprocess.run(["/bin/bash", "-e", "-c", recipe], env={**os.environ, "PREFIX": str(dest)},
+                   stdout=2, check=True)
+    ready = ready_catalog_database(tool, name, candidate)
+    if not ready:
+        raise ValueError(f"Download did not produce a usable {tool}/{name} index at {dest}")
+    import_database(name=name, tool=tool, exec_path=ready,
+                    flags=str(rec.get("flags") or ""), lazy_download=recipe, url=url or str(rec.get("url") or ""))
+    return ready
+
+
 def format_import_status(cfg: Optional[dict] = None) -> str:
     """List tools and databases stored in the install config."""
     from samovar.db_spec import iter_database_records
@@ -574,6 +606,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="List imported tools and databases (also: samovar import status).",
     )
+    parser.add_argument("--ensure", action="store_true",
+                        help="Reuse a named database or download and register its stored/official recipe.")
+    parser.add_argument("--no-download", action="store_true",
+                        help="With --ensure, fail if the named database is not already installed.")
     parser.add_argument(
         "--remove",
         action="store_true",
@@ -781,6 +817,18 @@ def main(argv: Optional[list] = None) -> int:
     if args.status:
         print(format_status())
         return 0
+    if args.ensure:
+        if not is_database_type(args.type) or not args.tool or not args.name:
+            parser.error("--ensure requires --type database, --tool and --name")
+        try:
+            print(ensure_database(tool=args.tool, name=args.name, path=args.exec_path,
+                                  url=args.url, download=not args.no_download))
+            return 0
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+    if args.no_download:
+        parser.error("--no-download requires --ensure")
     if args.remove:
         if not str(args.name or "").strip():
             parser.error("-n/--name is required with --remove")

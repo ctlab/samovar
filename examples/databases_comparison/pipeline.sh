@@ -26,13 +26,14 @@ declare -A K2_URLS=(
 )
 
 preprocess_args=()
-if samovar_light_public_indexes; then
+if [[ "${SAMOVAR_CI_LIGHT_INDEXES:-0}" == 1 ]]; then
   # phage_test is imported by examples/phage/pipeline.sh
   preprocess_args+=(--kraken2-phage "kraken2 phage_test")
   preprocess_args+=(--kaiju-phage "kaiju phage_test")
 else
   for name in standard_8GB virus; do
-    resolved="$(samovar_ensure_named_database kraken2 "$name" "hash.k2d" "${K2_URLS[$name]}")"
+    samovar import --ensure --type database --tool kraken2 --name "$name" --url "${K2_URLS[$name]}"
+    resolved="$name"
     # CLI suffixes must not contain extra underscores (Snakemake sample wildcards).
     case "$name" in
       standard_8GB) preprocess_args+=(--kraken2-std8gb "kraken2 ${resolved}") ;;
@@ -40,7 +41,8 @@ else
     esac
   done
   if [[ "${SAMOVAR_INCLUDE_PRACKEN:-0}" == "1" ]]; then
-    if resolved="$(samovar_ensure_named_database kraken2 pracken "hash.k2d" "${K2_URLS[pracken]}" 0)"; then
+    if samovar import --ensure --no-download --type database --tool kraken2 --name pracken; then
+      resolved="pracken"
       preprocess_args+=(--kraken2-pracken "kraken2 ${resolved}")
     else
       echo "REPORT: pracken is not installed and is >50 GB; not downloading."
@@ -50,7 +52,7 @@ fi
 
 gen_acc=("${phage_acc[@]}")
 host_args=()
-if samovar_light_public_indexes; then
+if [[ "${SAMOVAR_CI_LIGHT_INDEXES:-0}" == 1 ]]; then
   host_args=(--host_fraction 0.15)
 else
   gen_acc+=(GCF_000005845.2)

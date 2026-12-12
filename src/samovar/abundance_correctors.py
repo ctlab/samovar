@@ -827,6 +827,148 @@ def export_run_dir(
     return run_export(name, src, out, cfg)
 
 
+def _correction_metrics(a: pd.DataFrame, b: pd.DataFrame) -> dict:
+    """Mean canonical profile metrics over shared samples."""
+    from samovar.profiles import metadata
+    from samovar.scores import profile_scores
+
+    pred = normalize_abundance_table(a)
+    truth = normalize_abundance_table(b)
+    cols = [col for col in n_sample_columns(pred) if col in n_sample_columns(truth)]
+    if not cols:
+        return {"l1_norm": float("nan"), "r2": float("nan")}
+    scores = profile_scores(
+        pred[["taxid", *cols]],
+        truth[["taxid", *cols]],
+        metadata(),
+        metadata(),
+    )
+    return {name: float(scores[name].mean()) for name in ("l1_norm", "r2")}
+
+
+def _correction_row(name, table, corrected, truth):
+    work = normalize_abundance_table(table)
+    cols = n_sample_columns(work)
+    row = {"annotator": name, "raw_reads": float(work[cols].sum().sum()) if cols else 0.0}
+    if truth is not None:
+        raw = _correction_metrics(table, truth)
+        row["L1_raw"] = raw["l1_norm"]
+        row["R2_raw"] = raw["r2"]
+        if name in corrected:
+            logistic = _correction_metrics(corrected[name], truth)
+            row["L1_logistic"] = logistic["l1_norm"]
+            row["R2_logistic"] = logistic["r2"]
+            row["delta_L1"] = row["L1_raw"] - row["L1_logistic"]
+            row["delta_R2"] = row["R2_logistic"] - row["R2_raw"]
+    return row
+
+
+def compare_correction(run_dir: Path, dest: Path) -> pd.DataFrame:
+    initial = as_annotation(run_dir / "initial_annotations")
+    regenerated = as_annotation(run_dir / "regenerated_annotations")
+    if regenerated.DataFrame.empty or "true" not in regenerated.DataFrame:
+        raise ValueError("Correction comparison requires regenerated per-read annotations with truth")
+    from samovar.profile_pipeline import _truth_from_true_column
+    truth_info = _truth_from_true_column(run_dir, "initial")
+    if truth_info is None:
+        raise ValueError("Correction comparison requires initial per-read truth; regenerated truth is training data")
+    truth = truth_info[0]
+    model = run_dir / "reprofiled_annotations" / "trained_model.joblib"
+    ref = maybe_attach_samovar_reference(regenerated, model if model.is_file() else None)
+    rates = fit_taxon_efficiency(ref, C=DEFAULT_C, min_efficiency=DEFAULT_MIN_EFFICIENCY, n_jobs=1)
+    # Recall correction is read-level; independent organism profiles have
+    # different units and are handled by the profile correction contract.
+    raw = input_to_abundance_tables(Annotation.from_long_table(initial.DataFrame))
+    corrected = apply_taxon_efficiency(raw, rates, min_efficiency=0.05)
+    rows = [_correction_row(name, table, corrected, truth) for name, table in raw.items()]
+    repro = run_dir / "reprofiled_annotations"
+    if repro.is_dir():
+        ensemble = as_annotation(repro)
+        frame = ensemble.DataFrame
+        if frame is not None and not frame.empty and "sample" in frame.columns:
+            frame = frame.copy()
+            frame["sample"] = (
+                frame["sample"].astype(str).str.replace(r"_reprofiled$", "", regex=True)
+            )
+            ensemble = Annotation.from_long_table(frame)
+        ens_tables = input_to_abundance_tables(ensemble)
+        ens_corr = apply_taxon_efficiency(ens_tables, rates, min_efficiency=0.05)
+        for name, table in ens_tables.items():
+            if str(name).lower() == "samovar":
+                rows.append(_correction_row(name, table, ens_corr, truth))
+                raw[name] = table
+                if name in ens_corr:
+                    corrected[name] = ens_corr[name]
+    summary = pd.DataFrame(rows)
+    dest.mkdir(parents=True, exist_ok=True)
+    summary.to_csv(dest / "comparison.csv", index=False)
+    _plot_correction(
+        summary,
+        dest / "comparison_L1.png",
+        "L1_raw",
+        "L1_logistic",
+        "L1 (relative abundance vs true)",
+        "Abundance L1 vs true (classified taxids)",
+    )
+    _plot_correction(
+        summary,
+        dest / "comparison_R2.png",
+        "R2_raw",
+        "R2_logistic",
+        "R² (relative abundance vs true)",
+        "Abundance R² vs true (classified taxids)",
+    )
+    return summary
+
+
+def _plot_correction(
+    summary: pd.DataFrame,
+    dest: Path,
+    raw_col: str,
+    logi_col: str,
+    ylabel: str,
+    title: str,
+) -> None:
+    if summary.empty or raw_col not in summary.columns:
+        return
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    names = summary["annotator"].astype(str).tolist()
+    raw = summary[raw_col].tolist()
+    logi = summary[logi_col].tolist() if logi_col in summary.columns else [0] * len(raw)
+    x = range(len(names))
+    width = 0.35
+    fig, ax = plt.subplots(figsize=(max(6, 1.4 * len(names)), 4.2))
+    ax.bar([i - width / 2 for i in x], raw, width, label="raw counts", color="#fdae6b")
+    ax.bar([i + width / 2 for i in x], logi, width, label="logistic correction", color="#3182bd")
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(names, rotation=30, ha="right")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.legend()
+    fig.tight_layout()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(dest, dpi=150)
+    plt.close(fig)
+
+
+def score_correction_main(argv=None) -> int:
+    """Public scoring entry point for raw vs logistic-corrected profiles."""
+    parser = argparse.ArgumentParser(prog="samovar score correction")
+    parser.add_argument("--output-dir", "--output_dir", dest="run", required=True)
+    parser.add_argument("--dest", required=True, help="Comparison CSV and figures directory")
+    args = parser.parse_args(argv)
+    try:
+        result = compare_correction(Path(args.run), Path(args.dest))
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(result.to_string(index=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="samovar export-abundance",

@@ -25,9 +25,9 @@ mkdir -p "$db"
 if ! samovar import --status | grep -Eq $'^kaiju\tphage_test(:[^[:space:]]*)?\tok\t' \
   || ! samovar import --status | grep -Eq $'^kraken2\tphage_test(:[^[:space:]]*)?\tok\t'
 then
-  samovar genome download --output-dir "$db/kaiju_src" \
+  samovar genome download --link --output-dir "$db/kaiju_src" \
     GCF_000819615.1 GCF_000840245.1 GCF_000836945.1 GCF_000867865.1
-  samovar genome download --output-dir "$db/kraken2_src" \
+  samovar genome download --link --output-dir "$db/kraken2_src" \
     GCF_000840245.1 GCF_000836945.1 GCF_000844825.1
   cat > "$db/kaiju.yaml" << EOF
 input_dir:

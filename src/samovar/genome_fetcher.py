@@ -1397,6 +1397,8 @@ def download_cli(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Directory for processed FASTA (default: samovar_database/processed)",
     )
+    parser.add_argument("--link", action="store_true",
+                        help="Download/reuse shared references and link the selected FASTA into --output-dir")
     parser.add_argument(
         "--email",
         default=None,
@@ -1420,14 +1422,19 @@ def download_cli(argv: Optional[Sequence[str]] = None) -> int:
         help="Comma-separated taxids/accessions to skip on new NCBI downloads",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.link and not args.output_dir:
+        parser.error("--link requires --output-dir")
     paths = download_genomes(
         args.tokens,
-        args.output_dir or str(cache_processed_dir()),
+        str(cache_processed_dir()) if args.link else (args.output_dir or str(cache_processed_dir())),
         args.email or default_entrez_email(),
         index=bool(args.index),
         max_genome_mb=args.max_genome_mb,
         genome_skip_list=args.genome_skip_list,
     )
+    if args.link:
+        from samovar.genome_index import stage_into_dir
+        paths = [str(stage_into_dir(path, args.output_dir)) for path in paths]
     for path in paths:
         print(path)
     wanted = _download_tokens(args.tokens)

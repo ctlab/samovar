@@ -1168,7 +1168,11 @@ def score_main(argv=None) -> int:
     sub = parser.add_subparsers(dest="group", required=True)
     sub.add_parser("annotators", help="Per-read annotator scores", add_help=False)
     sub.add_parser("profiles", help="Profile scores, including annotations converted to profiles", add_help=False)
+    sub.add_parser("correction", help="Compare raw and logistic-corrected profiles", add_help=False)
     args, rest = parser.parse_known_args(argv)
+    if args.group == "correction":
+        from samovar.abundance_correctors import score_correction_main
+        return score_correction_main(rest)
     if args.group == "annotators":
         return score_annotators_main(rest)
     return score_profiles_main(rest)

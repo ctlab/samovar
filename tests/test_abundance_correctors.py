@@ -54,6 +54,35 @@ def test_resolve_builtin_export():
     assert require_known_export("identity") == "identity"
 
 
+def test_score_correction_cli_uses_initial_truth_and_writes_comparison(tmp_path):
+    from samovar.viz_annotation import score_main
+    from samovar.profiles import write_profiles
+
+    reference, _ = _ref_and_obs()
+    for stage in ("initial", "regenerated"):
+        folder = tmp_path / f"{stage}_annotations"
+        folder.mkdir()
+        reference.DataFrame.to_csv(folder / "combined_annotation_table.csv", index=False)
+    dest = tmp_path / "figures"
+    write_profiles(tmp_path / "initial_profiles", {
+        "organisms": pd.DataFrame({"taxid": ["562", "9606"], "N_1": [.5, .5]})
+    }, {"organisms": {"basis": "organisms", "unit": "fraction"}})
+    argv = ["correction", "--output-dir", str(tmp_path), "--dest", str(dest)]
+    assert score_main(argv) == 0
+    result = pd.read_csv(dest / "comparison.csv").set_index("annotator")
+    assert set(result.index) == {"dummy"}
+    assert result.loc["dummy", "raw_reads"] == 10
+    assert result.loc["dummy", "L1_raw"] == pytest.approx(.2)
+    assert pd.notna(result.loc["dummy", "L1_logistic"])
+    assert (dest / "comparison_L1.png").is_file()
+    assert (dest / "comparison_R2.png").is_file()
+    # Regenerated truth may train correction but must never evaluate initial reads.
+    reference.DataFrame.drop(columns="true").to_csv(
+        tmp_path / "initial_annotations/combined_annotation_table.csv", index=False)
+    with pytest.raises(SystemExit):
+        score_main(argv)
+
+
 def test_fit_recall_and_divide(tmp_path):
     reference, observed = _ref_and_obs()
     rates = fit_taxon_efficiency(reference, C=1e6, min_efficiency=0.01)

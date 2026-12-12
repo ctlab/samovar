@@ -11,7 +11,11 @@ samovar_setup_env
 
 output_dir="$(samovar_example_outdir)"
 rm -rf "$output_dir/"
-samovar_ensure_toy_annotators "$(samovar_toy_database_dir)"
+for tool in kraken2 kaiju; do
+  samovar build --type "$tool" --config_path "$SAMOVAR/examples/toy/database.yaml" \
+    --db_path "$SAMOVAR/examples_outdir/toy/.database/${tool}_db" \
+    --index toy --if-missing --example-omit --threads "${SAMOVAR_CORES:-2}"
+done
 
 train="$output_dir/train"
 holdout="$output_dir/holdout"

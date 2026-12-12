@@ -19,19 +19,14 @@ KAIJU_URL="https://kaiju-idx.s3.eu-central-1.amazonaws.com/2024/kaiju_db_refseq_
 KRAKEN_URL="https://ccb.jhu.edu/data/minikraken/minikraken_20171013_4GB.tgz"
 KUNIQ_URL="https://genome-idx.s3.amazonaws.com/kraken/kuniq_microbialdb_minus_kdb.20230808.tgz"
 
-k2="$(samovar_ensure_named_database kraken2 standard_8GB hash.k2d "$K2_URL")"
-kaiju_name="$(samovar_ensure_named_database kaiju refseq '*.fmi' "$KAIJU_URL")"
-kraken_name="$(samovar_ensure_named_database kraken minikraken_4GB database.kdb "$KRAKEN_URL")"
-kuniq_name="$(samovar_ensure_named_database krakenuniq microbial database.kdb "$KUNIQ_URL")"
-
-if ! command -v kraken >/dev/null 2>&1; then
-  kraken_prefix="${SAMOVAR}/examples_outdir/databases/kraken/kraken1-env"
-  if [[ ! -x "${kraken_prefix}/bin/kraken" ]]; then
-    echo "kraken (v1) is not on PATH; creating ${kraken_prefix}"
-    conda create -y -p "$kraken_prefix" -c conda-forge -c bioconda kraken
-  fi
-  export PATH="${kraken_prefix}/bin:${PATH}"
-fi
+samovar import --ensure --type database --tool kraken2 --name standard_8GB --url "$K2_URL"
+k2="standard_8GB"
+samovar import --ensure --type database --tool kaiju --name refseq --url "$KAIJU_URL"
+kaiju_name="refseq"
+samovar import --ensure --type database --tool kraken --name minikraken_4GB --url "$KRAKEN_URL"
+kraken_name="minikraken_4GB"
+samovar import --ensure --type database --tool krakenuniq --name microbial --url "$KUNIQ_URL"
+kuniq_name="microbial"
 
 samovar generate \
     --accessions "${bact_acc[@]}" \

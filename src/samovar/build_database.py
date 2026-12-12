@@ -928,7 +928,7 @@ def build_database_from_config(
                 taxid,
                 db_path=db_path,
                 protein=str(input_file).endswith(".faa") or str(input_file).endswith(".faa.gz"),
-                fetch_missing=True,
+                fetch_missing=bool(config.get("fetch_missing", True)),
             )
         get_taxonomy_db(db_path=db_path)
         build_database_kaiju(db_path=db_path, threads=threads, protein=False)
