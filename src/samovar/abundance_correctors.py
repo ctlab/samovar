@@ -530,6 +530,10 @@ def export_profile_ratio(annotation, dest, config=None):
             compatible(pm, gm)
             if gm["kind"] != "abundance":
                 raise ValueError("Presence truth cannot train quantitative profile correction")
+            # Zero-read regenerated communities retain profile columns but have
+            # no rows in the actual read-derived truth. They add no training mass.
+            extra = set(n_sample_columns(pred)) - set(n_sample_columns(gold))
+            pred = pred.drop(columns=[col for col in extra if pred[col].eq(0).all()])
             if set(n_sample_columns(pred)) != set(n_sample_columns(gold)):
                 raise ValueError("Correction training profile/truth samples differ")
             x = fractions(pred, pm).query("taxid != '0'").set_index("taxid")[n_sample_columns(pred)].sum(axis=1)

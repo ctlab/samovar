@@ -503,7 +503,9 @@ def test_camisim_boundary_does_not_apply_genome_length_twice(tmp_path, monkeypat
 
 def test_ratio_correction_saved_apply_and_held_out_bias(tmp_path):
     from samovar.abundance_correctors import run_export
-    train = annotation(table([80, 20, 10], ids=("562", "4932", "9606")))
+    training_table = table([80, 20, 10], ids=("562", "4932", "9606"))
+    training_table["N_empty"] = 0
+    train = annotation(training_table)
     truth = table([40, 60])
     held_out = annotation(table([40, 10, 5], ids=("562", "4932", "9606")))
     target = table([20, 30])
@@ -518,6 +520,14 @@ def test_ratio_correction_saved_apply_and_held_out_bias(tmp_path):
     assert result.loc[result.taxid == "9606", "N_s"].item() == 0
     payload = json.loads(model.read_text())
     assert payload["profiles"]["mpa"]["factors"]["9606"] == 0
+    assert payload["profiles"]["mpa"]["factors"]["562"] == pytest.approx(0.55)
+    assert payload["profiles"]["mpa"]["factors"]["4932"] == pytest.approx(3.3)
+    assert "N_empty" in train.abundance_tables["mpa"]
+    nonempty = training_table.copy()
+    nonempty.loc[0, "N_empty"] = 1
+    with pytest.raises(ValueError, match="profile/truth samples differ"):
+        run_export("profile_ratio", held_out, tmp_path / "mismatch", {
+            "reference": annotation(nonempty), "reference_truth": (truth, metadata())})
     before_mtime = model.stat().st_mtime_ns
     run_export("profile_ratio", held_out, tmp_path / "loaded", {"profile_model": str(model)})
     assert model.stat().st_mtime_ns == before_mtime
