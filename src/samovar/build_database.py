@@ -209,6 +209,10 @@ def build_database_kraken2(
         Building a large database can be memory-intensive and time-consuming.
     """
     
+    # Kraken2 otherwise skips rebuilding when an old or partial hash exists.
+    for name in ("hash.k2d", "opts.k2d", "taxo.k2d"):
+        Path(db_path, name).unlink(missing_ok=True)
+
     # Build the database
     build_cmd = [
         "kraken2-build",
