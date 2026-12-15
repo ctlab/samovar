@@ -484,7 +484,8 @@ def test_harvest_prefers_pooled_mates(tmp_path):
 
 
 def test_ont_truth_recovers_normalized_ids_in_hybrid(tmp_path):
-    from samovar.camisim import _harvest_camisim_reads, _merge_hybrid_reads
+    import hashlib
+    from samovar.camisim import _camisim_sequence_prefix, _harvest_camisim_reads, _merge_hybrid_reads
     from samovar.parse_annotators import extract_true_taxid
     from samovar.seqio import iter_fastq_records
 
@@ -492,16 +493,23 @@ def test_ont_truth_recovers_normalized_ids_in_hybrid(tmp_path):
         {"genome_ID": "GCA_035764635.1", "NCBI_ID": "2681611"},
         {"genome_ID": "562_2", "NCBI_ID": "562"},
     ]
+    for row in rows:
+        seq_id = _camisim_sequence_prefix(row["genome_ID"]) + "c1"
+        genome = tmp_path / (row["genome_ID"] + ".fna")
+        genome.write_text(f">{seq_id} description\nACGT\n")
+        row["path"] = str(genome)
+    hashed = "NS" + hashlib.blake2b(b"5622c1", digest_size=8).hexdigest()
     raw = tmp_path / "raw"
     raw.mkdir()
     (raw / "sample_0.fq").write_text(
         "@GCA0357646351c1_0_aligned\nACGT\n+\nIIII\n"
         "@5622c1_1_aligned|taxid:sample_0\nACGT\n+\nIIII\n"
+        f"@{hashed}_2_aligned_0_F_0_4_0\nACGT\n+\nIIII\n"
     )
     out = tmp_path / "initial"
     _harvest_camisim_reads(raw, out, rows, "ont", 1)
     records = list(iter_fastq_records(out / "1_ont_R1.fastq"))
-    assert [extract_true_taxid(rec[0]) for rec in records] == ["2681611", "562"]
+    assert [extract_true_taxid(rec[0]) for rec in records] == ["2681611", "562", "562"]
     assert all("taxid:sample" not in rec[0] for rec in records)
     art = tmp_path / "art"
     art.mkdir()
@@ -510,7 +518,7 @@ def test_ont_truth_recovers_normalized_ids_in_hybrid(tmp_path):
     _harvest_camisim_reads(art, out, rows, "illumina", 1)
     _merge_hybrid_reads({"illumina": [], "ont": []}, out, 1)
     truth = [extract_true_taxid(rec[0]) for rec in iter_fastq_records(out / "1_full_R1.fastq")]
-    assert truth == ["562", "562", "2681611", "562"]
+    assert truth == ["562", "562", "2681611", "562", "562"]
     assert not (out / "1_full_R2.fastq").exists()
 
 

@@ -20,6 +20,8 @@ mode works without Nextflow.
 from __future__ import annotations
 
 import argparse
+import functools
+import hashlib
 import json
 import logging
 import os
@@ -1693,11 +1695,31 @@ def _taxid_for_filename(path: Path, rows: Sequence[Dict[str, str]]) -> str:
     return tax if tax and tax.isdigit() else ""
 
 
+@functools.lru_cache(maxsize=8)
+def _nanosim_reference_taxids(genomes: Tuple[Tuple[str, str], ...]) -> Dict[str, str]:
+    """Recover CAMISIM's collision-free NanoSim names from staged FASTA IDs."""
+    taxids: Dict[str, str] = {}
+    for path, taxid in genomes:
+        with open_text(path) as handle:
+            for line in handle:
+                if line.startswith(">"):
+                    seq_id = line[1:].split()[0]
+                    name = "NS" + hashlib.blake2b(seq_id.encode("utf-8"), digest_size=8).hexdigest()
+                    if name in taxids and taxids[name] != taxid:
+                        raise ValueError(f"Ambiguous NanoSim reference: {name}")
+                    taxids[name] = taxid
+    return taxids
+
+
 def _taxid_for_read_id(header_or_id: str, rows: Sequence[Dict[str, str]]) -> str:
     """CAMISIM pooled FASTQs omit genome_ID in the filename; wgsim IDs start with it."""
     raw = str(header_or_id or "")
     body = raw[1:] if raw.startswith("@") else raw
     rid = body.split(None, 1)[0] if body else ""
+    safe = re.match(r"NS[0-9a-f]{16}(?=_|$)", rid)
+    if safe:
+        genomes = tuple((str(row["path"]), str(row["NCBI_ID"])) for row in rows)
+        return _nanosim_reference_taxids(genomes).get(safe.group(0), "")
     for row in sorted(rows, key=lambda r: len(_camisim_sequence_prefix(r["genome_ID"])), reverse=True):
         gid = str(row["genome_ID"])
         normalized = _camisim_sequence_prefix(gid)
