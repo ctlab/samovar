@@ -912,6 +912,20 @@ def test_generated_manifest_roundtrip_and_stage(tmp_path):
     ).generate_pipeline(str(tmp_path / "iss"))
     assert "write_generated_reads_manifest" in Path(iss).read_text()
 
+    from samovar.config import commit_generation
+    hybrid = tmp_path / "hybrid"
+    reads = hybrid / "generations" / "hybrid"
+    reads.mkdir(parents=True)
+    (reads / "1_full.fastq").write_text("@short|read_type:illumina\nAA\n+\nII\n@long|read_type:ont\nGGG\n+\nIII\n")
+    commit_generation(hybrid, {"name": "hybrid", "samples": ["1"],
+                      "library": {"technology": "hybrid", "layout": "se"}})
+    generated = write_generated_reads_manifest(str(hybrid), argparse.Namespace(
+        generation="hybrid", reads_generator="hybrid"))
+    hybrid_rows = load_reads_manifest(generated)
+    assert len(hybrid_rows) == 1
+    assert hybrid_rows[0]["technology"] == "hybrid"
+    assert hybrid_rows[0]["hybrid"] == ""
+
 
 def test_generate_pipeline_manifest_command_survives_the_shell(tmp_path):
     from samovar.iss_config import ISSTestConfig

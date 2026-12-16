@@ -731,7 +731,7 @@ def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
             "generation_id": generation_id,
             "repeat_id": "",
             "pool": "",
-            "hybrid": technology if technology != default_tech else "",
+            "hybrid": technology if technology in _READS_HYBRID and technology != default_tech else "",
             "settings": settings,
         }
         if paired:

@@ -1604,7 +1604,7 @@ def _iter_fastq_files(directory: Path) -> List[Path]:
 
 
 _POOLED_PAIRED = re.compile(
-    r"^sample_(\d+)_0([12])\.(?:fq|fastq)(?:\.gz|\.bz2|\.xz)?$",
+    r"^sample_(\d+)(?:_[A-Za-z][A-Za-z0-9]*)?_0([12])\.(?:fq|fastq)(?:\.gz|\.bz2|\.xz)?$",
     re.IGNORECASE,
 )
 _POOLED_SINGLE = re.compile(
@@ -1873,13 +1873,27 @@ def _merge_hybrid_reads(
         if has_single_end:
             r1_parts = []
             for paths in by_type.values():
+                paired = all(path.is_file() and path.stat().st_size > 0 for path in paths.values())
                 for mate in ("R1", "R2"):
                     path = paths[mate]
                     if path.is_file() and path.stat().st_size > 0:
-                        r1_parts.append(path)
+                        r1_parts.append((path, paired))
             r1_dest = find_fastq_mate(out_dir, f"{i}_full") or out_dir / f"{i}_full_R1.fastq"
             r2_dest = out_dir / f"{i}_full_R2.fastq"
-            concat_fastq_files(r1_parts, r1_dest)
+            def flattened_records():
+                for path, paired in r1_parts:
+                    for header, seq, plus, qual in iter_fastq_records(path):
+                        if paired:
+                            # These ends are now SE records. Keep them distinct
+                            # when downstream fragment normalization strips /1/2.
+                            header = re.sub(r"^(@[^|\s]+)([^\s]*?)/([12])(?=\s|$)",
+                                            r"\1__mate\3\2", header)
+                        yield header
+                        yield seq
+                        yield plus
+                        yield qual
+
+            write_text_lines(r1_dest, flattened_records())
             if r2_dest.exists():
                 r2_dest.unlink()
             outputs.append(str(r1_dest))

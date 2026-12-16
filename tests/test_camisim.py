@@ -482,6 +482,11 @@ def test_harvest_prefers_pooled_mates(tmp_path):
     assert "p1" in r1 and "g1" not in r1
     assert "p2" in r2 and "g2" not in r2
     assert written
+    for mate in (1, 2):
+        (raw / f"sample_0_0{mate}.fq").rename(raw / f"sample_0_art_0{mate}.fq")
+    _harvest_camisim_reads(tmp_path / "raw", out, rows, "wgsim", 1)
+    assert (out / "1_wgsim_R1.fastq").read_text() == r1
+    assert (out / "1_wgsim_R2.fastq").read_text() == r2
     # New CAMISIM also emits pooled ONT plus the same per-genome reads.
     ont = tmp_path / "raw-ont"
     ont.mkdir()
@@ -578,8 +583,8 @@ def test_hybrid_flattens_paired_and_single_end_reads(tmp_path):
 
     out = tmp_path / "initial"
     out.mkdir()
-    (out / "1_art_R1.fastq").write_text("@a1\nAC\n+\nII\n")
-    (out / "1_art_R2.fastq").write_text("@a2\nGT\n+\nII\n")
+    (out / "1_art_R1.fastq").write_text("@a|taxid:562|read_type:illumina/1\nAC\n+\nII\n")
+    (out / "1_art_R2.fastq").write_text("@a|taxid:562|read_type:illumina/2\nGT\n+\nII\n")
     (out / "1_nanosim3_R1.fastq").write_text("@n1\nAAAA\n+\nIIII\n")
     (out / "1_nanosim3_R2.fastq").write_text("")
 
@@ -588,7 +593,10 @@ def test_hybrid_flattens_paired_and_single_end_reads(tmp_path):
         canonicalize_single_end_fastqs(out)
 
     full_r1 = (out / "1_full.fastq").read_text()
-    assert "@a1" in full_r1 and "@a2" in full_r1 and "@n1" in full_r1
+    assert "@a__mate1|" in full_r1 and "@a__mate2|" in full_r1 and "@n1" in full_r1
+    from samovar.seqio import fastq_record_id, iter_fastq_records
+    ids = [fastq_record_id(record[0]) for record in iter_fastq_records(out / "1_full.fastq")]
+    assert len(set(ids)) == len(ids) == 3
     assert not (out / "1_full_R2.fastq").exists()
     assert (out / "1_nanosim3.fastq").is_file()
     assert (out / "1_art_R1.fastq").is_file()
