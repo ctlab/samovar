@@ -123,7 +123,7 @@ def test_export_logistic_writes_abundance(tmp_path):
     assert (dest / "taxon_efficiency.json").is_file()
 
 
-def test_identity_when_no_true(tmp_path):
+def test_identity_when_no_true(tmp_path, monkeypatch):
     observed = Annotation.from_long_table(
         pd.DataFrame(
             {
@@ -138,6 +138,28 @@ def test_identity_when_no_true(tmp_path):
     table = pd.read_csv(next(dest.glob("*.csv")))
     col = n_sample_columns(table)[0]
     assert int(table[col].sum()) == 2
+    source = tmp_path / "initial_annotations"
+    source.mkdir()
+    observed.DataFrame.to_csv(source / "combined_annotation_table.csv", index=False)
+    read_csv = pd.read_csv
+    chunks = []
+
+    def bounded_read(path, **kwargs):
+        if Path(path).name == "combined_annotation_table.csv" and kwargs.get("nrows") != 0:
+            assert kwargs["chunksize"] == 50_000
+            assert "seq" not in kwargs["usecols"]
+            kwargs["chunksize"] = 1
+            chunks.append(path)
+        return read_csv(path, **kwargs)
+
+    monkeypatch.setattr(pd, "read_csv", bounded_read)
+    for corrector in ("identity", "logistic"):
+        out = tmp_path / corrector
+        run_export(corrector, source, out, {"to": "abundance",
+                   "reference": tmp_path / "missing-reference", "model": tmp_path / "missing-model"})
+        streamed = pd.read_csv(out / "k.csv")
+        pd.testing.assert_frame_equal(streamed, table)
+    assert len(chunks) == 2
 
 
 def test_run_export_off_is_noop(tmp_path):

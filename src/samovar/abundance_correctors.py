@@ -35,7 +35,7 @@ from samovar.abundance import (
     taxid_annotation_columns,
     write_abundance_dir,
 )
-from samovar.annotation_convert import dump_builtin, parse_export_formats
+from samovar.annotation_convert import dump_builtin, is_builtin_format, parse_export_formats
 from samovar.main_config import (
     flags_target_matches,
     iter_tools,
@@ -770,6 +770,38 @@ def _custom_export(annotation: Annotation, dest: Path, config: Dict[str, Any], s
     return dest
 
 
+def _load_export_abundance(source: Any) -> Optional[Annotation]:
+    """Count a disk CAT in bounded chunks without retaining read-level data."""
+    if not isinstance(source, (str, Path)):
+        return None
+    path = Path(source)
+    csv = path / "combined_annotation_table.csv" if path.is_dir() else path
+    if not csv.is_file():
+        return None
+    header = pd.read_csv(csv, nrows=0)
+    columns = taxid_annotation_columns(header)
+    if "seq" not in header.columns or not columns:
+        return None
+    if "sample" in header.columns:
+        columns.append("sample")
+    tables: Dict[str, pd.DataFrame] = {}
+    for chunk in pd.read_csv(csv, usecols=columns, chunksize=50_000):
+        for name, table in input_to_abundance_tables(as_annotation(chunk)).items():
+            if name in tables:
+                table = pd.concat([tables[name], table], ignore_index=True)
+                table = table.groupby("taxid", as_index=False, sort=True).sum()
+            tables[name] = table
+    ann = Annotation.from_abundance_tables(tables)
+    if path.is_dir():
+        from samovar.profiles import read_profiles
+        profiles, meta = read_profiles(path)
+        if not profiles and path.name.endswith("_annotations"):
+            profiles, meta = read_profiles(path.with_name(path.name.replace("_annotations", "_profiles")))
+        if profiles:
+            ann.add_profiles(profiles, meta)
+    return ann
+
+
 def run_export(
     name: Optional[str],
     annotation: Any,
@@ -780,7 +812,14 @@ def run_export(
     if canon == "off":
         return None
     cfg = attach_export_flags(canon if kind == "custom" else name or canon, dict(config or {}))
-    ann = as_annotation(annotation)
+    formats = parse_export_formats(cfg.get("to") or cfg.get("formats") or "abundance")
+    ann = None
+    if kind == "builtin" and canon in {"identity", "logistic"} and all(
+        is_builtin_format(fmt) and fmt != "annotation" for fmt in formats
+    ):
+        ann = _load_export_abundance(annotation)
+    if ann is None:
+        ann = as_annotation(annotation)
     dest_path = Path(dest)
     if kind == "builtin" and canon == "identity":
         return export_identity(ann, dest_path, cfg)
