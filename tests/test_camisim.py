@@ -474,6 +474,7 @@ def test_harvest_prefers_pooled_mates(tmp_path):
     for index in range(4):
         for extension in ('.fq', '.fastq.gz'):
             assert _mate_kind(raw / f"sample_{index}{extension}", rows) == "R1"
+            assert _mate_kind(raw / f"sample_{index}_nanosim3{extension}", rows) == "R1"
     out = tmp_path / "initial"
     written = _harvest_camisim_reads(tmp_path / "raw", out, rows, "wgsim", 1)
     r1 = (out / "1_wgsim_R1.fastq").read_text()
@@ -481,6 +482,18 @@ def test_harvest_prefers_pooled_mates(tmp_path):
     assert "p1" in r1 and "g1" not in r1
     assert "p2" in r2 and "g2" not in r2
     assert written
+    # New CAMISIM also emits pooled ONT plus the same per-genome reads.
+    ont = tmp_path / "raw-ont"
+    ont.mkdir()
+    for index in range(4):
+        record = f"@562c1_{index}_aligned\nACGT\n+\nIIII\n"
+        (ont / f"sample_{index}_nanosim3.fq").write_text(record)
+        (ont / f"sample{index}_562_nanosim3_aligned_reads.fastq").write_text(record)
+    _harvest_camisim_reads(ont, out, rows, "ont", 4)
+    from samovar.seqio import iter_fastq_records
+    for index in range(4):
+        records = list(iter_fastq_records(out / f"{index + 1}_ont_R1.fastq"))
+        assert len(records) == 1 and f"562c1_{index}_" in records[0][0]
 
 
 def test_ont_truth_recovers_normalized_ids_in_hybrid(tmp_path):

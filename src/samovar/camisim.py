@@ -1608,7 +1608,7 @@ _POOLED_PAIRED = re.compile(
     re.IGNORECASE,
 )
 _POOLED_SINGLE = re.compile(
-    r"^sample_(\d+)\.(?:fq|fastq)(?:\.gz|\.bz2|\.xz)?$",
+    r"^sample_(\d+)(?:_[A-Za-z][A-Za-z0-9]*)?\.(?:fq|fastq)(?:\.gz|\.bz2|\.xz)?$",
     re.IGNORECASE,
 )
 _ANON = re.compile(r"anonymous_reads", re.IGNORECASE)
