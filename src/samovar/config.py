@@ -229,6 +229,38 @@ def _annotation_combine_bash(
     )
 
 
+_CHECKPOINT_HOOKS = r"""
+ckpt_event() {
+  if [ -n "${SAMOVAR_EXEC_EVENTS:-}" ]; then
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "${3:-}" "${4:-}" >> "$SAMOVAR_EXEC_EVENTS" ||
+      printf 'Warning: could not write checkpoint telemetry to %s\n' "$SAMOVAR_EXEC_EVENTS" >&2 || :
+  fi
+}
+
+_samovar_active_stage=
+ckpt_on_exit() {
+  if [ "$1" -ne 0 ] && [ -n "$_samovar_active_stage" ]; then
+    ckpt_event failed "$_samovar_active_stage" "$1"
+  fi
+}
+trap 'ckpt_on_exit "$?"' EXIT
+
+ckpt_skip() {
+  if ! "$PYTHON_PATH" -m samovar.exec_control active "$1"; then
+    _samovar_skip_reason="outside window"
+    return 0
+  fi
+  _samovar_skip_reason="checkpoint reused"
+  "$PYTHON_PATH" -m samovar.exec_control skip "$out_dir" "$1"
+}
+
+ckpt_finish() {
+  "$PYTHON_PATH" -m samovar.exec_control mark "$out_dir" "$1"
+  echo "[checkpoint] done $1"
+}
+"""
+
+
 def _checkpoint_block(name: str, body: str) -> str:
     """Wrap a bash snippet so it is skipped when the named checkpoint exists.
 
@@ -237,16 +269,21 @@ def _checkpoint_block(name: str, body: str) -> str:
     """
     quoted = shlex.quote(name)
     return (
-        f"if ckpt_skip {name}; then\n"
+        f"if ckpt_skip {quoted}; then\n"
         f"  echo \"[checkpoint] skip {name}\"\n"
+        f"  ckpt_event skipped {quoted} \"$_samovar_skip_reason\"\n"
         f"else\n"
+        f"  _samovar_active_stage={quoted}\n"
+        f"  ckpt_event started {quoted}\n"
         f"  echo \"[checkpoint] run {name}\"\n"
         f"  _samovar_rt0=$(date +%s.%N)\n"
         f"{_indent_bash(body, 2)}\n"
         f"  _samovar_rt1=$(date +%s.%N)\n"
         f"  \"$PYTHON_PATH\" -m samovar.runtime record-stage "
         f"\"$out_dir\" {quoted} \"$_samovar_rt0\" \"$_samovar_rt1\"\n"
-        f"  ckpt_finish {name}\n"
+        f"  ckpt_finish {quoted}\n"
+        f"  _samovar_active_stage=\n"
+        f"  ckpt_event succeeded {quoted}\n"
         f"fi\n"
     )
 
@@ -2632,6 +2669,10 @@ fi
             and (self.mode != "benchmark" or CHECKPOINT_STEPS.index(name) <= CHECKPOINT_STEPS.index("viz_initial"))
         ]
         step_names = " ".join(listed_steps)
+        disabled = "\n".join(
+            f'ckpt_event skipped {name} disabled "{self.mode} configuration"'
+            for name in CHECKPOINT_STEPS if name not in listed_steps
+        )
         extra_genome_dirs = ":".join(self.genome_dirs or [])
         reuse_flag = "1" if self.reuse_genomes else "0"
         test_flag = "1" if self.use_test_genomes else "0"
@@ -2691,6 +2732,7 @@ fi
         # SAMOVAR_START / SAMOVAR_END select a slice; exec may override them.
         header = f"""# Setup
 set -e
+{_CHECKPOINT_HOOKS}
 export SAMOVAR_ROOT="{root}"
 export NCBI_EMAIL="${{NCBI_EMAIL:-{email}}}"
 # Prefer the current install env (other-HPC reinstall) when present.
@@ -2718,24 +2760,13 @@ mkdir -p "$CKPT"
 # Checkpoint names: {step_names}
 export SAMOVAR_START="${{SAMOVAR_START:-{start_s}}}"
 export SAMOVAR_END="${{SAMOVAR_END:-{end_s}}}"
+{disabled}
 if [ -z "${{SAMOVAR_INPUT_DIR:-}}" ]; then
   SAMOVAR_INPUT_DIR={shlex.quote(input_dir_export)}
 fi
 export SAMOVAR_INPUT_DIR
 export SAMOVAR_MAG_CATALOG="$out_dir/MAG/catalog.tsv"
 export SAMOVAR_MAG_MODE="${{SAMOVAR_MAG_MODE:-homology}}"
-
-ckpt_skip() {{
-  if ! "$PYTHON_PATH" -m samovar.exec_control active "$1"; then
-    return 0
-  fi
-  "$PYTHON_PATH" -m samovar.exec_control skip "$out_dir" "$1"
-}}
-
-ckpt_finish() {{
-  "$PYTHON_PATH" -m samovar.exec_control mark "$out_dir" "$1"
-  echo "[checkpoint] done $1"
-}}
 
 cleanup_tmp_if_requested() {{
   if [ "${{SAMOVAR_CLEANUP_TMP:-0}}" != "0" ]; then
@@ -2915,16 +2946,28 @@ mkdir -p "$XDG_CACHE_HOME"
 "$PYTHON_PATH" -m samovar.exec_control cleanup "$out_dir" || true""",
         )
 
-        early_exit = """if "$PYTHON_PATH" -m samovar.exec_control needs-regen; then
+        first_tail_step = CHECKPOINT_STEPS.index("regenerate_reads") + 1
+        tail_steps = " ".join(name for name in CHECKPOINT_STEPS[first_tail_step:] if name in listed_steps)
+        early_exit = f"""if "$PYTHON_PATH" -m samovar.exec_control needs-regen; then
   if "$PYTHON_PATH" -m samovar.exec_control regen-reads "$out_dir"; then
     :
   else
     rc=$?
     if [ "$rc" -eq 3 ]; then
       echo "No regenerated reads were produced; skipping re-annotation and reprofiling."
+      if [ -n "${{SAMOVAR_EXEC_EVENTS:-}}" ]; then
+        for _samovar_step in {tail_steps}; do
+          if "$PYTHON_PATH" -m samovar.exec_control active "$_samovar_step"; then
+            ckpt_event skipped "$_samovar_step" "no regenerated reads"
+          else
+            ckpt_event skipped "$_samovar_step" "outside window"
+          fi
+        done
+      fi
       cleanup_tmp_if_requested
       exit 0
     fi
+    ckpt_event gate_failed regenerate_reads "$rc" "regenerated reads check failed"
     exit "$rc"
   fi
 fi

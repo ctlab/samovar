@@ -138,6 +138,8 @@ def paths_produced_before(start: str) -> List[str]:
 def _ignore_scratch(directory: str, names: List[str]) -> Set[str]:
     skip = set()
     for name in names:
+        if Path(directory).name == ".log" and name == "exec":
+            skip.add(name)
         if name in SKIP_TOPLEVEL or name.endswith(".iss_full"):
             skip.add(name)
         if name == ".process_annotations.done":
