@@ -1026,6 +1026,26 @@ def validate_regeneration_resume(config):
             raise ValueError(f"Selected regeneration reference changed: {reference['path']}")
 
 
+def validate_legacy_hybrid_template(rows, settings):
+    """Mixed legacy libraries cannot imply a single-library regeneration schema."""
+    template = (settings or {}).get('template')
+    selected = [row for row in rows if not isinstance(template, str) or row['sample_id'] == template]
+    mixed = any(row.get('technology') == 'hybrid' and row.get('hybrid', '').lower() != 'na'
+                for row in selected)
+    explicit = template.get('libraries', []) if isinstance(template, dict) else []
+    if (mixed and not explicit) or any(
+        isinstance(item, dict) and (item.get('technology') == 'hybrid' or item.get('reads_generator') == 'hybrid')
+        for item in explicit
+    ):
+        raise ValueError(
+            'Legacy mixed hybrid libraries cannot be regenerated automatically. '
+            'Use separate samovar generate --generation illumina --reads_generator iss and '
+            '--generation ont --reads_generator nanosim invocations in the same output directory, '
+            'or set regeneration.template.libraries with a concrete single-library technology '
+            'and matching reads_generator (not hybrid). Use --mode benchmark for initial-only analysis.'
+        )
+
+
 def library_templates(config):
     """Initial library schemas and realized fragment weights, without evaluation truth."""
     from samovar.config import load_reads_manifest, iter_generations
@@ -1045,7 +1065,9 @@ def library_templates(config):
                                    if str(col).startswith('N_'))
     records = iter_generations(Path(config.get('run_dir') or Path(path).parent)) if path else []
     if path and Path(path).is_file():
-        for row in load_reads_manifest(path):
+        rows = load_reads_manifest(path)
+        validate_legacy_hybrid_template(rows, settings)
+        for row in rows:
             if row['mate'] == 'R2' or row.get('hybrid', '').lower() == 'na':
                 continue
             params = dict(part.split('=', 1) for part in row.get('settings', '').split(';') if '=' in part)

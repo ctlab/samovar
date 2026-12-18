@@ -1224,7 +1224,7 @@ def test_library_templates_follow_each_annotator_winner(tmp_path):
 
 @pytest.mark.parametrize('profile_sample', ['1', '1_full'])
 def test_library_template_uses_observed_initial_sample(tmp_path, profile_sample):
-    from samovar.config import write_reads_manifest
+    from samovar.config import load_reads_manifest, write_reads_manifest
     from samovar.regenerate import library_templates, community_libraries
 
     reads = tmp_path / '1_full.fastq'
@@ -1243,6 +1243,17 @@ def test_library_template_uses_observed_initial_sample(tmp_path, profile_sample)
     libraries, lineage = community_libraries(cfg, templates, profile_sample)
     assert lineage['source_samples'] == [profile_sample]
     assert libraries[0]['weight'] == 1
+    rows = load_reads_manifest(manifest)
+    rows[0]['technology'] = 'hybrid'
+    write_reads_manifest(manifest, rows)
+    with pytest.raises(ValueError, match='Legacy mixed hybrid'):
+        library_templates(cfg)
+    cfg['regeneration'] = {'template': {'libraries': [{
+        'library_id': 'short', 'technology': 'illumina', 'layout': 'se', 'reads_generator': 'iss'}]}}
+    assert library_templates(cfg)['__explicit__'][0]['technology'] == 'illumina'
+    cfg['regeneration']['template']['libraries'][0].update(technology='hybrid', reads_generator='hybrid')
+    with pytest.raises(ValueError, match='not hybrid'):
+        library_templates(cfg)
 
 
 def test_incompatible_templates_need_explicit_selection(tmp_path):

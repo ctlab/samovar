@@ -2159,6 +2159,15 @@ class PipelineConfig:
         validate_regeneration_resume(config)
         if config.regeneration and (not isinstance(config.regeneration, dict) or set(config.regeneration) - {'template', 'library_weights'}):
             raise ValueError('regeneration accepts template and library_weights')
+        from samovar.exec_control import step_in_window
+        if step_in_window('regenerate_reads', config.startpoint, config.endpoint):
+            from samovar.regenerate import validate_legacy_hybrid_template
+            rows = config.reads_rows
+            if rows is None:
+                rows = [{'sample_id': sample, 'technology': record['identity'].get('library', {}).get('technology', '')}
+                        for record in iter_generations(Path(config.output_dir))
+                        for sample in record['identity'].get('samples', [])]
+            validate_legacy_hybrid_template(rows, config.regeneration)
         if config.routing:
             known = {"annotator"} | {ann.run_name for ann in config.annotators} | {ann.type for ann in config.annotators}
             for stage, routes in config.routing.items():

@@ -925,6 +925,11 @@ def test_generated_manifest_roundtrip_and_stage(tmp_path):
     assert len(hybrid_rows) == 1
     assert hybrid_rows[0]["technology"] == "hybrid"
     assert hybrid_rows[0]["hybrid"] == ""
+    with pytest.raises(ValueError, match="Legacy mixed hybrid.*separate samovar generate"):
+        PipelineConfig.from_args(argparse.Namespace(input_config=None, input_dir=None, output_dir=str(hybrid)))
+    benchmark = PipelineConfig.from_args(argparse.Namespace(
+        input_config=None, input_dir=None, output_dir=str(hybrid), mode="benchmark"))
+    assert benchmark.mode == "benchmark"
 
 
 def test_generate_pipeline_manifest_command_survives_the_shell(tmp_path):
