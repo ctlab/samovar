@@ -2669,10 +2669,6 @@ fi
             and (self.mode != "benchmark" or CHECKPOINT_STEPS.index(name) <= CHECKPOINT_STEPS.index("viz_initial"))
         ]
         step_names = " ".join(listed_steps)
-        disabled = "\n".join(
-            f'ckpt_event skipped {name} disabled "{self.mode} configuration"'
-            for name in CHECKPOINT_STEPS if name not in listed_steps
-        )
         extra_genome_dirs = ":".join(self.genome_dirs or [])
         reuse_flag = "1" if self.reuse_genomes else "0"
         test_flag = "1" if self.use_test_genomes else "0"
@@ -2760,7 +2756,7 @@ mkdir -p "$CKPT"
 # Checkpoint names: {step_names}
 export SAMOVAR_START="${{SAMOVAR_START:-{start_s}}}"
 export SAMOVAR_END="${{SAMOVAR_END:-{end_s}}}"
-{disabled}
+ckpt_event configuration {shlex.quote(self.mode)} {shlex.quote(step_names)}
 if [ -z "${{SAMOVAR_INPUT_DIR:-}}" ]; then
   SAMOVAR_INPUT_DIR={shlex.quote(input_dir_export)}
 fi

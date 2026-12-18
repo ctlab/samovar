@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from samovar.citations import _atomic_write_text
+from samovar.exec_control import PIPELINE_MODES
 from samovar.runtime import load_sample_runtimes, load_stage_runtimes
 from samovar.stage_report import (
     CHECKPOINT_STEPS,
@@ -123,6 +124,7 @@ def _read_attempt(path: Path) -> tuple[dict, int | None, bool]:
     events = "" if path.is_symlink() else _read_text(path)
     stages = {}
     started = set()
+    configuration = None
     rc = None
     main_entered = False
     for number, line in enumerate(events.split("\n")[:-1], 1):
@@ -136,9 +138,15 @@ def _read_attempt(path: Path) -> tuple[dict, int | None, bool]:
         if kind == "invocation" and stage == "finished" and len(fields) == 3:
             rc = _exit_code(fields[2])
             break
-        if len(fields) != 4 or stage not in CHECKPOINT_STEPS:
+        if len(fields) != 4:
             continue
         value, reason = fields[2:]
+        if kind == "configuration" and stage in PIPELINE_MODES and not reason:
+            enabled = value.split()
+            if enabled and enabled == [step for step in CHECKPOINT_STEPS if step in enabled]:
+                configuration = (stage, enabled, number)
+        if stage not in CHECKPOINT_STEPS:
+            continue
         if kind == "started":
             started.add(stage)
             stages[stage] = ("unavailable", "Started; no saved terminal event", number)
@@ -153,6 +161,11 @@ def _read_attempt(path: Path) -> tuple[dict, int | None, bool]:
             if code:
                 started.discard(stage)
                 stages[stage] = ("failed", f"Exit {code}: {reason or 'error details unavailable'}", number)
+    if configuration is not None:
+        mode, enabled, number = configuration
+        for step in CHECKPOINT_STEPS:
+            if step not in enabled:
+                stages.setdefault(step, ("skipped", f"disabled ({mode} configuration)", number))
     return stages, rc, main_entered
 
 
