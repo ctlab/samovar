@@ -313,6 +313,11 @@ def multiqc_stage_dir(output_dir: PathLike) -> Path:
     return as_path(output_dir) / "multiqc_samovar"
 
 
+def table_selection_paths(root: Path) -> tuple[Path, Path]:
+    folder = root / "regenerated"
+    return folder / ".regenerated_abundance" / "table_selection.json", folder / "table_selection.json"
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -382,11 +387,12 @@ def _table_records(table) -> List[Dict[str, Any]]:
     return rows
 
 
-def _read_score_tables(plots: Path) -> Dict[str, List[Dict[str, Any]]]:
+def _read_score_tables(plots: Path, families: Iterable[str] = _SCORE_TABLES) -> Dict[str, List[Dict[str, Any]]]:
     import pandas as pd
 
     result = {}
-    for key, (filename, adapter) in _SCORE_TABLES.items():
+    for key in families:
+        filename, adapter = _SCORE_TABLES[key]
         path = plots / filename
         if not path.is_file():
             continue
@@ -3110,10 +3116,7 @@ def bundle_multiqc(output_dir: PathLike, settings: Optional[Dict[str, Any]] = No
     if "table_scores" in enabled and "regenerated" in stages and (
         not plots.is_dir() or not any(plots.glob("TableScore_*_mqc.json"))
     ):
-        for candidate in (
-            root / "regenerated" / ".regenerated_abundance" / "table_selection.json",
-            root / "regenerated" / "table_selection.json",
-        ):
+        for candidate in table_selection_paths(root):
             if candidate.is_file():
                 from samovar.table_scorers import write_table_score_plots
 
@@ -3344,6 +3347,8 @@ def _parser() -> argparse.ArgumentParser:
     emit.add_argument("stage")
     overview = sub.add_parser("overview", help="Write overview JSON from existing stage files")
     overview.add_argument("output_dir")
+    summary = sub.add_parser("summary", help="Write a Markdown report from saved artifacts")
+    summary.add_argument("log_or_run_dir", metavar="log|run_dir")
     bundle = sub.add_parser("bundle", help="Stage *_mqc files for MultiQC")
     bundle.add_argument("output_dir")
     bundle.add_argument("--sections", default=None, help="Comma-separated section names, or all")
@@ -3411,6 +3416,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.command == "overview":
         write_overview_report(args.output_dir)
+        return 0
+    if args.command == "summary":
+        from samovar.run_summary import write_summary
+
+        try:
+            print(write_summary(Path(args.log_or_run_dir)))
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         return 0
     return 2
 
