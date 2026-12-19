@@ -475,37 +475,48 @@ def write_fastq_bootstrap(root: Path, src: str, truth_table: Optional[str] = Non
     _atomic_json(manifest_path(root), data)
 
 
-def write_status_summary(root: Path) -> Path:
+def read_status_summary(root: Path) -> Dict[str, Any]:
     """Counts only. A partial package is incomplete; none succeeded is no data."""
     data = load_manifest(root)
     if data is None:
         raise ValueError(f"repeat manifest is missing: {root}")
     errors = []
     success = 0
-    for row in data["repeats"]:
+    rows = data.get("repeats")
+    if not isinstance(rows, list):
+        raise ValueError(f"invalid repeat rows: {root}")
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("repeat_id"), str):
+            raise ValueError(f"invalid repeat row: {root}")
         stages = row.get("stages") or {}
+        if not isinstance(stages, dict):
+            raise ValueError(f"invalid repeat stage status: {root}")
         if stages.get("pipeline") == "succeeded":
             success += 1
             continue
-        if stages.get("pipeline") == "failed" or stages.get("generate") in {"error", "failed"} or row.get("error"):
+        if stages.get("pipeline") == "failed" or stages.get("generate") in ("error", "failed") or row.get("error"):
             errors.append({
                 "repeat_id": row["repeat_id"],
                 "error": row.get("error") or stages.get("pipeline") or stages.get("generate") or "failed",
             })
-    expected = len(data["repeats"])
+    expected = len(rows)
     if success == 0:
         status = "no data"
     elif success < expected:
         status = "incomplete"
     else:
         status = "complete"
-    path = Path(root) / "summary" / "status.json"
-    _atomic_json(path, {
+    return {
         "status": status,
         "n_expected": expected,
         "n_success": success,
         "errors": errors,
-    })
+    }
+
+
+def write_status_summary(root: Path) -> Path:
+    path = Path(root) / "summary" / "status.json"
+    _atomic_json(path, read_status_summary(root))
     return path
 
 
@@ -649,28 +660,40 @@ def _score_rows(rows: List[dict], child: Path, phase: str, repeat_id: str, seed:
                     rows.append({**base, "metric": metric, "value": value})
 
 
-def _custom_score_rows(rows: List[dict], child: Path, repeat_id: str, seed: Any) -> None:
-    """Ingest `{name}_scores/scores.csv` (metric, value, optional sample_id)."""
-    for path in sorted(child.glob("*_scores/scores.csv")):
-        tool = path.parent.name[: -len("_scores")]
-        with path.open(encoding="utf-8", newline="") as handle:
-            for rec in csv.DictReader(handle):
-                metric = str(rec.get("metric") or "").strip()
-                value = _finite(rec.get("value"))
-                if not metric or value is None:
-                    continue
-                rows.append({
-                    "repeat_id": repeat_id,
-                    "sample_id": rec.get("sample") or rec.get("sample_id") or "",
-                    "seed": seed,
-                    "phase": rec.get("phase") or "",
-                    "run_name": rec.get("run_name") or rec.get("annotator") or tool,
+def read_custom_scores(path: Path):
+    """Read `{name}_scores/scores.csv` without running the scorer."""
+    tool = path.parent.name[: -len("_scores")]
+    with path.open(encoding="utf-8", newline="") as handle:
+        for record in csv.DictReader(handle):
+            metric = str(record.get("metric") or "").strip()
+            if metric:
+                yield {
+                    **record,
+                    "sample_id": record.get("sample") or record.get("sample_id") or "",
+                    "run_name": record.get("run_name") or record.get("annotator") or tool,
                     "metric": metric,
-                    "value": value,
-                    "truth_source": rec.get("truth_source") or rec.get("ground_truth") or "",
-                    "reason": rec.get("reason") or "",
-                    **_blank_desc(),
-                })
+                    "value": _finite(record.get("value")),
+                    "truth_source": record.get("truth_source") or record.get("ground_truth") or "",
+                }
+
+
+def _custom_score_rows(rows: List[dict], child: Path, repeat_id: str, seed: Any) -> None:
+    for path in sorted(child.glob("*_scores/scores.csv")):
+        for rec in read_custom_scores(path):
+            if rec["value"] is None:
+                continue
+            rows.append({
+                "repeat_id": repeat_id,
+                "sample_id": rec["sample_id"],
+                "seed": seed,
+                "phase": rec.get("phase") or "",
+                "run_name": rec["run_name"],
+                "metric": rec["metric"],
+                "value": rec["value"],
+                "truth_source": rec["truth_source"],
+                "reason": rec.get("reason") or "",
+                **_blank_desc(),
+            })
 
 
 def _runtime_rows(rows: List[dict], child: Path, repeat_id: str, seed: Any) -> None:

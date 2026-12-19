@@ -72,6 +72,30 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+_attempt_event() {
+    if [[ -n "$SAMOVAR_EXEC_EVENTS" ]]; then
+        printf 'invocation\t%s\t%s\n' "$1" "${2:-}" >> "$SAMOVAR_EXEC_EVENTS" ||
+            echo "Warning: could not write exec events in $SAMOVAR_EXEC_EVENTS" >&2 || :
+    fi
+}
+
+export SAMOVAR_EXEC_EVENTS=
+if [[ ! -f "$OUTPUT_DIR/.log/repeats.json" ]] &&
+    [[ -d "$OUTPUT_DIR/.log" || -f "$OUTPUT_DIR/.generate/generate.sh" ]]; then
+    log_dir="$OUTPUT_DIR/.log/exec"
+    if [[ ! -L "$log_dir" ]] &&
+        mkdir -p -- "$log_dir" &&
+        stamp=$(date +%s%N) &&
+        attempt=$(mktemp -d -- "$log_dir/$stamp.XXXXXXXX") &&
+        attempt=$(cd -- "$attempt" && pwd); then
+        export SAMOVAR_EXEC_EVENTS="$attempt/events.tsv"
+        _attempt_event started
+        trap '_attempt_event finished "$?"' EXIT
+    else
+        echo "Warning: could not initialize exec journal under $log_dir" >&2 || :
+    fi
+fi
+
 _cli_start="${SAMOVAR_START:-}"
 _cli_end="${SAMOVAR_END:-}"
 if [ -f "$OUTPUT_DIR/.log/window.env" ]; then
@@ -142,6 +166,7 @@ if [ -d "$OUTPUT_DIR/.log" ]; then
     fi
     if [ -f "$PIPELINE" ]; then
         echo "Running main SamovaR pipeline ($PIPELINE)..."
+        _attempt_event main
         bash "$PIPELINE" --directory "$OUTPUT_DIR"
     else
         echo "Error: $OUTPUT_DIR/.log/samovar.sh is missing."

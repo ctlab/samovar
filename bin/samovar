@@ -72,6 +72,7 @@ show_usage() {
     echo "  build       Build Kaiju, Kraken2, KrakenUniq, Centrifuge, MetaPhlAn, Sylph, Bracken or KMCP database (alias: build_database)"
     echo "  exec        Execute the pipeline(s) (resumes from checkpoints; --redo reruns all)"
     echo "              Optional --startpoint / --endpoint slice the run (same names as prepare)"
+    echo "  summary     Write a Markdown report from a saved log or run directory"
     echo "  checkup     Verify outdir has inputs for --start-point (does not run the pipeline)"
     echo "  branch      Copy a run up to --start-point; prepare in the copy continues from there"
     echo "  multiqc     Rebuild the report from a finished run (--sections/--exclude/--stages/--annotators; MultiQC flags after --)"
@@ -210,6 +211,10 @@ case "${1:-}" in
             set -- "$@" "--directory" "."
         fi
         "$SCRIPT_DIR/samovar_exec" "$@"
+        ;;
+    "summary")
+        shift
+        "$PYTHON" -m samovar.stage_report summary "$@"
         ;;
     "checkup")
         shift
