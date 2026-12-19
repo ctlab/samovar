@@ -472,7 +472,7 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
              'use selected shared paths without a run copy; 2: $out/.genomes + index',
     )
     parser.add_argument(
-        '--raw-genomes',
+        '--raw-genomes', '--raw_genomes',
         type=int,
         default=0,
         choices=(0, 1),
