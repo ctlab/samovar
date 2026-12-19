@@ -872,7 +872,7 @@ def test_generated_manifest_roundtrip_and_stage(tmp_path):
         ("1", "illumina", "pe", "R2"),
         ("1", "ont", "se", ""),
     ]
-    assert rows[0]["settings"] == "seed=7;model=hiseq"
+    assert rows[0]["settings"] == "base_seed=7;model=hiseq"
     assert "half" not in {row["sample_id"] for row in rows}
     for path in stage_manifest_rows(rows, initial):
         # QC materializes staged symlinks; these copies are not new libraries.
@@ -956,7 +956,7 @@ def test_generate_pipeline_manifest_command_survives_the_shell(tmp_path):
     )
     manifest = (out / "reads_manifest.tsv").read_text(encoding="utf-8")
     assert "iss" in manifest
-    assert "seed=7;model=hiseq" in manifest
+    assert "base_seed=7;model=hiseq" in manifest
 
 
 def test_directory_input_without_a_manifest_is_unchanged(tmp_path, monkeypatch):
@@ -986,3 +986,17 @@ def test_consensus_policy_change_only_invalidates_report_checkpoints(tmp_path):
     assert set(listed_done(tmp_path)) == {'setup_reads', 'annotate_initial', 'reprofile'}
     saved = yaml.safe_load((tmp_path / '.log/configs/config_scoring.yaml').read_text())
     assert saved['consensus'] == config.consensus
+
+
+def test_prepare_seed_overrides_are_recorded_in_hydra(tmp_path):
+    from samovar.config import setup_pipeline
+    source = tmp_path / 'input.yaml'
+    source.write_text(yaml.safe_dump({'input_dir': str(tmp_path / 'reads'), 'seed': 17}))
+    args = argparse.Namespace(input_config=str(source), input_dir=None, output_dir=str(tmp_path / 'run'),
+                              seed=0, tool_flags=[['table', '--seed 7'], ['reads', '--seed 11'], ['ml', '--seed 19']])
+    setup_pipeline(args)
+    snapshot = yaml.safe_load((tmp_path / 'run/.hydra/config.yaml').read_text())
+    assert snapshot['effective_seeds'] == {'shared': 0, 'table_generators': {'concat_weighted': 7},
+                                           'reads_generator': 11, 'reprofiler': 19}
+    for key in ('annotation2iss', 'reprofiling', 'scoring'):
+        assert snapshot['stage_configs'][key]['seed'] == 0

@@ -238,3 +238,11 @@ def test_compare_tools_ok_when_versions_match():
     rows = compare_tools(snap)
     assert rows
     assert rows[0]["name"] == "python"
+
+
+def test_zero_seed_survives_reproduce_argv_and_hydra():
+    from samovar.repro import _argv_from_args
+    assert args_to_overrides("prepare", {"seed": 0, "gpu": False}) == ["prepare.seed=0"]
+    assert _argv_from_args("prepare", {"seed": 0, "cores": 1}) == ["--seed", "0", "--cores", "1"]
+    assert _argv_from_args("prepare", {"seed": 0, "tool_flags": [["ml", "--seed 19"]]}) == [
+        "--seed", "0", "--flags", "ml", "--seed 19"]

@@ -188,7 +188,7 @@ def _finish_generate(args, result):
         publish_package(
             Path(args.output_dir),
             count=int(repeat),
-            base_seed=int(getattr(args, "seed", None) or 42),
+            base_seed=int(42 if getattr(args, "seed", None) is None else args.seed),
             kind="generated",
             identity=generated_identity(args),
             settings={"simulator": str(getattr(args, "simulator", None) or "iss")},
@@ -747,17 +747,26 @@ def _place_named_reads(args, result) -> None:
     result["config"] = str(named)
 
 
-def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
-    """Main function to set up the ISS or CAMISIM generate configuration"""
-    if args is None:
-        args = parse_args()
+def _resolve_generate_seed(args, merged):
+    """Resolve generator flags before identity/resume; repeat children retain derived seeds."""
     from samovar.repeats import guard_generate
 
+    args.extra_flags = merged.get("extra_flags") or ""
+    if getattr(args, "_writing_repeat_child", False):
+        if merged.get("seed") is not None:
+            args.extra_flags += f" --seed {args.seed}"
+    elif merged.get("seed") is not None:
+        args.seed = merged["seed"]
     try:
         args._repeat_count = guard_generate(args)
     except ValueError as exc:
         raise SystemExit(f"Error: {exc}") from exc
 
+
+def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
+    """Main function to set up the ISS or CAMISIM generate configuration"""
+    if args is None:
+        args = parse_args()
     from samovar.main_config import merge_flag_strings
     from samovar.metagenome_generators import (
         attach_metagenome_flags,
@@ -793,7 +802,7 @@ def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
         merged = attach_metagenome_flags(
             mcanon, {"extra_flags": merge_flag_strings(*flag_parts)}
         )
-        args.extra_flags = merged.get("extra_flags") or ""
+        _resolve_generate_seed(args, merged)
         resumed = _checked_resume(args)
         if resumed:
             return resumed
@@ -866,7 +875,7 @@ def setup_iss_test(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
         if flags_apply_to_reads_generator(target, canon):
             flag_parts.append(flags)
     merged = attach_reads_flags(canon, {"extra_flags": merge_flag_strings(*flag_parts)})
-    args.extra_flags = merged.get("extra_flags") or ""
+    _resolve_generate_seed(args, merged)
 
     resumed = _checked_resume(args)
     if resumed:

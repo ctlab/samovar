@@ -135,3 +135,26 @@ def test_abundance2iss_from_phage_otu_without_annotation_csv(tmp_path):
     merged = next(iter(sample_tables.values()))
     assert "taxid" in merged.columns
     assert not any(str(c).startswith("taxID_") for c in merged.columns)
+
+
+def test_iss_actual_seed_provenance_survives_scratch_cleanup(tmp_path, monkeypatch):
+    import json
+    import shutil
+    from types import SimpleNamespace
+    from samovar import table2iss
+
+    def run(argv, check):
+        prefix = argv[argv.index('--output') + 1]
+        for mate in ('R1', 'R2'):
+            Path(f'{prefix}_{mate}.fastq').write_text('@r\nACGT\n+\nIIII\n')
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(table2iss.subprocess, 'run', run)
+    prefix = tmp_path / 'reads/.tmp/library/.tmp/iss/meta'
+    table2iss._run_iss(['iss', '--output', str(prefix), '--seed', '42', '--seed=0'])
+    shutil.rmtree(tmp_path / 'reads/.tmp')
+    rows = (tmp_path / 'reads/.log/iss_commands.jsonl').read_text().splitlines()
+    record = json.loads(rows[0])
+    assert record['seed'] == 0 and record['returncode'] == 0
+    assert record['argv'][-1] == '--seed=0'
+    assert record['output_prefix'] == str(prefix)

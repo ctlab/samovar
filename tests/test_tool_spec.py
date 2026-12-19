@@ -145,3 +145,27 @@ def test_installed_kraken2_rejects_unknown_flag():
     with pytest.raises(ValueError, match="Unknown option"):
         check_external_flags("kraken2", "--not-a-real-flag")
     check_external_flags("kraken2", "--confidence 0.2")
+
+
+@pytest.mark.parametrize("argv,expected", [([], 42), (["--seed", "0"], 0),
+    (["--seed=7", "--seed", "19"], 19)])
+def test_contract_seed_override(argv, expected):
+    from samovar.tool_spec import seed_from_argv
+    assert seed_from_argv(argv, 42) == expected
+
+
+def test_invalid_contract_seed():
+    from samovar.tool_spec import seed_from_argv
+    for argv in (["--seed"], ["--seed=wrong"]):
+        with pytest.raises(ValueError):
+            seed_from_argv(argv, 42)
+
+
+def test_seed_flags_preserve_missing_tool_defaults():
+    from samovar.reads_generators import attach_reads_flags
+    from samovar.metagenome_generators import attach_metagenome_flags
+    from samovar.reprofilers import attach_reprofiler_flags
+    for attach, name in [(attach_reads_flags, 'iss'), (attach_metagenome_flags, 'camisim'),
+                         (attach_reprofiler_flags, 'rfc2')]:
+        assert 'seed' not in attach(name, {})
+        assert attach(name, {'seed': 42, 'extra_flags': '--seed=0'})['seed'] == 0

@@ -160,7 +160,7 @@ def load_pipeline_state(pipeline_dir: PathLike) -> PipelineState:
             regen = regen_path
         else:
             regen = None
-    seed = int(repro.get("seed") or 42)
+    seed = int(42 if repro.get("seed") is None else repro["seed"])
     return PipelineState(
         root=root,
         start=start,

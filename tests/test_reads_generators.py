@@ -81,6 +81,7 @@ def test_custom_python_generate_and_flags(tmp_path, monkeypatch):
         "        r2.write_text(rec)\n"
         "        paths.extend([str(r1), str(r2)])\n"
         "        (out / 'argv.txt').write_text(' '.join(config.get('extra_argv') or []))\n"
+        "    (out / 'seed.txt').write_text(str(config['seed']))\n"
         "    return paths\n"
     )
     import_tool(
@@ -100,7 +101,8 @@ def test_custom_python_generate_and_flags(tmp_path, monkeypatch):
             "host_fraction": "0",
             "n_samples": 1,
             "total_reads": 10,
-            "reads_generator_flags": "--keep-tmp",
+            "seed": 42,
+            "reads_generator_flags": "--keep-tmp --seed 0",
             "filename_ids": "sequence_type",
             "stage": "generate",
         },
@@ -114,6 +116,7 @@ def test_custom_python_generate_and_flags(tmp_path, monkeypatch):
     assert "--profile" in argv
     assert "hiseq" in argv
     assert "--keep-tmp" in argv
+    assert (out / "seed.txt").read_text() == "0"
 
 
 def test_prepare_flags_reads_generator(tmp_path, monkeypatch):

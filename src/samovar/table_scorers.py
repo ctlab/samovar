@@ -15,6 +15,8 @@ different contract and is not used here.
 
 from __future__ import annotations
 
+import sys
+
 import json
 import math
 import re
@@ -699,6 +701,7 @@ def _load_imported_table_scorer(name: str) -> Any:
     if loaded is None or loaded.loader is None:
         raise ValueError(f"Cannot load table scorer {path}")
     module = importlib.util.module_from_spec(loaded)
+    sys.modules[loaded.name] = module
     loaded.loader.exec_module(module)
     return module
 

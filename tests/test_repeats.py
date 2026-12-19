@@ -208,7 +208,8 @@ def test_prepare_cli_overrides_yaml_and_skips_root_pipeline(tmp_path, monkeypatc
     assert single.repeat is None
 
 
-def test_generate_repeat_package_and_single_seed(tmp_path):
+@pytest.mark.parametrize("seed", [0, 123])
+def test_generate_repeat_package_and_single_seed(tmp_path, seed):
     import argparse
 
     from samovar.iss_config import setup_iss_test
@@ -222,13 +223,13 @@ def test_generate_repeat_package_and_single_seed(tmp_path):
             n_samples=1,
             total_reads=100,
             host_fraction="0",
-            seed=123,
+            seed=seed,
             model="hiseq",
         )
     )
     assert not (single / ".log" / "repeats.json").exists()
     text = (single / ".generate" / "configs" / "iss_config.yaml").read_text(encoding="utf-8")
-    assert "seed: 123" in text
+    assert f"seed: {seed}" in text
 
     batch = tmp_path / "batch dir"
     setup_iss_test(
@@ -239,14 +240,14 @@ def test_generate_repeat_package_and_single_seed(tmp_path):
             n_samples=1,
             total_reads=100,
             host_fraction="0",
-            seed=123,
+            seed=seed,
             model="hiseq",
             repeat=1,
         )
     )
     manifest = json.loads((batch / ".log" / "repeats.json").read_text(encoding="utf-8"))
     assert manifest["repeat"] == 1
-    assert manifest["base_seed"] == 123
+    assert manifest["base_seed"] == seed
     assert (batch / "out_0001").is_dir()
     assert (batch / ".generate" / "generate.sh").is_file()
     with pytest.raises(SystemExit, match="does not match"):
@@ -258,7 +259,7 @@ def test_generate_repeat_package_and_single_seed(tmp_path):
                 n_samples=1,
                 total_reads=100,
                 host_fraction="0",
-                seed=123,
+                seed=seed,
                 model="hiseq",
                 repeat=3,
             )
@@ -1005,3 +1006,27 @@ def test_manifest_repeat_preserves_libraries_pools_and_interleaved_pairs(tmp_pat
     changed.write_text(changed.read_text().replace('ACGT', 'TGCA'))
     with pytest.raises(ValueError, match='source files changed'):
         prepare_package(resumed)
+
+
+def test_generator_flag_seed_is_repeat_base_not_fixed_child_seed(tmp_path):
+    import argparse
+    import yaml
+    from samovar.iss_config import setup_iss_test
+    from samovar.repeats import repeat_seed
+    from samovar.tool_spec import seed_from_argv
+    from samovar.table_regenerators import extra_flags_argv
+
+    args = argparse.Namespace(genome_dir=str(tmp_path / 'genomes'), output_dir=str(tmp_path / 'run'),
+                              host_genome='', n_samples=1, total_reads=100, host_fraction='0',
+                              seed=123, model='hiseq', repeat=2, tool_flags=[['iss', '--seed 0']])
+    original = vars(args).copy()
+    setup_iss_test(args)
+    manifest = json.loads((tmp_path / 'run/.log/repeats.json').read_text())
+    assert manifest['base_seed'] == 0
+    for index in (1, 2):
+        child = tmp_path / f'run/out_{index:04d}/.generate/configs/iss_config.yaml'
+        cfg = yaml.safe_load(child.read_text())
+        expected = repeat_seed(0, index, 'community')
+        assert cfg['seed'] == expected
+        assert seed_from_argv(extra_flags_argv(cfg['extra_flags']), cfg['seed']) == expected
+    setup_iss_test(argparse.Namespace(**original))  # same CLI request remains resumable

@@ -195,6 +195,11 @@ def attach_reads_flags(name: Optional[str], config: Dict[str, Any]) -> Dict[str,
         cfg.get("metagenome_generator_flags"),
     )
     cfg["extra_argv"] = extra_flags_argv(cfg.get("extra_flags"))
+    from samovar.tool_spec import seed_from_argv
+
+    seed = seed_from_argv(cfg["extra_argv"], cfg.get("seed"))
+    if seed is not None:
+        cfg["seed"] = seed
     cfg["reads_generator"] = canon
     return cfg
 
@@ -270,7 +275,7 @@ class IssReadsGenerator(ReadsGenerator):
             n_samples=int(cfg.get("n_samples") or 10),
             total_reads=int(cfg.get("total_reads") or cfg.get("N_reads") or 2000),
             host_fraction=cfg.get("host_fraction", "RANDOM"),
-            seed=int(cfg.get("seed") or 42),
+            seed=int(42 if cfg.get("seed") is None else cfg["seed"]),
             model=str(cfg.get("model") or "hiseq"),
             genomes=cfg.get("genomes"),
             cpus=int(cfg.get("cores") or cfg.get("cpus") or 2),
@@ -304,7 +309,7 @@ class CamisimReadsGenerator(ReadsGenerator):
                 "n_samples": int(cfg.get("n_samples") or 10),
                 "total_reads": int(cfg.get("total_reads") or 2000),
                 "host_fraction": cfg.get("host_fraction", "RANDOM"),
-                "seed": int(cfg.get("seed") or 42),
+                "seed": int(42 if cfg.get("seed") is None else cfg["seed"]),
                 "model": str(cfg.get("model") or "hiseq"),
                 "cores": int(cfg.get("cores") or 1),
                 "camisim_mode": mode,
@@ -384,6 +389,7 @@ def _try_python_callable(path: Path, name: str) -> Optional[Callable]:
         if spec is None or spec.loader is None:
             return None
         module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
     except Exception:
         return None
@@ -722,6 +728,8 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
                     flags = shlex.join(extra_flags_argv(lib.get('extra_flags', '')) + extra_flags_argv(config.get('reads_generator_flags') or ''))
                     local['reads_generator_flags'] = flags
                     local['extra_flags'] = flags
+                    from samovar.tool_spec import seed_from_argv
+                    effective_seed = seed_from_argv(attach_reads_flags(lib['reads_generator'], local)['extra_argv'], effective_seed)
                     local['filename_ids'] = []
                     local['N_reads'] = local['total_reads'] = count
                     observed = table[['taxid', column]].rename(columns={column: 'N_simulation'})
@@ -820,6 +828,8 @@ def simulate_from_sample_tables(
             return
     if not cfg.get("metagenome_generator"):
         cfg = attach_reads_flags(reads_generator, cfg)
+    from samovar.tool_spec import seed_from_argv
+    seed = seed_from_argv(extra_flags or cfg.get("extra_argv") or [], seed)
     sample_names = list(sample_tables)
     annotators = list(annotator_cols.keys()) or ["any"]
     meta_name = cfg.get("metagenome_generator")
@@ -832,6 +842,7 @@ def simulate_from_sample_tables(
 
         cfg = attach_metagenome_flags(meta_name, cfg)
         mkind, mcanon = resolve_metagenome_generator(meta_name)
+        seed = seed_from_argv(extra_flags or cfg.get("extra_argv") or [], seed)
         flags = list(
             extra_flags or cfg.get("extra_argv") or extra_flags_argv(cfg.get("extra_flags"))
         )

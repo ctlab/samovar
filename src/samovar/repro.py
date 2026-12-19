@@ -167,7 +167,7 @@ def args_to_overrides(stage: str, args: Mapping[str, Any]) -> List[str]:
     skip = {"custom_cli_flags", "tool_flags"}
     rows: List[str] = []
     for key, value in args.items():
-        if key in skip or value in (None, "", [], {}, False):
+        if key in skip or value is False or value in (None, "", [], {}):
             continue
         if isinstance(value, (list, dict)):
             rows.append(f"{stage}.{key}={json.dumps(value)}")
@@ -735,6 +735,10 @@ def _reproduce_code_root() -> Path:
 def _argv_from_args(stage: str, args: Mapping[str, Any]) -> List[str]:
     out: List[str] = []
     for key, value in args.items():
+        if key == "tool_flags":
+            for target, flags in value or []:
+                out.extend(["--flags", str(target), str(flags)])
+            continue
         if stage == "prepare" and key in {"viz_full", "viz_opal"} and isinstance(value, bool):
             flag = key.replace("_", "-")
             out.append(f"--{flag}" if value else f"--no-{flag}")
@@ -742,7 +746,7 @@ def _argv_from_args(stage: str, args: Mapping[str, Any]) -> List[str]:
         if stage == "prepare" and key == "viz_metrics_sample" and value is not None:
             out.extend(["--viz-metrics-sample", str(value)])
             continue
-        if value in (None, "", False, [], {}) or key in {"custom_cli_flags", "tool_flags"}:
+        if value is False or value in (None, "", [], {}) or key in {"custom_cli_flags", "tool_flags"}:
             continue
         flag = f"--{key}" if not str(key).startswith("-") else str(key)
         if stage == "prepare" and key == "viz_metrics":

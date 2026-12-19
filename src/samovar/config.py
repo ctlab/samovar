@@ -685,7 +685,7 @@ def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
     parts = []
     seed = getattr(args, "seed", None)
     if seed not in (None, ""):
-        parts.append(f"seed={seed}")
+        parts.append(f"base_seed={seed}")
     model = getattr(args, "model", None)
     if model not in (None, ""):
         parts.append(f"model={model}")
@@ -1616,6 +1616,8 @@ class PipelineConfig:
             n_reads = getattr(args, "n_reads", None)
         if n_reads is not None:
             config.regeneration_n_reads = int(n_reads)
+        if getattr(args, "seed", None) is not None:
+            config.regeneration_seed = int(args.seed)
         regen_n = getattr(args, "regeneration_n", None)
         if regen_n is not None:
             config.regeneration_n = int(regen_n)
@@ -3217,12 +3219,25 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
             from samovar.repro import drop_argv_options, rewrite_output_dir_argv
             record_argv = drop_argv_options(record_argv, {'--repeat'})
             record_argv = rewrite_output_dir_argv(record_argv, config.output_dir)
+        from samovar.table_regenerators import attach_regenerator_flags
+        from samovar.reads_generators import attach_reads_flags
+        from samovar.reprofilers import attach_reprofiler_flags
+
+        stage_configs = {name: yaml.safe_load(Path(path).read_text()) or {} for name, path in configs.items()
+                         if Path(path).suffix in {".yaml", ".yml"}}
+        effective_seeds = {"shared": config.regeneration_seed,
+                           "table_generators": {mode: attach_regenerator_flags(mode, stage_configs['annotation2iss']).get('seed')
+                                                for mode in config.regeneration_modes},
+                           "reads_generator": attach_reads_flags(config.reads_generator, stage_configs['annotation2iss']).get('seed'),
+                           "reprofiler": attach_reprofiler_flags(config.reprofiler, stage_configs['reprofiling']).get('seed')}
         record_stage(
             "prepare",
             config.output_dir,
             args=args,
             argv=record_argv,
             extra={
+                "effective_seeds": effective_seeds,
+                "stage_configs": stage_configs,
                 "viz": config.viz,
                 "consensus": config.consensus,
                 "multiqc": config.multiqc,

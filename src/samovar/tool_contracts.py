@@ -39,6 +39,7 @@ CONTRACTS: Dict[str, Dict[str, str]] = {
               "SAMOVAR interpreter in both import --pytest and pipeline execution; executable wrappers run directly. "
               "Native profilers use their registered profile adapters.",
         "out": "taxid + N_<sample> CSV and <output>.profile.json metadata: kind, unit, basis, taxonomy, rank, normalization. "
+               "kind is abundance or presence; presence values are binary and declare unit=binary, basis=presence. "
                "No seq or fabricated per-read assignments. Empty profiles retain explicit sample columns. "
                "MultiQC consumes report_profiles(Annotation, dest, stage, config): the same versioned "
                ".profiles.json + full taxid/N_sample tables, with stage/identity/source metadata and "
@@ -390,6 +391,7 @@ def load_python_module(path: Path, name: str = "samovar_contract_tool"):
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load {path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -427,7 +429,7 @@ def run_contract_pytest(
     if db:
         env["SAMOVAR_CONTRACT_DB"] = db
     cmd = [
-        sys.executable,
+        __import__("samovar.paths", fromlist=["python_path"]).python_path(),
         "-m",
         "pytest",
         pytest_node,

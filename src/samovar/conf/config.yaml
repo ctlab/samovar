@@ -10,6 +10,9 @@ stages: []
 generate: {}
 prepare: {}
 exec: {}
+# Resolved prepare stage settings; per-library derived seeds live in run manifests.
+effective_seeds: {}
+stage_configs: {}
 viz:
   full: false
   opal: false

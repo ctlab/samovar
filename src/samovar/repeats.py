@@ -350,7 +350,7 @@ def guard_generate(args: Any) -> Optional[int]:
         publish_package(
             root,
             count=count,
-            base_seed=int(getattr(args, "seed", None) or 42),
+            base_seed=int(42 if getattr(args, "seed", None) is None else args.seed),
             kind="generated",
             identity=generated_identity(args),
         )

@@ -1014,7 +1014,7 @@ params {{
   gsa = {str(bool(cfg.get('gsa'))).lower()}
   pooled_gsa = {str(bool(cfg.get('pooled_gsa'))).lower()}
   anonymization = {str(bool(cfg.get('anonymization'))).lower()}
-  seed = {int(cfg.get('seed') or 42)}
+  seed = {int(42 if cfg.get('seed') is None else cfg['seed'])}
   biom_profile = ""
   genome_locations_file = "{Path(cfg['genome_locations_file']).as_posix()}"
   metadata_file = "{Path(cfg['metadata_file']).as_posix()}"
@@ -1099,7 +1099,7 @@ def write_legacy_ini(
     cam_type = types[0] if types else "art"
     taxdump = str(cfg.get("ncbi_taxdump_file") or camisim_taxdump(cfg.get("camisim_root")) or "")
     ini = f"""[Main]
-seed={int(cfg.get('seed') or 42)}
+seed={int(42 if cfg.get('seed') is None else cfg['seed'])}
 phase=0
 max_processors={int(cfg.get('cores') or 1)}
 dataset_id=samovar
@@ -1201,6 +1201,7 @@ def setup_camisim_generate(args: argparse.Namespace) -> Dict[str, str]:
     )
     # CLI/defaults win for scalars; nested dicts from --camisim-config overlay.
     merged = _deep_overlay(base, cfg if isinstance(cfg, dict) else {})
+    merged["seed"] = base["seed"]
     locked = getattr(args, "genomes", None)
     if locked:
         from samovar.iss_config import parse_genome_tokens, select_generate_genome_paths
@@ -1263,7 +1264,7 @@ def run_from_config(config_path: str) -> Dict[str, Any]:
         samples = design_communities(
             [r["genome_ID"] for r in design_rows],
             int(cfg.get("n_samples") or 1),
-            seed=int(cfg.get("seed") or 42),
+            seed=int(42 if cfg.get("seed") is None else cfg["seed"]),
             mode=str((cfg.get("distribution") or {}).get("mode") or "differential"),
             log_mu=float((cfg.get("distribution") or {}).get("log_mu", 1)),
             log_sigma=float((cfg.get("distribution") or {}).get("log_sigma", 2)),
@@ -1275,7 +1276,7 @@ def run_from_config(config_path: str) -> Dict[str, Any]:
             samples,
             rows,
             cfg.get("host_fraction", "RANDOM"),
-            seed=int(cfg.get("seed") or 42),
+            seed=int(42 if cfg.get("seed") is None else cfg["seed"]),
         )
     if mode == "wgsim":
         wgsim_cfg = cfg.get("wgsim") or {}
@@ -1949,7 +1950,7 @@ def _iss_from_distributions(
     out_dir.mkdir(parents=True, exist_ok=True)
     total_reads = int(cfg.get("total_reads") or 2000)
     host_fraction = cfg.get("host_fraction", "RANDOM")
-    seed = int(cfg.get("seed") or 42)
+    seed = int(42 if cfg.get("seed") is None else cfg["seed"])
     model = str(cfg.get("iss_model") or "hiseq")
     cpus = int(cfg.get("cores") or 1)
     extra = extra_flags_argv(cfg.get("extra_flags") or cfg.get("reads_generator_flags"))

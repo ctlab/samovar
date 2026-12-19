@@ -613,6 +613,23 @@ def test_import_pytest_accepts_identity_table(tmp_path, monkeypatch):
     assert spec[3] == "table_reads_generator"
 
 
+def test_contract_pytest_uses_configured_python(tmp_path, monkeypatch):
+    from samovar import tool_contracts
+    monkeypatch.setattr("samovar.paths.python_path", lambda: "/configured/python")
+    monkeypatch.setattr(tool_contracts, "_contract_repo_root", lambda: tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_tool_contracts.py").write_text("def test_dummy(): pass\n")
+    captured = {}
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return __import__("subprocess").CompletedProcess(command, 0, stdout="passed", stderr="")
+    monkeypatch.setattr(tool_contracts.subprocess, "run", fake_run)
+    monkeypatch.setitem(tool_contracts.GROUP_TO_TESTNODE, "annotator", "tests/test_tool_contracts.py::test_dummy")
+    tool_contracts.run_contract_pytest(str(tmp_path / "tool.py"), "annotator")
+    assert captured["command"][:3] == ["/configured/python", "-m", "pytest"]
+
+
 def test_import_pytest_maps_every_importable_group_to_one_contract_test():
     """``samovar tools import --pytest`` must hit exactly one contract test per group."""
     from samovar.main_config import TOOL_GROUPS
@@ -1091,3 +1108,21 @@ def test_reserved_builtin_names_are_rejected_and_remove_deletes_them(tmp_path, m
     )
     merged_bare = {bare_tool_name(key) for key in merged["tools"]}
     assert "linear" not in merged_bare and "keep" in merged_bare
+def test_import_pytest_does_not_change_non_executable_tool_permissions(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(cfg))
+    write_config({"root": str(tmp_path), "tools": {}}, also_repo_build=False)
+    monkeypatch.setattr(
+        "samovar.tools_import.update_config",
+        lambda updates, also_repo_build=True: update_config(updates, also_repo_build=False),
+    )
+    binary = tmp_path / "native-tool"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    before = binary.stat().st_mode
+    rc = import_main([
+        "-n", "native_assembler", "--type", "assembler",
+        "--exec-path", str(binary), "--pytest",
+    ])
+    assert rc != 0
+    assert binary.stat().st_mode == before
+    assert "native_assembler" not in (json.loads(cfg.read_text()).get("tools") or {})

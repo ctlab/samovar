@@ -248,6 +248,14 @@ def _run_iss(cmd: Sequence[str]) -> None:
         prefix = str(Path(tmp) / dest.name)
         argv[output_index] = prefix
         result = subprocess.run(argv, check=False)
+        from samovar.tool_spec import seed_from_argv
+        # Keep provenance outside disposable ISS/library work directories.
+        scope = next((parent.parent for parent in reversed(dest.parents) if parent.name == ".tmp"), dest.parent)
+        log = scope / ".log"
+        log.mkdir(parents=True, exist_ok=True)
+        with (log / "iss_commands.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"tool": "iss", "argv": argv, "seed": seed_from_argv(argv),
+                                     "output_prefix": str(dest), "returncode": result.returncode}) + "\n")
         if result.returncode != 0:
             raise RuntimeError(
                 f"ISS command failed (exit {result.returncode}): {' '.join(argv)}"

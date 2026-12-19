@@ -12,6 +12,8 @@ to the ``k`` nearest reference samples (default k=3), then
 
 from __future__ import annotations
 
+import sys
+
 import argparse
 import importlib.util
 import math
@@ -460,6 +462,7 @@ def _load_imported_sample_scorer(name: str) -> Any:
     if loaded is None or loaded.loader is None:
         raise ValueError(f"Cannot load sample scorer {path}")
     module = importlib.util.module_from_spec(loaded)
+    sys.modules[loaded.name] = module
     loaded.loader.exec_module(module)
     return module
 

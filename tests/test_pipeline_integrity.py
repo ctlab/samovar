@@ -45,6 +45,7 @@ def _env(root: Path):
     env = os.environ.copy()
     env["PATH"] = str(root / "bin") + os.pathsep + env.get("PATH", "")
     env["PYTHONPATH"] = str(root / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    env["SAMOVAR_TAXDUMP"] = str(root / "tests" / "data" / "taxdump")
     env.setdefault("NCBI_EMAIL", "test@samovar.com")
     return env
 

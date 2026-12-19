@@ -339,6 +339,7 @@ def _try_python_trim(path: Path, name: str) -> Optional[Callable]:
         if spec is None or spec.loader is None:
             return None
         module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
     except Exception:
         return None

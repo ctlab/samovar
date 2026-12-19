@@ -160,6 +160,11 @@ def attach_metagenome_flags(name: Optional[str], config: Dict[str, Any]) -> Dict
     else:
         cfg["extra_flags"] = merge_flag_strings(imported, existing)
     cfg["extra_argv"] = extra_flags_argv(cfg.get("extra_flags"))
+    from samovar.tool_spec import seed_from_argv
+
+    seed = seed_from_argv(cfg["extra_argv"], cfg.get("seed"))
+    if seed is not None:
+        cfg["seed"] = seed
     cfg["metagenome_generator"] = canon
     return cfg
 

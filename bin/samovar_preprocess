@@ -82,6 +82,8 @@ def main():
         default='taxid',
         help='Genome lookup for table→ISS: taxid/t, species/s, genus/g, family/f, any/a',
     )
+    parser.add_argument('--seed', type=int, default=None,
+                        help='Shared downstream seed (overrides YAML seed; default: 42)')
     parser.add_argument(
         '--N_reads', '--n_reads', dest='N_reads', type=int, default=None,
         help='Read depth of each regenerated sample (default: 1000000, or N_reads in --input_config)')
@@ -651,7 +653,7 @@ def main():
         "cores", "threads", "autoimport",
         "max_genomes", "max-genomes", "top", "max-genome-mb", "max_genome_mb",
         "genome-skip-list", "genome_skip_list",
-        "N_reads", "n_reads", "N",
+        "N_reads", "n_reads", "N", "seed",
         "genome-dirs", "genome_dirs", "index",
         "reannotation-level", "reannotation_level",
         "table_reads_generator", "table-reads-generator", "regeneration_mode",

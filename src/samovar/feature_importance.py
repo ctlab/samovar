@@ -507,7 +507,9 @@ def importance_table(
         idx = extra.index("--n-repeats")
         if idx + 1 < len(extra):
             n_repeats = int(extra[idx + 1])
-    seed = int(cfg.get("seed") or 0)
+    from samovar.tool_spec import seed_from_argv
+
+    seed = int(seed_from_argv(extra, cfg.get("seed")) or 0)
     weights = None
     if y is not None and not X.empty:
         aligned = processed.reindex(X.index) if not processed.empty else frame
@@ -746,6 +748,7 @@ def _load_imported(name: str):
     if loaded is None or loaded.loader is None:
         raise MissingFeatureImportanceError(f"Cannot load {path}")
     module = importlib.util.module_from_spec(loaded)
+    sys.modules[loaded.name] = module
     loaded.loader.exec_module(module)
     fn = getattr(module, "score_feature_importance", None) or getattr(module, "score", None)
     if not callable(fn):
