@@ -173,12 +173,16 @@ for candidate in /usr/bin/python3 /usr/local/bin/python3; do
     if [ -x "$candidate" ]; then BOOTSTRAP="$candidate"; break; fi
 done
 _CALLER_PATH="$PATH"
+_CALLER_TAXDUMP="${SAMOVAR_TAXDUMP-}"
+_CALLER_TAXDUMP_SET="${SAMOVAR_TAXDUMP+x}"
 if [ -f "$(dirname "$CFG")/env" ]; then
     . "$(dirname "$CFG")/env"
 fi
-# Older install env files prepend every classifier env; keep the caller's PATH.
+# Caller-provided taxdump outranks the install env.
+if [ -n "$_CALLER_TAXDUMP_SET" ]; then export SAMOVAR_TAXDUMP="$_CALLER_TAXDUMP"; fi
+# Restore caller PATH after loading install env.
 export PATH="$_CALLER_PATH"
-unset _CALLER_PATH
+unset _CALLER_PATH _CALLER_TAXDUMP _CALLER_TAXDUMP_SET
 if [ -z "$BOOTSTRAP" ] && [ -x "${PYTHON_PATH:-}" ]; then
     BOOTSTRAP="$PYTHON_PATH"
 fi
