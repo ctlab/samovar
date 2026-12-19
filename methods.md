@@ -32,7 +32,7 @@ Profiles are aligned and validated for compatible metadata before scoring. Undef
 
 Built-in classifiers train on regenerated annotations with `true` as target and exclude `seq` and `true` from predictors. Numeric and categorical feature preprocessing is saved with the model and reused at prediction, including chunked prediction. Predictions include a taxid and confidence.
 
-The default `rfc2` is an 80-tree random forest with minimum class support one and a confidence refusal threshold of 2/3; refused predictions are taxid `0` with a reason. It uses cuML/CUDA when supported and otherwise CPU. `random_forest` uses 100 trees; `adaboost` uses 100 estimators; explicit `ensemble` fits both and selects the higher hold-out accuracy; `linear` is logistic regression. The default is not `ensemble`. Built-in prediction applies unanimous non-zero taxonomic-vote precedence; imported models should not be assumed to implement that rule. No usable trained model means no SAMOVAR prediction.
+The default `rfc2` is an 80-tree random forest with minimum class support one and a confidence refusal threshold of 2/3; refused predictions are taxid `0` with a reason. It uses cuML/CUDA when supported and otherwise CPU. `random_forest` uses 100 trees; `adaboost` uses 100 estimators; explicit `ensemble` fits both and selects the higher hold-out accuracy; `linear` is logistic regression. The default is not `ensemble`. Some built-in prediction paths apply unanimous non-zero taxonomic-vote precedence; `rfc2` applies its abstention rule instead. Imported models should not be assumed to implement either built-in policy. No usable trained model means no SAMOVAR prediction.
 
 ## Community and table regeneration
 
