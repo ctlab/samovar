@@ -74,6 +74,20 @@ def test_materialize_skips_empty_annotator(tmp_path):
     assert "kaiju" not in written
 
 
+def test_materialize_recounts_appended_libraries_only_when_requested(tmp_path):
+    ann = tmp_path / "initial_annotations"
+    ann.mkdir()
+    cat = ann / "combined_annotation_table.csv"
+    cat.write_text("seq,taxID_kraken2_0,sample,library_id\na,562,1,A\n")
+    first = materialize_observed_abundance(tmp_path)
+    with cat.open("a") as handle:
+        handle.write("b,562,1,B\n")
+    staged = materialize_observed_abundance(tmp_path)
+    assert first["kraken2"]["N_1"].sum() == staged["kraken2"]["N_1"].sum() == 1
+    updated = materialize_observed_abundance(tmp_path, from_annotations=True)
+    assert updated["kraken2"]["N_1"].sum() == 2
+
+
 def test_materialize_all_unclassified_raises(tmp_path):
     ann = tmp_path / "initial_annotations"
     ann.mkdir()

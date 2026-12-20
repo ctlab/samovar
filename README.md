@@ -122,6 +122,21 @@ With `--qc fastp`, SAMOVAR supplies the read outputs. Do not pass `-o`/`--out1`,
 fails QC even if fastp exits with status zero. For a suspect older run, use a
 fresh output directory: existing FASTQs are not revalidated by this check.
 
+### Adding a generated library
+
+Start with `samovar generate --generation A`, then `prepare` and `exec` in the
+same output directory. To add a library, use the generation command with a
+new name, for example `--generation B`, and run `exec` again. SAMOVAR keeps
+A's source FASTQ and updates the generated manifest, pool membership,
+annotations and counts. Repeating A with identical settings reuses it;
+changing its settings requires a different name. An explicitly selected
+external manifest remains the input, even when a library is generated.
+
+For runs prepared before 0.17.4, repeat the original `prepare` command with
+the same inputs and pool settings before adding a library. If publication
+of the manifest was interrupted after generation, rerun `exec` to recover
+it from complete named libraries.
+
 ### Saved run summary
 
 ```bash

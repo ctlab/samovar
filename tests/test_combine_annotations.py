@@ -906,6 +906,20 @@ def test_add_after_finalize_keeps_previous_columns(tmp_path, combiner):
     assert int(row[[c for c in restored.columns if c.startswith("taxID_extra_")][0]]) == 111
 
 
+@pytest.mark.parametrize("keep_other", [False, True])
+def test_finalize_only_keeps_old_columns_for_retained_samples(tmp_path, combiner, keep_other):
+    dest = tmp_path / "combined_annotation_table.csv"
+    dest.write_text("seq,taxID_kraken2_0,sample\na,562,s1\n" + ("b,4932,s2\n" if keep_other else ""))
+    (tmp_path / "s1.annotation.csv").write_text("seq,taxID_kaiju_0,taxID_kraken2_1\na,0,562\n")
+    finalize_annotations(tmp_path)
+    table = pd.read_csv(dest).set_index("sample")
+    assert table.loc["s1", "taxID_kraken2_1"] == 562
+    assert len(table) == 1 + keep_other
+    assert ("taxID_kraken2_0" in table) == keep_other
+    if keep_other:
+        assert table.loc["s2", "taxID_kraken2_0"] == 4932
+
+
 def test_append_one_sample_is_serialized(tmp_path, combiner):
     import threading
 

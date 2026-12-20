@@ -155,6 +155,10 @@ if [ -d "$OUTPUT_DIR/.generate" ] && [ -f "$OUTPUT_DIR/.generate/generate.sh" ];
         echo "Running generate pipeline..."
         bash "$OUTPUT_DIR/.generate/generate.sh" --directory "$OUTPUT_DIR"
     fi
+    if [ -d "$OUTPUT_DIR/generations" ]; then
+        PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+            "$PYTHON" -c 'import sys; from samovar.config import recover_named_manifests; recover_named_manifests(sys.argv[1])' "$OUTPUT_DIR"
+    fi
 fi
 
 # Check for .log directory and run its pipeline if it exists

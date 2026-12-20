@@ -15,11 +15,12 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+import yaml
 
 from samovar.parse_annotators import extract_true_taxid
 from samovar.paths import repo_root
 from samovar.paths import test_genomes_dir as bundled_genomes_dir
-from samovar.seqio import is_fasta_name, open_text
+from samovar.seqio import annotation_pool_rows, is_fasta_name, open_text
 
 KNOWN_TRUE_TAXIDS = {"562", "4932", "9606", "2886930"}
 
@@ -264,3 +265,40 @@ def test_resampling_prepare_exec_reads_real_combined_tables(tmp_path):
     assert report['columns'] == ['taxid_dummy']
     assert (result / 'trained_model_all.joblib').is_file()
     assert list(result.glob('*reprofiled*.csv'))
+
+
+def test_append_pooled_generation_recounts_without_second_prepare(tmp_path):
+    """A completed abundance checkpoint must not hide the second named library."""
+    root = repo_root()
+    env = _env(root)
+    genomes = bundled_genomes_dir()
+    out = tmp_path / 'run'
+    pools = tmp_path / 'pools.yaml'
+    pools.write_text("pool_groups: {p: ['1', '2']}\nrouting: {initial: {annotator: {pool: pool}}}\n")
+
+    def cli(command, *args):
+        _run([str(root / 'bin/samovar'), command, '--output_dir', str(out), *args], root, env)
+
+    for name, seed in [('A', '19'), ('B', '23')]:
+        cli('generate', '--generation', name, '--seed', seed, '--n_samples', '2',
+            '--total_reads', '40', '--host_fraction', '0', '--cores', '1',
+            '--genome_dir', str(genomes / 'meta'), '--host_genome', str(genomes / 'host/9606.fna'))
+        if name == 'A':
+            cli('prepare', '--input_config', str(pools), '--test-genomes', '--dummy', 'dummy',
+                '--autoimport', '0', '--endpoint', 'abundance_tables', '--scoring', 'none',
+                '--no-multiqc', '--cores', '1')
+        cli('exec')
+        cat = pd.read_csv(out / 'initial_annotations/combined_annotation_table.csv', dtype=str)
+        libraries = ['A'] if name == 'A' else ['A', 'B']
+        assert cat.groupby(['sample', 'library_id']).size().to_dict() == {
+            (sample, library): 40 for sample in ['1', '2'] for library in libraries
+        }
+        taxid, = [col for col in cat if col.lower().startswith('taxid_')]
+        assert set(cat[taxid]) == {'9606'}
+        table, = (out / 'initial_abundance').glob('*.csv')
+        counts = pd.read_csv(table, dtype={'taxid': str}).set_index('taxid')
+        assert counts.to_dict() == {f'N_{sample}': {'9606': 40 * len(libraries)} for sample in ['1', '2']}
+        config = yaml.safe_load((out / '.log/configs/config_init.yaml').read_text())
+        pool, = annotation_pool_rows(config, config['run_config'][0])
+        assert {row['sample_id'] for row in pool} == {'1', '2'}
+        assert {row['library_id'] for row in pool} == set(libraries)

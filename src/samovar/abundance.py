@@ -448,11 +448,15 @@ def collect_observed_abundance(output_dir: PathLike) -> Dict[str, pd.DataFrame]:
     return {}
 
 
-def materialize_observed_abundance(output_dir: PathLike) -> Dict[str, pd.DataFrame]:
+def materialize_observed_abundance(output_dir: PathLike, *, from_annotations: bool = False) -> Dict[str, pd.DataFrame]:
     """Write canonical ``initial_abundance/*.csv`` from annotations or OTU tables."""
     from samovar.annotation_qc import filter_classified_abundance_tables
 
-    tables = collect_observed_abundance(output_dir)
+    if from_annotations:
+        # A new library invalidates counts, even when the same annotators ran.
+        tables = input_to_abundance_tables(load_table_input(Path(output_dir) / "initial_annotations"))
+    else:
+        tables = collect_observed_abundance(output_dir)
     if not tables:
         raise FileNotFoundError(
             f"No abundance or annotation tables under {output_dir}. "
@@ -531,6 +535,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from samovar.paths import add_output_dir_argument
 
     add_output_dir_argument(mat, required=True)
+    mat.add_argument("--from-annotations", action="store_true", help="Recount the input annotations instead of reusing staged counts")
     conv = sub.add_parser(
         "convert",
         help="annotation/OTU directory → abundance CSVs (annotation2abundance)",
@@ -540,7 +545,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     conv.add_argument("--config", default="", help="Optional YAML (table regenerator settings)")
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "materialize":
-        tables = materialize_observed_abundance(args.output_dir)
+        tables = materialize_observed_abundance(args.output_dir, from_annotations=args.from_annotations)
         print(f"Wrote {len(tables)} abundance table(s) under {observed_abundance_dir(args.output_dir)}")
         return 0
     if args.command == "convert":

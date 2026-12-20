@@ -469,7 +469,7 @@ def _header_without_mate_suffix(header: str) -> str:
     return f"{prefix}{strip_mate_suffix(token)}{sep}{rest}{newline}"
 
 
-def _rewrite_uniform_mate_suffix(path: Path) -> bool:
+def _has_uniform_mate_suffix(path: Path) -> bool:
     suffix = ""
     stripped = []
     for header, _, _, _ in iter_fastq_records(path):
@@ -480,7 +480,11 @@ def _rewrite_uniform_mate_suffix(path: Path) -> bool:
         if mark:
             suffix = mark
         stripped.append(strip_mate_suffix(token))
-    if not suffix or len(set(stripped)) != len(stripped):
+    return bool(suffix) and len(set(stripped)) == len(stripped)
+
+
+def _rewrite_uniform_mate_suffix(path: Path) -> bool:
+    if not _has_uniform_mate_suffix(path):
         return False
     temp = path.with_name(path.name + ".se-id")
     with open_text(temp, "wt") as handle:
@@ -782,7 +786,17 @@ def stage_manifest_rows(rows: Sequence[Mapping[str, str]], dest_dir: PathLike) -
             name = f"{stem}_{row['mate']}{ext}"
         else:
             name = f"{stem}{ext}"
-        written.append(_link_staged_read(src, dest / name))
+        target = dest / name
+        if layout == 'se' and target.is_file() and not target.is_symlink():
+            # Normalization replaces the symlink. Only reuse the exact normalized FASTQ.
+            if _has_uniform_mate_suffix(src):
+                from itertools import zip_longest
+
+                expected = ((_header_without_mate_suffix(h), *rest) for h, *rest in iter_fastq_records(src))
+                if all(a == b for a, b in zip_longest(expected, iter_fastq_records(target))):
+                    written.append(target)
+                    continue
+        written.append(_link_staged_read(src, target))
     return written
 
 
