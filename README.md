@@ -137,6 +137,37 @@ the same inputs and pool settings before adding a library. If publication
 of the manifest was interrupted after generation, rerun `exec` to recover
 it from complete named libraries.
 
+### Pipeline builder
+
+Use `samovar wizard --interactive` for terminal prompts, or write a local
+browser editor with `samovar wizard --web plan.html`. The page works offline.
+Add annotators and advance through checkpoints, then download the recipe.
+Review it and run `sh build-plan.sh` on the SAMOVAR host to create the plan.
+The web preview shows checkpoint order and annotator branches. The standard
+planner and Snakemake resolve optional rules and file dependencies at runtime.
+
+A scripted example using a version 1 reads manifest follows.
+
+```bash
+samovar wizard --manifest reads.tsv --run result --save plan \
+  --link visit=S1,S2 --hybrid S1 short illumina --hybrid S1 long ont \
+  --annotator kraken2-test "kraken2 toy" --through combine_initial
+cat plan/run.sh
+sh plan/run.sh
+samovar wizard --add-annotator --run result --save extension \
+  --annotator kaiju-test "kaiju toy -v"
+```
+
+Choose installed indexes compatible with your libraries. Use `--reads DIR`
+instead of a manifest for a simple FASTQ directory. Each `--link` assigns a
+pool of samples for annotation. Together the pools must cover every sample
+exactly once. Hybrid assignments apply to the stated sample and library
+in the plan copy of the manifest. The tool's imported capability and the
+existing planner determine routing. The wizard never imports tools or
+launches the plan. Use trusted specifications and keep the plan directory
+in place when running or extending it. An extension inherits the saved
+checkpoint window and resource settings.
+
 ### Per-output confidence
 
 An annotator supplies its own score in the TSV next to each named output.
