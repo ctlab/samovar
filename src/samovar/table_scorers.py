@@ -1072,16 +1072,20 @@ class TableExportError(RuntimeError):
     """The numeric report is complete but at least one figure is missing."""
 
 
-def publish_table_scores(payload, abundance_dir, config, *, candidates=None):
+def publish_table_scores(payload, abundance_dir, config, *, candidates=None, winners=None):
     """Keep numerical failures fatal, and report optional figure errors separately."""
     import logging
 
     folders = table_score_plot_dirs(abundance_dir)
     selections = [Path(abundance_dir) / 'table_selection.json']
+    if winners is not None:
+        from samovar.regenerate import _table_stem
+
+        payload = {**payload, 'published_tables': [_table_stem(name) for name in winners]}
     if candidates is not None:
         selections.append(Path(candidates) / 'table_selection.json')
     try:
-        write_table_score_plots(payload, folders[0], config, selections=selections,
+        write_table_score_plots(payload, folders[0], config, selections=selections, winners=winners,
                                 mirror=folders[1] if len(folders) > 1 else None)
     except TableExportError as exc:
         logging.getLogger(__name__).warning('%s', exc)
@@ -1091,7 +1095,7 @@ def write_table_score_plots(
     payload: Dict[str, Any],
     dest: PathLike,
     config: Optional[Dict[str, Any]] = None,
-    *, strict: bool = False, mirror: Optional[PathLike] = None, selections=(),
+    *, strict: bool = False, mirror: Optional[PathLike] = None, selections=(), winners=None,
 ) -> List[Path]:
     """MultiQC JSON plus optional cnsplots PNG / Altair HTML for table scoring."""
     from tempfile import TemporaryDirectory
@@ -1132,6 +1136,31 @@ def write_table_score_plots(
             # prepare redraws from the selection; MultiQC reads the reports.
             # Roll both readers back to the same result on a failed rename.
             saved = [write_table_selection(staging / path.relative_to(root), payload) for path in selections]
+            if winners is not None:
+                from samovar.abundance import write_abundance_dir
+                from samovar.regenerate import _table_stem
+
+                # Only retire previously published CSVs. Unrelated files
+                # sharing this directory are not part of the transaction.
+                selection = selections[0]
+                if selection.is_file():
+                    previous = json.loads(selection.read_text())
+                    names = previous.get('published_tables')
+                    if names is None:
+                        # A legacy candidate need not have been published.
+                        # Never infer ownership from by_annotator alone.
+                        names = set(previous.get('winner_by_annotator') or {})
+                        unknown = set(previous.get('by_annotator') or {}) - names
+                        ambiguous = any((selection.parent / f'{_table_stem(name)}.csv').exists() for name in unknown)
+                        if ambiguous or (not names and any(selection.parent.glob('*.csv'))):
+                            raise ValueError('Cannot identify previously published tables; use a fresh output directory')
+                    obsolete.extend(selection.parent / f'{_table_stem(name)}.csv' for name in names)
+
+                # Stage winner CSVs beside the authoritative selection. No
+                # live file changes until every numerical output is ready.
+                winner_dir = saved[0].parent
+                write_abundance_dir(winner_dir, winners)
+                saved.extend(sorted(winner_dir.glob('*.csv')))
             written.extend(_install_pages(staging, root, [*saved, *reports], obsolete))
     errors = []
     for ext in formats:
@@ -1303,14 +1332,21 @@ def load_tables_by_mode_from_run(output_dir: PathLike) -> Dict[str, Dict[str, pd
         re.sub(r"[^A-Za-z0-9._-]+", "_", mode)
         for mode in {**(status.get("generate_errors") or {}), **(status.get("unsupported") or {})}
     }
+    active = status.get('active_tables')
     tables_by_mode: Dict[str, Dict[str, pd.DataFrame]] = {}
     if candidates.is_dir():
         for child in sorted(candidates.iterdir()):
-            if not child.is_dir() or child.name in failed:
+            if not child.is_dir() or child.name in failed or (active is not None and child.name not in active):
                 continue
             loaded = load_abundance_dir(child)
+            if active is not None:
+                loaded = {name: loaded[name] for name in active[child.name] if name in loaded}
             if loaded:
                 tables_by_mode[child.name] = loaded
+    if active is not None:
+        # The persisted inventory follows generation order. Equal scores and
+        # p-values use this order as the last tie-breaker, including on retry.
+        return {mode: tables_by_mode[mode] for mode in active if mode in tables_by_mode}
     if not tables_by_mode and not failed:
         loaded = load_abundance_dir(dest)
         if loaded:
@@ -1329,7 +1365,6 @@ def stage_score_regenerated_tables(
         materialize_observed_abundance,
         observed_abundance_dir,
         regenerated_abundance_dir,
-        write_abundance_dir,
     )
 
     cfg = dict(config or {})
@@ -1352,10 +1387,15 @@ def stage_score_regenerated_tables(
     status = _candidate_generation_status(dest)
     ranked["generate_errors"] = status.get("generate_errors") or {}
     ranked["unsupported"] = status.get("unsupported") or {}
-    if mixed:
-        write_abundance_dir(dest, mixed)
     payload = {k: v for k, v in ranked.items() if k != "tables"}
-    publish_table_scores(payload, dest, cfg)
+    # A single method may be an identity copy: it is still the generated
+    # input, not a scored winner. Preserve its CSV without inventing a rank.
+    output = mixed
+    if set(tables_by_mode) == {'generated'}:
+        output = {**tables_by_mode['generated'], **mixed}
+    if not output:
+        raise RuntimeError('No comparable winner; previous table publication was not changed')
+    publish_table_scores(payload, dest, cfg, winners=output)
     return ranked
 
 

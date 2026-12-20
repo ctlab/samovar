@@ -722,6 +722,15 @@ def regenerate_camisim(
     return result
 
 
+def _table_stem(name):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(name))
+
+
+def _candidate_files(tables_by_mode):
+    return {_table_stem(mode): [_table_stem(name) for name in tables]
+            for mode, tables in tables_by_mode.items() if tables}
+
+
 def _write_abundance_tables(
     output_dir: Union[str, Path],
     tables: Dict[str, pd.DataFrame],
@@ -729,8 +738,7 @@ def _write_abundance_tables(
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     for name, table in tables.items():
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name))
-        table.to_csv(out / f"{safe}.csv", index=False)
+        table.to_csv(out / f"{_table_stem(name)}.csv", index=False)
 
 
 def _without_unclassified(data: Any) -> Any:
@@ -795,7 +803,8 @@ def regenerate_annotation_tables(
     If ``table_reads_generators`` names more than one method and
     ``select_best`` is true, each candidate is scored and only the winner is
     written to ``output_dir``. With ``select_best=False`` every method is kept
-    under ``.table_candidates/`` and the first success is copied to ``output_dir``.
+    under ``.table_candidates/``. Seed a new run with the first success but
+    do not replace a published winner until scoring has succeeded.
     """
     from samovar.table_regenerators import (
         UnsupportedTableRegeneratorError,
@@ -833,7 +842,20 @@ def regenerate_annotation_tables(
         one = dict(cfg)
         one["table_reads_generator"] = modes[0]
         one["regeneration_mode"] = modes[0]
-        return _regenerate_one_mode(annotation_dir, out, one, data)
+        if not (out / 'table_selection.json').is_file():
+            return _regenerate_one_mode(annotation_dir, out, one, data)
+        if select_best:
+            # This single-method entry point never scores. It cannot replace
+            # the data underneath an existing published report.
+            raise ValueError('Published table selection exists; use staged generation and scoring or a fresh output')
+        # Match the name used by load_tables_by_mode_from_run for a single
+        # unscored table, but keep the previous publication intact on retry.
+        candidates = out / '.table_candidates'
+        target = candidates / 'generated'
+        one['output_dir'] = str(target)
+        tables = _regenerate_one_mode(annotation_dir, target, one, data)
+        write_table_selection(candidates / 'table_selection.json', {'active_tables': _candidate_files({'generated': tables})})
+        return tables
 
     scorer = cfg.get("table_score") or cfg.get("table_reads_scorer") or "shannon_ks"
     candidates_root = out / ".table_candidates"
@@ -876,9 +898,11 @@ def regenerate_annotation_tables(
         )
 
     if not select_best:
-        _write_abundance_tables(out, mixed)
+        if not (out / 'table_selection.json').is_file():
+            _write_abundance_tables(out, mixed)
         selected = next(mode for mode in modes if tables_by_mode.get(mode))
-        payload = {"winner": selected, "generate_errors": generate_errors, "unsupported": unsupported}
+        payload = {"winner": selected, "generate_errors": generate_errors, "unsupported": unsupported,
+                   "active_tables": _candidate_files(tables_by_mode)}
         if generate_errors:
             payload["failed"] = list(generate_errors)
         # The first success is provisional. Only scoring can replace the
@@ -944,8 +968,13 @@ def regenerate_annotation_tables(
             + (f" Errors: {generate_errors}" if generate_errors else "")
             + (f" Unsupported: {unsupported}" if unsupported else "")
         )
-    _write_abundance_tables(out, mixed)
-    publish_table_scores(payload, out, cfg, candidates=candidates_root)
+    # Candidate files already exist. Keep their inventory on scoring failure
+    # so a separate scoring retry sees this generation, not its predecessor.
+    write_table_selection(candidates_root / 'table_selection.json', {
+        'active_tables': _candidate_files(tables_by_mode),
+        'generate_errors': generate_errors, 'unsupported': unsupported,
+    })
+    publish_table_scores(payload, out, cfg, winners=mixed)
     return mixed
 
 

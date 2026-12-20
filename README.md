@@ -149,7 +149,14 @@ requested styles share a single numerical result; F1 and Spearman heatmaps
 in `--viz-full` and TableScore panels are shared by format (HTML or PNG).
 While new table candidates await scoring, `.table_candidates/table_selection.json`
 records generation status. Redraw and MultiQC use the last published score,
-not that provisional status. An explicit style overrides legacy TableScore backend choices. Automatic
+not that provisional status. For staged regeneration, the first run can
+seed working CSVs. After scoring, subsequent candidates stay separate until
+their winner CSVs, selection and numerical reports publish together. If a
+write fails, retry scoring after correcting the problem; the previous
+published files are restored. A direct, unscored single-method call cannot
+overwrite a published result. Use staged generation followed by scoring or a
+fresh output directory. For legacy runs without identifiable table names,
+use a fresh directory rather than guessing which CSVs belong to the run. An explicit style overrides legacy TableScore backend choices. Automatic
 rendering tries Altair, OPAL-style, then cnsplots. Explicit requests report
 incomplete exports without discarding successful pages or score tables. Instead of the former
 `scores.png`, `scores.html` and `profile_scores.png` use the paginated
