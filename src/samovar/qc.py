@@ -23,7 +23,7 @@ from samovar.main_config import (
     parse_tool_entry,
     tool_path,
 )
-from samovar.paths import load_config
+from samovar.paths import _exclusive_config, load_config
 from samovar.reads_generators import FILENAME_EXTRA_IDS
 from samovar.seqio import (
     as_path,
@@ -465,8 +465,27 @@ def run_fastp(
         for path, dest in staged:
             if not path.is_file():
                 raise FileNotFoundError(f"fastp did not produce {dest.name}")
-        for path, dest in staged:
-            path.replace(dest)
+        if len(staged) == 1:
+            staged[0][0].replace(dest_r1)
+            return [str(dest_r1)]
+        # Serialize only the short publication step. Retire both old names
+        # before installing either mate: resume checks each tail separately.
+        with _exclusive_config(dest_r1):
+            previous = {}
+            installed = []
+            try:
+                for index, (_, dest) in enumerate(staged):
+                    if dest.is_symlink() or dest.is_file():
+                        previous[dest] = dest.rename(Path(tmp) / f"previous-{index}")
+                for path, dest in staged:
+                    path.replace(dest)
+                    installed.append(dest)
+            except OSError:
+                for dest in installed:
+                    dest.unlink(missing_ok=True)
+                for dest, backup in previous.items():
+                    backup.rename(dest)
+                raise
     return [str(dest) for _, dest in outputs]
 
 

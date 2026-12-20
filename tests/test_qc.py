@@ -381,3 +381,48 @@ shutil.copyfile(sys.argv[sys.argv.index('-i') + 1], sys.argv[sys.argv.index('-o'
     for path in src.iterdir():
         assert (dest / path.name).read_bytes() == path.read_bytes()
     assert not external.exists()
+
+
+def test_fastp_retry_after_failed_pair_publication(tmp_path, monkeypatch):
+    """Complete FASTQ tails alone cannot distinguish different generations."""
+    import pytest
+    from samovar import qc
+
+    exe = tmp_path / "fastp"
+    exe.write_text("""#!/usr/bin/env python3
+import shutil, sys
+for source, target in [('-i', '-o'), ('-I', '-O')]:
+    shutil.copyfile(sys.argv[sys.argv.index(source)+1], sys.argv[sys.argv.index(target)+1])
+""")
+    exe.chmod(0o755)
+    monkeypatch.setattr(qc, "lookup_qc", lambda token: [str(exe)])
+    monkeypatch.setattr(qc, "tool_path", lambda spec, token: spec[0])
+    src = tmp_path / "raw"
+    src.mkdir()
+    for mate in ("R1", "R2"):
+        _fastq(src / f"a_{mate}.fastq", ["ACGT" * 20, "CAGT" * 20])
+    replace = Path.replace
+    for failed in ("R1", "R2"):
+        for stale_count in (1, 2):
+            dest = tmp_path / f"{failed}_{stale_count}"
+            dest.mkdir()
+            r1, r2 = dest / "a_R1.fastq", dest / "a_R2.fastq"
+            _fastq(r2, ["GGTT" * 20] * stale_count)
+            old = r2.read_bytes()
+
+            def fail_one(path, target):
+                if target == dest / f"a_{failed}.fastq":
+                    raise PermissionError("publish mate")
+                return replace(path, target)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(Path, "replace", fail_one)
+                with pytest.raises(PermissionError, match="publish mate"):
+                    trim_directory(src, dest, stage_qc="fastp")
+            assert not r1.exists() and r2.read_bytes() == old
+            trim_directory(src, dest, stage_qc="fastp")
+            for path in (r1, r2):
+                assert path.read_bytes() == (src / path.name).read_bytes()
+            with monkeypatch.context() as resumed:
+                resumed.setattr(qc, "run_fastp", lambda *args: pytest.fail("reran completed pair"))
+                trim_directory(src, dest, stage_qc="fastp")
