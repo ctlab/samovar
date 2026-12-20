@@ -168,6 +168,47 @@ launches the plan. Use trusted specifications and keep the plan directory
 in place when running or extending it. An extension inherits the saved
 checkpoint window and resource settings.
 
+### Best-hit fragment annotators
+
+Use the optional Bowtie 2 and BLAST+ adapters through the existing custom
+annotator interface. Prepare an index prefix named `index` in each database
+directory and a headerless `taxids.tsv` with exactly two tab-separated fields
+per row, reference ID and positive taxid. Include every reference once.
+Match the SAM RNAME or BLAST sseqid exactly. Preserve subject identifiers when
+building a BLAST database. Supply full paths or register the native executables
+`bowtie2` and `blastn` in the active SAMOVAR installation.
+
+```bash
+samovar tools import -n btbin -t annotator --exec-path "$PWD/src/annotators/btbin.sh" --db-path "$BT_DB" --pytest
+samovar tools import -n blastbin -t annotator --exec-path "$PWD/src/annotators/blastbin.sh" --db-path "$BLAST_DB" --pytest
+samovar prepare --input_dir reads --output_dir run --endpoint combine_initial \
+  --btbin-test "btbin $BT_DB" --blastbin-test "blastbin $BLAST_DB"
+samovar exec --output_dir run
+```
+
+The executable template calls `custom.sh -p NAME "$@"`. It accepts FASTQ
+`-i R1`, optional `-I R2`, `-d DB`, `-o OUT` and `-t THREADS`. The router loads
+the configured interpreter and tool environments via `samovar _runtime-env`.
+`SAMOVAR_CONFIG` selects the installation. Tool resolution uses the native key,
+independent of the wrapper name. An executable must return nonzero on failure.
+Output is one TSV row per fragment with seq, taxID and taxID_confidence.
+Sample identity stays with the per-sample file. No extra native flags are accepted.
+
+Bowtie 2 runs its end-to-end search with `-a`, reporting native AS values.
+BLASTN uses its native megablast task and E-value cutoff 10 (verify the installed
+version with `blastn -help`). The target limit is at least 500 and at least
+the number of mapped references. The best reported HSP bit score wins.
+Both use sequence-only queries with opaque IDs. No additional score cutoff
+is applied. Only returned hits compete. Cross-taxon ties abstain, same-taxon
+ties agree. Mates are searched independently. Either one supported mate or two
+agreeing mates resolve a fragment. A tied mate or conflicting calls yield 0.
+A sole decisive alignment supplies its raw score. Two agreeing mates have no
+joint native score, so confidence stays empty. Neither native scale is calibrated.
+All reported alignments can require substantial temporary disk space.
+
+See the [Bowtie 2 manual](https://bowtie-bio.sourceforge.net/bowtie2/manual.shtml)
+and [BLAST+ command-line options](https://www.ncbi.nlm.nih.gov/books/NBK279684/).
+
 ### Per-output confidence
 
 An annotator supplies its own score in the TSV next to each named output.

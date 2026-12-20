@@ -128,6 +128,10 @@ PY
 # TOOL ROUTER
 # ==========================================
 case "$TOOL" in
+  "btbin"|"blastbin")
+    "$PYTHON_PATH" -m samovar.alignment_calls "$TOOL" -i "$R1" -I "$R2" -d "$DB" -o "$OUT" -t "$THREADS" "${EXTRA[@]}"
+    ;;
+
 
   # ----------------------------------------
   # Dummy / constant-taxID classifier (pytest + custom-class smoke test)
