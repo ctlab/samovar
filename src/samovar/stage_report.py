@@ -387,6 +387,19 @@ def _table_records(table) -> List[Dict[str, Any]]:
     return rows
 
 
+def _stale_score_table(path: Path) -> bool:
+    # A malformed marker is not evidence of a successful publication.
+    return any(marker.exists() or marker.is_symlink()
+               for marker in (path.with_suffix('.csv.stale'), path.with_suffix('.csv.failed')))
+
+
+def current_score_table(path: Path) -> bool:
+    """Exclude a retained CSV after a scoring step produced no new rows."""
+    if not path.is_file():
+        return False
+    return not _stale_score_table(path)
+
+
 def _read_score_tables(plots: Path, families: Iterable[str] = _SCORE_TABLES) -> Dict[str, List[Dict[str, Any]]]:
     import pandas as pd
 
@@ -394,7 +407,7 @@ def _read_score_tables(plots: Path, families: Iterable[str] = _SCORE_TABLES) -> 
     for key in families:
         filename, adapter = _SCORE_TABLES[key]
         path = plots / filename
-        if not path.is_file():
+        if not current_score_table(path):
             continue
         try:
             result[key] = _table_records(adapter(pd.read_csv(path)))
@@ -1413,7 +1426,11 @@ def _copy_plot_assets(plots: Path, dest: Path, stage: str, order: int) -> List[P
     if not plots.is_dir():
         return written
     score_json = {"profile_quality_scores_mqc.json", "binning_scores_mqc.json"}
-    sources = [path for path in sorted(plots.glob("*_mqc.json")) if path.name not in score_json]
+    # Legacy standalone F1 assets need not have a CSV. A marked read table,
+    # however, invalidates every read-type heatmap from that scoring pass.
+    stale_reads = _stale_score_table(plots / 'quality_scores.csv')
+    sources = [path for path in sorted(plots.glob("*_mqc.json"))
+               if path.name not in score_json and not (stale_reads and path.name.startswith('F1_'))]
     names = [p.name for p in sources]
     for src in sources:
         if _skip_duplicate_ensemble_plot(src, names):

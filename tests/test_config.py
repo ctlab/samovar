@@ -682,7 +682,7 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
 
     source = tmp_path / "viz.yaml"
     source.write_text(yaml.safe_dump({"input_dir": "/path/to/reads", "viz": {
-        "full": True, "opal": True, "metrics_sample": 50000, "metrics": ["accuracy", "tnr"],
+        "full": True, "opal": True, "metrics_sample": 50000, "metrics": ["accuracy", "tnr"], "style": "opal",
     }}))
     args = argparse.Namespace(input_config=str(source), input_dir=None, output_dir=str(tmp_path / "run with spaces"),
                               cores=2, viz_full=False if override else None,
@@ -690,7 +690,7 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
                               viz_metrics_sample=0 if override else None,
                               viz_metrics=["accuracy,f1"] if override else None)
     config = PipelineConfig.from_args(args)
-    assert config.viz == {"full": not override, "opal": not override,
+    assert config.viz == {"style": "opal", "full": not override, "opal": not override,
                           "metrics_sample": 0 if override else 50000,
                           "metrics": ["accuracy", "f1"] if override else ["accuracy", "tnr"]}
     configs = config.generate_configs(config.output_dir)
@@ -710,7 +710,7 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
 
 
 @pytest.mark.parametrize("viz", [{"metrics_sample": -1}, {"metrics_sample": 1.5},
-                                 {"opal": "false"}, {"metrics": "typo"}, {"typo": True}])
+                                 {"style": "typo"}, {"opal": "false"}, {"metrics": "typo"}, {"typo": True}])
 def test_viz_settings_reject_invalid_values(viz):
     with pytest.raises(ValueError):
         PipelineConfig(viz=viz)

@@ -388,7 +388,8 @@ def test_false_taxids_stay_in_the_profile_counts():
     assert blank["f1"] != blank["f1"]
 
 
-def test_binning_report_preserves_rank_scorer_and_summary(tmp_path, monkeypatch):
+@pytest.mark.parametrize('fail_view', [False, True])
+def test_binning_report_preserves_rank_scorer_and_summary(tmp_path, monkeypatch, caplog, fail_view):
     import json
     from samovar.scores import report_rank_fragments
     from samovar.repeats import _score_rows
@@ -404,7 +405,16 @@ def test_binning_report_preserves_rank_scorer_and_summary(tmp_path, monkeypatch)
                           "taxID_k2_0": [562, 562, 4932, 0, 2]})
     plots = tmp_path / "initial_annotations_plots"
     plots.mkdir()
+    if fail_view:
+        def unavailable(*args):
+            raise RuntimeError('unavailable backend')
+
+        monkeypatch.setattr('samovar.score_views.render_scores', unavailable)
     report_rank_fragments(frame, plots, rank="genus")
+    if fail_view:
+        assert 'unavailable backend' in caplog.text
+    else:
+        assert (plots / 'views/altair/binning_scores-1.html').is_file()
     row = pd.read_csv(plots / "binning_scores.csv").iloc[0]
     assert row["schema"] == "kraken2-rank-v1"
     assert (row.tp, row.fp, row.fn, row.vp) == (2, 1, 1, 1)

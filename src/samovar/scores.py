@@ -1297,7 +1297,7 @@ def write_rank_scores(path, rows) -> None:
         writer.writerows(rows)
 
 
-def report_rank_fragments(frame, output_dir, *, rank="genus", paired_samples=()):
+def report_rank_fragments(frame, output_dir, *, rank="genus", paired_samples=(), style="altair"):
     """Publish the existing rank scorer once for the annotation stage."""
     import hashlib
     import json
@@ -1322,13 +1322,17 @@ def report_rank_fragments(frame, output_dir, *, rank="genus", paired_samples=())
                 row["unit"] = "fragment"
         rows.extend(results)
     if not rows:
-        return
+        return False
     output = Path(output_dir)
+    from samovar.score_views import publish_view
+
     write_rank_scores(output / "binning_scores.csv", rows)
     payload = {"id": "binning_scores", "section_name": "Taxonomic binning",
                "description": "Rank-aware read/fragment scores; unknown truth is unscorable.",
                "plot_type": "table", "data": {str(i): row for i, row in enumerate(rows)}}
     (output / "binning_scores_mqc.json").write_text(json.dumps(payload, indent=2) + "\n")
+    publish_view(output, style, 'binning_scores')
+    return True
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

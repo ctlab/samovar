@@ -439,3 +439,216 @@ def test_fitted_predictions_remove_stale_consensus_reports(tmp_path, monkeypatch
                              output_dir=str(tmp_path), metrics=['accuracy'])
     assert result['scores'].set_index('annotator').loc['SAMOVAR', 'accuracy'] == 1
     assert all(not (tmp_path / name).exists() for name in names)
+
+
+def test_score_views_keep_identities_and_missing_values(tmp_path):
+    from samovar.score_views import _matrix
+    from samovar.viz_annotation import normalize_viz_config
+
+    assert normalize_viz_config()['style'] == 'altair'
+    assert not normalize_viz_config({'style': 'opal'})['opal']
+    path = tmp_path / 'profile_quality_scores.csv'
+    path.write_text('annotator,sample,ground_truth,truth_source,schema,f1,r2,reason\n'
+                    'A,01,requested,model,profile-v2,0,-3,\n'
+                    'A,1,observed,reads,profile-v2,,,no truth\n'
+                    'B,NA,observed,reads,profile-v2,1,1,\n')
+    matrix = _matrix(path, 'profile_quality_scores')
+    assert list(matrix.columns) == ['f1', 'r2']
+    assert matrix.iloc[0].tolist() == [0, -3] and matrix.iloc[1].isna().all()
+    assert 'sample=01' in matrix.index[0] and 'ground_truth=requested' in matrix.index[0]
+    assert 'sample=1' in matrix.index[1] and 'reason=no truth' in matrix.index[1]
+    assert 'annotator=B' in matrix.index[2] and 'sample=NA' in matrix.index[2]
+    path.write_text('annotator,f1\nlegacy,0.75\n')
+    legacy = _matrix(path, 'quality_scores')
+    assert list(legacy.columns) == ['legacy_closed_set_f1_accuracy']
+    assert 'legacy-read-quality' in legacy.index[0]
+
+
+@pytest.mark.parametrize('style', ['altair', 'opal', 'cnsplots'])
+def test_render_saved_scores_does_not_rescore(tmp_path, style, monkeypatch):
+    from samovar.viz_annotation import score_main
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Rendering must not call a scorer')
+
+    monkeypatch.setattr('samovar.opal.run_opal', forbidden)
+    monkeypatch.setattr('samovar.profile_pipeline.score', forbidden)
+    monkeypatch.setattr('samovar.viz_annotation.compare_annotations', forbidden)
+    plots = tmp_path / 'regenerated_annotations_plots'
+    plots.mkdir()
+    config = tmp_path / '.log/configs/config_scoring.yaml'
+    config.parent.mkdir(parents=True)
+    config.write_text(f'viz: {{style: {style}, opal: true}}\n')
+    tables = {
+        'quality_scores': 'annotator,schema,accuracy\nA</script>,read-quality-v2,0.2\n',
+        'profile_quality_scores': 'annotator,schema,sample,f1,reason\nA,profile-v2,01,,no truth\n',
+        'binning_scores': 'tool,schema,truth_source,sample,ppv\nB,kraken2-rank-v1,reads,01,1\n',
+    }
+    for family, text in tables.items():
+        (plots / f'{family}.csv').write_text(text)
+    assert score_main(['render', '--output-dir', str(tmp_path), '--stage', 'regenerated']) == 0
+    for family, text in tables.items():
+        assert (plots / f'{family}.csv').read_text() == text
+        path, = (plots / 'views' / style).glob(f'{family}-1.*')
+        if style == 'cnsplots':
+            assert path.read_bytes().startswith(b'\x89PNG')
+        else:
+            html = path.read_text()
+            assert 'regenerated' in html and family in html
+            assert ('"rect"' if style == 'opal' else '"circle"') in html
+            if family == 'quality_scores':
+                assert 'A</script>' not in html and r'A\u003c/script>' in html
+            if family == 'profile_quality_scores':
+                assert 'no truth' in html and 'sample=01' in html
+
+
+def test_empty_scores_remove_only_stale_pages_and_preserve_methods(tmp_path):
+    from samovar.score_views import _matrix, render_scores
+
+    profile = tmp_path / 'profile_quality_scores.csv'
+    profile.write_text('stage,annotator,sample,method,ground_truth,schema,f1\n'
+                       'initial,A,01,TBML,reads,profile-v2,0.4\n'
+                       'initial,A,01,TPML,reads,profile-v2,0.6\n')
+    values = _matrix(profile, 'profile_quality_scores')
+    for i, method in enumerate(['TBML', 'TPML']):
+        assert f'method={method}' in values.index[i] and 'stage=initial' in values.index[i]
+    assert values.f1.tolist() == [0.4, 0.6]
+    page, = render_scores(tmp_path, 'altair')
+    profile.write_text('\n')
+    (tmp_path / 'binning_scores.csv').write_text('tool,schema,ppv\nB,kraken2-rank-v1,1\n')
+    other, = render_scores(tmp_path, 'altair')
+    assert not page.exists() and other.name == 'binning_scores-1.html'
+    assert other.is_file()
+
+
+def test_repeated_render_invalidates_stale_pages_only(tmp_path, monkeypatch):
+    from samovar.score_views import publish_view, render_scores
+    from samovar.viz_annotation import score_main
+
+    (tmp_path / 'quality_scores.csv').write_text('annotator,schema,accuracy\nA,read-quality-v2,1\n')
+    (tmp_path / 'binning_scores.csv').write_text('tool,schema,ppv\nB,kraken2-rank-v1,1\n')
+    quality, binning = render_scores(tmp_path, 'altair')
+    other = render_scores(tmp_path, 'opal')
+
+    def fail(*args):
+        raise RuntimeError('unavailable')
+
+    monkeypatch.setattr('samovar.score_views._interactive', fail)
+    publish_view(tmp_path, 'altair', 'quality_scores')
+    assert not quality.exists() and binning.is_file()
+    assert score_main(['annotators', '--annotation-dir', str(tmp_path / 'empty'),
+                       '--output-dir', str(tmp_path)]) == 0
+    assert not binning.exists() and all(path.is_file() for path in other)
+    assert render_scores(tmp_path, 'altair') == []
+    assert (tmp_path / 'quality_scores.csv').is_file()
+    assert (tmp_path / 'binning_scores.csv').is_file()
+
+
+def test_empty_profile_run_keeps_history_without_rendering_it(tmp_path):
+    from samovar.profile_pipeline import score
+    from samovar.score_views import publish_view, render_scores
+
+    plots = tmp_path / 'initial_annotations_plots'
+    plots.mkdir()
+    source = plots / 'profile_quality_scores.csv'
+    source.write_text('annotator,sample,schema,f1\nA,01,profile-v2,1\n')
+    assert not score(tmp_path, 'initial', {})
+    assert source.is_file() and render_scores(plots, 'opal') == []
+    source.write_text('annotator,sample,schema,f1\nB,02,profile-v2,0.5\n')
+    publish_view(plots, 'opal', 'profile_quality_scores')
+    assert 'sample=02' in (plots / 'views/opal/profile_quality_scores-1.html').read_text()
+
+
+def test_view_cleanup_error_does_not_block_new_scores(tmp_path, caplog):
+    from samovar.viz_annotation import score_main
+
+    inputs = tmp_path / 'initial_annotations'
+    inputs.mkdir()
+    (inputs / 'combined_annotation_table.csv').write_text('seq,true,taxID_dummy_0,sample\nx,9606,9606,1\n')
+    plots = tmp_path / 'initial_annotations_plots'
+    (plots / 'views/altair/quality_scores-1.html').mkdir(parents=True)  # unlink will fail
+    assert score_main(['annotators', '--annotation-dir', str(inputs), '--output-dir', str(plots),
+                       '--rank', 'none', '--threads', '1']) == 0
+    assert 'Could not render quality_scores' in caplog.text
+    assert (plots / 'quality_scores.csv').is_file()
+
+
+def test_failed_stale_marker_is_not_a_successful_skip(tmp_path):
+    from samovar.score_views import render_scores
+    from samovar.viz_annotation import score_main
+
+    (tmp_path / 'quality_scores.csv').write_text('annotator,schema,accuracy\nA,read-quality-v2,1\n')
+    (tmp_path / 'binning_scores.csv').write_text('tool,schema,ppv\nB,kraken2-rank-v1,1\n')
+    pages = render_scores(tmp_path, 'altair')
+    (tmp_path / 'quality_scores.csv.stale').mkdir()
+    with pytest.raises(IsADirectoryError, match='quality_scores.csv.stale'):
+        score_main(['annotators', '--annotation-dir', str(tmp_path / 'missing'),
+                    '--output-dir', str(tmp_path)])
+    assert len(pages) == 2 and not any(page.exists() for page in pages)
+    assert (tmp_path / 'binning_scores.csv.stale').is_file()
+    assert render_scores(tmp_path, 'altair') == []
+
+
+def test_fresh_scores_do_not_require_writable_stale_marker(tmp_path):
+    from samovar.viz_annotation import score_main
+
+    inputs = tmp_path / 'initial_annotations'
+    inputs.mkdir()
+    (inputs / 'combined_annotation_table.csv').write_text('seq,true,taxID_dummy_0,sample\nx,9606,9606,1\n')
+    plots = tmp_path / 'initial_annotations_plots'
+    plots.mkdir()
+    source = plots / 'quality_scores.csv'
+    source.write_text('annotator,schema,accuracy\nold,read-quality-v2,0\n')
+    (plots / 'quality_scores.csv.stale').mkdir()
+    assert score_main(['annotators', '--annotation-dir', str(inputs), '--output-dir', str(plots),
+                       '--rank', 'none', '--threads', '1']) == 0
+    scores = pd.read_csv(source).set_index('annotator')
+    assert 'old' not in scores.index and scores.loc['dummy', 'accuracy'] == 1
+    assert (plots / 'views/altair/quality_scores-1.html').is_file()
+
+
+def test_legacy_profiles_only_invalidates_old_read_scores(tmp_path, monkeypatch):
+    from samovar.viz_annotation import legacy_compare_main
+    from samovar.score_views import render_scores
+
+    inputs = tmp_path / 'initial_annotations'
+    inputs.mkdir()
+    plots = tmp_path / 'initial_annotations_plots'
+    plots.mkdir()
+    (plots / 'quality_scores.csv').write_text('annotator,schema,accuracy\nA,read-quality-v2,1\n')
+    (plots / 'binning_scores.csv').write_text('tool,schema,ppv\nB,kraken2-rank-v1,1\n')
+    (plots / 'profile_quality_scores.csv').write_text('annotator,sample,schema,f1\nA,01,profile-v2,1\n')
+    from samovar.repeats import _score_rows
+    from samovar.stage_report import bundle_multiqc
+
+    def groups():
+        rows = []
+        _score_rows(rows, tmp_path, 'initial', '0001', 42)
+        return {row['_group'] for row in rows}
+
+    f1 = plots / 'F1_old.illumina_mqc.json'
+    f1.write_text(json.dumps({'plot_type': 'heatmap', 'section_name': 'F1 heatmap — old',
+                              'data': [[1]], 'xcats': ['562'], 'ycats': ['562']}))
+    assert list(bundle_multiqc(tmp_path).glob('*F1_old.illumina_mqc.json'))
+    assert groups() == {'read', 'profile', 'binning'}
+    assert list(bundle_multiqc(tmp_path).glob('*binning_scores_mqc.json'))
+    assert len(render_scores(plots, 'altair')) == 3
+    monkeypatch.setattr('samovar.profile_pipeline.score', lambda *args: True)
+    assert legacy_compare_main(['--annotation-dir', str(inputs), '--output-dir', str(plots)]) == 0
+    # Changing timestamps is not a publication, even on a coarse filesystem.
+    import os
+    for source in plots.glob('*.csv'):
+        os.utime(source, (1, 1))
+    assert [p.name for p in render_scores(plots, 'altair')] == ['profile_quality_scores-1.html']
+    assert len(list(plots.glob('*.csv'))) == 3
+    assert groups() == {'profile'}
+    staged = bundle_multiqc(tmp_path)
+    assert list(staged.glob('*profile_quality_scores_mqc.json'))
+    assert not list(staged.glob('*binning_scores_mqc.json'))
+    assert all('profile_quality_scores' in p.name for p in staged.glob('*quality_scores_mqc.json'))
+    assert not list(staged.glob('*F1_old.illumina_mqc.json'))
+    (inputs / 'combined_annotation_table.csv').write_text('seq,true,taxID_dummy_0,sample\nx,9606,9606,1\n')
+    assert legacy_compare_main(['--annotation-dir', str(inputs), '--output-dir', str(plots),
+                                '--rank', 'none', '--threads', '1']) == 0
+    assert 'read' in groups() and not f1.exists()
+    assert not list(bundle_multiqc(tmp_path).glob('*F1_old.illumina_mqc.json'))

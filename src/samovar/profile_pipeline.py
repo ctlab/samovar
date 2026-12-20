@@ -366,6 +366,10 @@ def score(root, stage, config):
             metas[name] = native_meta[name]
     gts = ground_truths(root, stage, config)
     if not tables or (not gts and not (native or config.get("profile_truth"))):
+        from samovar.score_views import invalidate_scores
+
+        invalidate_scores(root / f'{stage}_annotations_plots', config.get('viz', {}).get('style', 'altair'),
+                    'profile_quality_scores')
         return False
     from samovar.scores import profile_scores
     from samovar.stage_report import annotator_display_name, read_annotator_labels, run_config_near
@@ -432,6 +436,8 @@ def score(root, stage, config):
     dest = root / f"{stage}_annotations_plots"
     dest.mkdir(parents=True, exist_ok=True)
     result = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+    from samovar.score_views import publish_view
+
     result.to_csv(dest / "profile_quality_scores.csv", index=False)
     if "f1" in result.columns:
         from samovar.scores import save_scores_barplot
@@ -458,6 +464,7 @@ def score(root, stage, config):
     content = dict(id=f"{stage}_profile_scores", section_name="Taxonomic profiles",
                    description="Sample-level metrics; no per-read assignments inferred.", plot_type="table", data=data)
     (dest / "profile_quality_scores_mqc.json").write_text(json.dumps(content, indent=2, allow_nan=False) + "\n")
+    publish_view(dest, config.get('viz', {}).get('style', 'altair'), 'profile_quality_scores')
     opal_gt = next(((truth, tm) for _name, truth, tm in gts if tm.get("kind") == "abundance"), None)
     if config.get("viz", {}).get("opal") and opal_gt is not None:
         from samovar.cami_profile import write_cami_profile

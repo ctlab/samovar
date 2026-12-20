@@ -612,10 +612,12 @@ def _adapt_versioned_row(rec: Dict[str, Any], family: str) -> Dict[str, Any]:
 
 
 def _score_rows(rows: List[dict], child: Path, phase: str, repeat_id: str, seed: Any) -> None:
+    from samovar.stage_report import current_score_table
+
     plots = child / f"{phase}_annotations_plots"
     for name in ("profile_quality_scores.csv", "quality_scores.csv", "binning_scores.csv"):
         path = plots / name
-        if not path.is_file():
+        if not current_score_table(path):
             continue
         with path.open(encoding="utf-8", newline="") as handle:
             for rec in csv.DictReader(handle):

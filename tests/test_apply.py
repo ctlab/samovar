@@ -520,3 +520,112 @@ def test_profile_only_apply_uses_saved_model_without_initial_truth(tmp_path, mon
     assert not (out / 'initial_annotations' / 'combined_annotation_table.csv').exists()
     assert model.read_bytes() == original == (out / 'reprofiled_profiles' / model.name).read_bytes()
     assert yaml.safe_load((out / '.log/configs/config_scoring.yaml').read_text())['profile_truth'] is None
+
+
+@pytest.mark.parametrize('deny', [None, 'F1_old_mqc.json', 'quality_scores.csv'])
+def test_apply_empty_scores_do_not_restore_previous_report(tmp_path, monkeypatch, deny):
+    from samovar.apply import _viz_and_score
+    from samovar.repeats import _score_rows
+    from samovar.score_views import render_scores
+    from samovar.stage_report import bundle_multiqc
+
+    inputs = tmp_path / 'initial_annotations'
+    inputs.mkdir()
+    plots = tmp_path / 'initial_annotations_plots'
+    plots.mkdir()
+    csv = plots / 'quality_scores.csv'
+    csv.write_text('annotator,schema,accuracy\nold,read-quality-v2,0\n')
+    marker = csv.with_suffix('.csv.stale')
+    f1 = plots / 'F1_old_mqc.json'
+    f1.write_text('{"plot_type":"heatmap","section_name":"F1 heatmap","data":[[1]],'
+                  '"xcats":["562"],"ycats":["562"]}')
+
+    def score():
+        _viz_and_score(tmp_path, inputs, plots, {}, 'viz_initial')
+
+    def visible():
+        rows = []
+        _score_rows(rows, tmp_path, 'initial', '0001', 42)
+        staged = bundle_multiqc(tmp_path)
+        return (bool(render_scores(plots, 'altair')), bool(rows),
+                any(staged.glob('*quality_scores_mqc.json')), any(staged.glob('*F1_old_mqc.json')))
+
+    assert visible() == (True, True, True, True)
+    score()
+    assert marker.is_file() and csv.is_file()
+    assert visible() == (False, False, False, False)
+    marker.unlink()
+    marker.mkdir()
+    with pytest.raises(IsADirectoryError):
+        score()
+    assert visible() == (False, False, False, False)
+    (inputs / 'combined_annotation_table.csv').write_text('seq,true,taxID_dummy_0,sample\nx,9606,9606,1\n')
+    score()
+    assert visible() == (True, True, True, False)
+    assert not marker.exists() and 'old' not in csv.read_text()
+
+    csv.unlink()
+    (inputs / 'combined_annotation_table.csv').unlink()
+    f1.write_text('{"plot_type":"heatmap","section_name":"F1 heatmap","data":[[1]],'
+                  '"xcats":["562"],"ycats":["562"]}')
+    assert visible() == (False, False, False, True)
+    score()
+    assert visible() == (False, False, False, False)
+    marker.unlink()
+    csv.write_text('annotator,schema,accuracy\nold,read-quality-v2,0\n')
+    assert visible() == (True, True, True, True)
+    write = Path.write_text
+
+    def fail_marker(path, *args, **kwargs):
+        if path == marker:
+            raise PermissionError('marker denied')
+        return write(path, *args, **kwargs)
+
+    rename = Path.rename
+
+    def selective_rename(path, *args, **kwargs):
+        if path.name == deny:
+            raise PermissionError('archive denied')
+        return rename(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'rename', selective_rename)
+    monkeypatch.setattr(Path, 'write_text', fail_marker)
+    with pytest.raises(PermissionError, match='marker denied'):
+        score()
+    assert visible() == (False, False, False, False)
+    for asset in (f1, csv):
+        assert asset.exists() == (asset.name == deny)
+        assert bool(list(plots.glob('.stale-*/' + asset.name))) == (asset.name != deny)
+    (inputs / 'combined_annotation_table.csv').write_text('seq,true,taxID_dummy_0,sample\nx,9606,9606,1\n')
+    score()
+    assert visible() == (True, True, True, False)
+
+
+def test_unwritable_read_markers_do_not_block_binning_invalidation(tmp_path, monkeypatch):
+    from samovar.score_views import invalidate_scores
+    from samovar.stage_report import current_score_table
+
+    f1 = tmp_path / 'F1_old_mqc.json'
+    reads = tmp_path / 'quality_scores.csv'
+    bins = tmp_path / 'binning_scores.csv'
+    for asset in (f1, reads, bins):
+        asset.write_text('old')
+
+    def deny(path_method, blocked):
+        original = getattr(Path, path_method)
+
+        def restricted(path, *args, **kwargs):
+            if path == blocked:
+                raise PermissionError(str(path))
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, path_method, restricted)
+
+    deny('write_text', reads.with_suffix('.csv.stale'))
+    deny('touch', reads.with_suffix('.csv.failed'))
+    deny('rename', f1)
+    with pytest.raises(OSError, match='Could not isolate stale score files: .*F1_old_mqc.json'):
+        invalidate_scores(tmp_path, 'altair', 'quality_scores', 'binning_scores')
+    assert f1.read_text() == 'old'
+    assert not reads.exists() and list(tmp_path.glob('.stale-*/quality_scores.csv'))
+    assert bins.is_file() and not current_score_table(bins)
