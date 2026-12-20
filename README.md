@@ -209,6 +209,41 @@ All reported alignments can require substantial temporary disk space.
 See the [Bowtie 2 manual](https://bowtie-bio.sourceforge.net/bowtie2/manual.shtml)
 and [BLAST+ command-line options](https://www.ncbi.nlm.nih.gov/books/NBK279684/).
 
+### Experimental reverse annotation with Kraken 2 and Bracken
+
+For fixed-length single-end FASTQ, import the optional executable from this
+checkout. Configure Kraken 2 and Bracken's est_abundance.py in SAMOVAR.
+Use a single Kraken 2 index retaining seqid2taxid.map, taxonomy/nodes.dmp
+and database<L>mers.kmer_distrib from that build for the exact read length L.
+All reference taxIDs must be species. Strain aggregation and paired calls
+require different likelihoods. Keep these files together and verify build
+provenance before use. Matching IDs alone cannot detect a stale distribution.
+
+```bash
+samovar tools import -n kbmap -t annotator --exec-path "$PWD/src/annotators/kraken_bracken.sh" --db-path "$DB" --pytest
+samovar prepare --input_dir reads --output_dir run --endpoint combine_initial --kbmap-test "kbmap $DB"
+samovar exec --output_dir run
+```
+
+The standard custom TSV contains seq, taxID_kraken and taxID_bracken. CAT
+prefixes each call with its tool instance. The two calls share evidence.
+Do not count them as independent votes. For each nonzero observed Kraken
+label y and species s, the plug-in weight is Bracken new_est_reads(s)
+times the fraction of indexed windows from s assigned to y. The optional
+--minimum sets the Bracken support threshold (1 in this adapter).
+Return the unique species of greatest positive weight, or 0 for ties,
+unclassified reads, absent mappings and zero support. For example, two
+species with estimates 30 and 10 and fractions 1/4 and 1/2 yield normalized
+weights 0.6 and 0.4. Every occurrence of y in this sample gets the same call.
+
+Alongside the raw custom output the adapter writes .kraken.tsv, .kraken.report,
+.bracken.tsv and .posterior.tsv. The last file gives the mapping and normalized
+winning weight, blank on abstention. This sample-dependent quantity is
+uncalibrated and stays outside native confidence columns. The abundance
+estimate includes the query reads. Evaluate against raw Kraken and an
+abundance-only rule with source labels hidden during prediction.
+See [Bracken's estimator](https://github.com/jenniferlu717/Bracken/blob/master/src/est_abundance.py).
+
 ### Per-output confidence
 
 An annotator supplies its own score in the TSV next to each named output.

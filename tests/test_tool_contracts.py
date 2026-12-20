@@ -164,7 +164,13 @@ def test_annotator_contract(request, tmp_path, tiny_fastq):
                 native = KMCPAnnotator(dict(run_name="clf", type="kmcp", cmd=str(path), db_path=str(db), threads=1, extra=shlex.join(flags)), {})
                 subprocess.run(["bash", "-e", "-c", native.get_snakemake_shell_cmd(str(r1), str(r2), [str(out)])], check=True)
             else:
-                subprocess.check_call([str(path), "-i", str(r1), "-I", str(r2), "-d", str(db), "-o", str(out), "-t", "1", *flags])
+                mates = ["-I", str(r2)]
+                if path.name.lower() == "kraken_bracken.sh":
+                    lengths = [x.name[8:-len("mers.kmer_distrib")] for x in Path(db).glob("database*mers.kmer_distrib")]
+                    length = min(int(n) for n in lengths if n.isdigit() and int(n) > 0)
+                    r1.write_text("@r0\n" + "A" * length + "\n+\n" + "I" * length + "\n")
+                    mates = []
+                subprocess.check_call([str(path), "-i", str(r1), *mates, "-d", str(db), "-o", str(out), "-t", "1", *flags])
             from samovar.annotators_wrapper import CustomAnnotator
             inst = CustomAnnotator({"run_name": "clf", "type": "clf", "cmd": str(path), "db_path": str(db), "threads": 1}, {}, "clf")
             frame = inst.parse_output(str(out))
