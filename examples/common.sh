@@ -103,7 +103,7 @@ samovar_harvest_example() {
     for label in scores F1 roc; do
       source=""
       case "$label" in
-        scores) candidates=("$plots/scores.png" "$plots/opal_scores.png") ;;
+        scores) candidates=("$plots/views/cnsplots/quality_scores-1.png" "$plots/scores.png" "$plots/opal_scores.png") ;;
         F1) candidates=("$plots/F1.png" "$plots"/F1_*.png) ;;
         roc) candidates=("$plots/roc_comparison.png") ;;
       esac

@@ -41,9 +41,9 @@ def normalize_viz_config(settings=None) -> dict:
     """Validate the shared prepare/workflow visualization settings."""
     from samovar.scores import LEGACY_CLOSED_SET_F1, SCORE_COLUMNS, _PURITY_COLUMNS, _RATE_COLUMNS
 
-    from samovar.score_views import STYLES
+    from samovar.score_views import selected_styles
 
-    out = dict(full=False, opal=False, metrics_sample=0, metrics=None, style='altair')
+    out = dict(full=False, opal=False, metrics_sample=0, metrics=None, style=None)
     if settings is not None:
         if not isinstance(settings, dict):
             raise ValueError("viz must be a mapping")
@@ -51,8 +51,9 @@ def normalize_viz_config(settings=None) -> dict:
         if unknown:
             raise ValueError(f"Unknown viz setting(s): {', '.join(sorted(unknown))}")
         out.update(settings)
-    if out['style'] not in STYLES:
-        raise ValueError(f"viz.style must be one of {', '.join(STYLES)}")
+    if out['style'] is not None:
+        styles = selected_styles(out['style'])
+        out['style'] = styles[0] if len(styles) == 1 else styles
     for key in ("full", "opal"):
         if not isinstance(out[key], bool):
             raise ValueError(f"viz.{key} must be true or false")
@@ -92,27 +93,10 @@ def _use_agg_backend() -> None:
 
 
 def require_viz_backend() -> str:
-    """Return ``cnsplots`` (preferred) or ``altair``.
+    """Return the first available rendering backend."""
+    from samovar.score_views import selected_styles
 
-    Pipeline plots need at least one of these. ``./install.sh`` installs both
-    via pyproject; a compute node without either must fail rather than skip.
-    """
-    try:
-        import cnsplots  # noqa: F401
-
-        return "cnsplots"
-    except ImportError:
-        pass
-    try:
-        import altair  # noqa: F401
-
-        return "altair"
-    except ImportError:
-        pass
-    raise RuntimeError(
-        "Visualization requires cnsplots (preferred) or altair. "
-        "Reinstall with ./install.sh or: pip install 'cnsplots>=0.6.0' altair"
-    )
+    return selected_styles()[0]
 
 
 def _setup_cns():
@@ -661,9 +645,13 @@ def viz_annotation(
     seed: int = 42,
     threads: Optional[int] = None,
     consensus=None,
-    style: str = 'altair',
+    style=None,
+    defer=False,
 ) -> dict:
     """Mirror ``viz_annotation()`` in R: F1 / R2 / CV / confidence / scores plots."""
+    from samovar.score_views import selected_styles
+
+    styles = selected_styles(style) if style is not None else []
     results: dict = {}
     if data is None or data.empty:
         return results
@@ -774,8 +762,6 @@ def viz_annotation(
     if types & {"scores", "score", "purity"}:
         from samovar.scores import (
             purity_by_taxon,
-            save_scores_altair,
-            save_scores_barplot,
             score_annotators,
         )
 
@@ -790,17 +776,11 @@ def viz_annotation(
             scores_table.to_csv(out_dir / "quality_scores.csv", index=False)
             # Full scoring will publish new F1 assets below. Never attach
             # a previous tool or read type to this new table.
-            for asset in out_dir.glob('F1_*_mqc.json'):
-                if asset.is_file():
-                    asset.unlink()
-            caption_rank = f" ({rank_used})" if rank_used else ""
-            save_scores_barplot(
-                scores_table,
-                out_dir / "scores.png",
-                title=f"Annotation quality{caption_rank}",
-            )
-            save_scores_altair(scores_table, out_dir / "scores.html")
-            publish_view(out_dir, style, 'quality_scores')
+            for pattern in ('F1_*_mqc.json', 'spearman_correlation*_mqc.json'):
+                for asset in out_dir.glob(pattern):
+                    if asset.is_file():
+                        asset.unlink()
+            publish_view(out_dir, style, 'quality_scores', defer=True)
             if truth_frame is not None and metrics is not None and set(metrics) & {"accuracy_purity", "f1_purity"}:
                 taxon_frames = []
                 ensemble_col = next((c for c in annotators
@@ -873,13 +853,14 @@ def viz_annotation(
             matrix = _trim_matrix(_pivot_matrix(counts, "true", "pred", true_levels, pred_levels))
             gglist[name] = {"f1": f1, "metrics": std, "matrix": matrix}
             if out_dir:
-                png = out_dir / f"F1_{name}.png"
-                _save_heatmap_png(matrix, png, name, taxid_xlab, taxid_ylab, caption, name_map, italic)
-                _save_altair(
-                    _altair_heatmap(matrix, name, taxid_xlab, taxid_ylab),
-                    out_dir / f"F1_{name}.html",
-                    n_cells=int(matrix.size),
-                )
+                from samovar.score_views import export_panel
+
+                if 'cnsplots' in styles:
+                    export_panel(out_dir / f'F1_{name}.png', lambda path: _save_heatmap_png(
+                        matrix, path, name, taxid_xlab, taxid_ylab, caption, name_map, italic))
+                if ('altair' in styles or 'opal' in styles) and matrix.size <= 2500:
+                    export_panel(out_dir / f'F1_{name}.html', lambda path: _save_altair(
+                        _altair_heatmap(matrix, name, taxid_xlab, taxid_ylab), path))
                 from samovar.stage_report import write_heatmap_mqc
 
                 write_heatmap_mqc(
@@ -933,7 +914,7 @@ def viz_annotation(
 
         if out_dir:
             matrix = plot_spearman_annotation_correlation(
-                work, out_dir, importance_dir=out_dir, full_table=spearman_full, threads=threads
+                work, out_dir, importance_dir=out_dir, full_table=spearman_full, threads=threads, style=styles
             )
         else:
             from samovar.annotation_correlation import spearman_annotation_correlation
@@ -950,6 +931,7 @@ def viz_annotation(
                         sub,
                         out_dir,
                         read_type=rt,
+                        style=styles,
                         importance_dir=out_dir,
                         full_table=spearman_full,
                         threads=threads,
@@ -971,7 +953,22 @@ def viz_annotation(
                 _save_confidence_png(tmp, out_dir / f"confidence_{match}.png", f"{match} confidence")
         results["confidence"] = gglist
 
+    if style is None and out_dir and results and not defer:
+        _render_default(out_dir)
     return results
+
+
+def _render_default(plots):
+    from samovar.score_views import redraw_stage, _render_errors
+
+    try:
+        redraw_stage(plots, None)
+    except Exception as exc:
+        errors = _render_errors.get()
+        if errors is not None:
+            errors.append(str(exc))
+        else:
+            print(f'Incomplete stage export: {exc}', file=sys.stderr)
 
 
 def compare_annotations(
@@ -989,7 +986,7 @@ def compare_annotations(
     seed: int = 42,
     threads: Optional[int] = None,
     consensus=None,
-    style: str = 'altair',
+    style=None,
     published=None,
 ) -> pd.DataFrame:
     """CLI analog of ``workflow/compare_annotations.R``."""
@@ -1012,7 +1009,6 @@ def compare_annotations(
         if csv_file:
             write_annotation_csv(data, csv_file)
         return data
-    require_viz_backend()
     tax_cols = [c for c in data.columns if is_tax_column(c)]
     if not tax_cols:
         print(
@@ -1041,6 +1037,7 @@ def compare_annotations(
         threads=threads,
         consensus=consensus,
         style=style,
+        defer=published is not None,
     )
     if published is not None and output_dir and 'scores' in result and not result['scores'].empty:
         published.add('quality_scores')
@@ -1059,6 +1056,7 @@ def _viz_from_args(args):
             config = yaml.safe_load(handle) or {}
     settings = normalize_viz_config(config.get("viz"))
     for key, value in (
+        ("style", args.viz_style),
         ("full", args.full),
         ("opal", args.opal),
         ("metrics_sample", args.viz_metrics_sample),
@@ -1101,7 +1099,7 @@ def _run_annotator_compare(args, config, viz) -> set:
         reads = _read_folder(root, "regenerated" if phase == "regenerated" else "initial")
         paired = {sample for sample in list_fastq_samples(reads) if find_fastq_mate(reads, sample, "R2")}
         if report_rank_fragments(data, args.output_dir, rank=args.rank or "genus",
-                                 paired_samples=paired, style=viz["style"]):
+                                 paired_samples=paired, style=viz["style"], defer=True):
             published.add('binning_scores')
     return published
 
@@ -1119,6 +1117,7 @@ def _add_annotator_score_flags(parser) -> None:
     parser.add_argument("--threads", "--cores", type=int, default=None,
                         help="Native Spearman threads; scalar metrics use vectorized counts")
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--viz-style", nargs="+", action="extend", help="Select score styles: altair opal cnsplots")
     parser.add_argument("--viz-metrics", action="append", default=None,
                         help="Comma-separated score column names; all or none")
     parser.add_argument(
@@ -1135,7 +1134,7 @@ def _add_annotator_score_flags(parser) -> None:
                         help="Spearman on the concatenated per-read table")
 
 
-def score_annotators_main(argv=None) -> int:
+def score_annotators_main(argv=None, *, pipeline=False) -> int:
     """Score per-read annotators. A missing or empty directory is not a failure."""
     import argparse
 
@@ -1159,19 +1158,21 @@ def score_annotators_main(argv=None) -> int:
         )
     else:
         published = _run_annotator_compare(args, config, viz)
-    return _finish_annotator_scores(args.output_dir, viz, published)
+    return _finish_annotator_scores(args.output_dir, viz, published, defer=pipeline)
 
 
-def _finish_annotator_scores(output_dir, viz, published):
+def _finish_annotator_scores(output_dir, viz, published, *, defer=False):
     if output_dir:
         from samovar.score_views import invalidate_scores
 
         missing = [name for name in ('quality_scores', 'binning_scores') if name not in published]
         invalidate_scores(output_dir, viz['style'], *missing)
+        if viz['style'] is None and published and not defer:
+            _render_default(Path(output_dir))
     return 0
 
 
-def score_profiles_main(argv=None) -> int:
+def score_profiles_main(argv=None, *, pipeline=False) -> int:
     """Score saved profiles. Each profile keeps its own rank. Nothing to score is success."""
     import argparse
 
@@ -1183,6 +1184,7 @@ def score_profiles_main(argv=None) -> int:
     parser.add_argument("--config", help="Stage YAML containing a viz mapping")
     parser.add_argument("--full", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--opal", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--viz-style", nargs="+", action="extend", help="Select score styles: altair opal cnsplots")
     parser.add_argument("--viz-metrics", action="append", default=None)
     parser.add_argument("--viz-metrics-sample", type=int, default=None)
     args = parser.parse_args(argv)
@@ -1190,7 +1192,11 @@ def score_profiles_main(argv=None) -> int:
         config, viz = _viz_from_args(args)
     except ValueError as exc:
         parser.error(str(exc))
-    score(Path(args.output_dir), args.stage, {**config, "viz": viz})
+    published = score(Path(args.output_dir), args.stage, {**config, "viz": viz})
+    # A published profile already finalizes the stage via publish_view. With
+    # no profiles, render the deferred read panels after stale profile cleanup.
+    if pipeline and not published and viz['style'] is None:
+        _render_default(Path(args.output_dir) / f'{args.stage}_annotations_plots')
     return 0
 
 
@@ -1200,15 +1206,17 @@ def score_main(argv=None) -> int:
 
     parser = argparse.ArgumentParser(prog="samovar score")
     sub = parser.add_subparsers(dest="group", required=True)
-    sub.add_parser("annotators", help="Per-read annotator scores", add_help=False)
-    sub.add_parser("profiles", help="Profile scores, including annotations converted to profiles", add_help=False)
+    annotators = sub.add_parser("annotators", help="Per-read annotator scores", add_help=False)
+    profiles = sub.add_parser("profiles", help="Profile scores, including annotations converted to profiles", add_help=False)
+    for command in (annotators, profiles):
+        command.add_argument('--pipeline-stage', action='store_true', help=argparse.SUPPRESS)
     sub.add_parser("correction", help="Compare raw and logistic-corrected profiles", add_help=False)
     from samovar.score_views import STYLES, render_scores
 
     render = sub.add_parser('render', help='Render saved score CSVs without running scorers')
     render.add_argument('--output-dir', '--output_dir', required=True)
     render.add_argument('--stage', choices=('initial', 'regenerated', 'reprofiled'), required=True)
-    render.add_argument('--style', choices=STYLES)
+    render.add_argument('--style', '--viz-style', nargs='+', action='extend', choices=STYLES)
     render.add_argument('--config', help='YAML containing viz.style; defaults to the saved scoring config')
     args, rest = parser.parse_known_args(argv)
     if args.group == 'render':
@@ -1224,7 +1232,7 @@ def score_main(argv=None) -> int:
                 raise ValueError('Scoring YAML must be a mapping')
             style = args.style or normalize_viz_config(saved.get('viz'))['style']
             paths = render_scores(root / f'{args.stage}_annotations_plots', style)
-        except (OSError, ValueError, yaml.YAMLError) as exc:
+        except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
             render.error(str(exc))
         if not paths:
             render.error(f'No saved scores for {args.stage} under {root}')
@@ -1234,9 +1242,20 @@ def score_main(argv=None) -> int:
     if args.group == "correction":
         from samovar.abundance_correctors import score_correction_main
         return score_correction_main(rest)
-    if args.group == "annotators":
-        return score_annotators_main(rest)
-    return score_profiles_main(rest)
+    from samovar.score_views import _render_errors
+
+    errors = []
+    token = _render_errors.set(errors)
+    try:
+        command = score_annotators_main if args.group == 'annotators' else score_profiles_main
+        status = command(rest, pipeline=args.pipeline_stage)
+    finally:
+        _render_errors.reset(token)
+    if errors:
+        print('Incomplete score views: ' + '; '.join(errors), file=sys.stderr)
+        if not args.pipeline_stage:
+            return 1
+    return status
 
 
 def legacy_compare_main(argv=None) -> int:

@@ -120,6 +120,7 @@ def test_viz_annotation_writes_png(tmp_path):
     results = viz_annotation(
         df,
         type=("f1", "cv", "scores"),
+        style="cnsplots",
         show_top=0,
         output_dir=str(out),
         plot=False,
@@ -135,15 +136,13 @@ def test_viz_annotation_writes_png(tmp_path):
     assert any(p.name.startswith("F1_") for p in pngs)
     assert not any(p.name.startswith("R2_") for p in pngs)
     assert any("spearman" in p.name for p in pngs)
-    assert (out / "scores.png").is_file()
+    assert (out / "views/cnsplots/quality_scores-1.png").is_file()
     assert (out / "quality_scores.csv").is_file()
     assert list(out.glob("F1_*_mqc.json"))
     assert not list(out.glob("R2_*_mqc.json"))
     assert list(out.glob("spearman_correlation_mqc.json"))
     assert not list(out.glob("CV_*_mqc.json"))
-    htmls = list(out.glob("F1_*.html"))
-    if htmls:
-        assert "vega" in htmls[0].read_text().lower() or "altair" in htmls[0].read_text().lower() or htmls[0].stat().st_size > 100
+    assert not list(out.rglob('*.html'))
 
     import matplotlib.image as mpimg
 
@@ -166,6 +165,7 @@ def test_viz_annotation_handles_unclassified_assembly(tmp_path):
     results = viz_annotation(
         df,
         type=("f1", "cv", "scores"),
+        style="cnsplots",
         show_top=0,
         output_dir=str(out),
         plot=False,
@@ -193,6 +193,7 @@ def test_viz_annotation_without_true_keeps_cv(tmp_path):
     results = viz_annotation(
         df,
         type=("f1", "cv", "scores"),
+        style="cnsplots",
         show_top=0,
         output_dir=str(out),
         plot=False,
@@ -226,6 +227,7 @@ def test_compare_annotations_skips_correlation_on_raw(tmp_path):
         annotation_dir=str(ann),
         output_dir=str(out),
         types=("f1", "cv", "scores"),
+        style="cnsplots",
         rank="none",
     )
     assert not list(out.glob("spearman_correlation_mqc.json"))
@@ -250,6 +252,7 @@ def test_compare_annotations_writes_correlation_on_regenerated(tmp_path):
         annotation_dir=str(ann),
         output_dir=str(out),
         types=("f1", "cv", "scores"),
+        style="cnsplots",
         rank="none",
     )
     payload = json.loads((out / "spearman_correlation_mqc.json").read_text())
@@ -345,6 +348,7 @@ def test_compare_annotations_cli_integrity(tmp_path):
         csv_file=str(csv),
         show_top=0,
         types=("f1", "cv", "scores"),
+        style="cnsplots",
         rank="none",
     )
     assert not data.empty
@@ -445,7 +449,8 @@ def test_score_views_keep_identities_and_missing_values(tmp_path):
     from samovar.score_views import _matrix
     from samovar.viz_annotation import normalize_viz_config
 
-    assert normalize_viz_config()['style'] == 'altair'
+    from samovar.score_views import selected_styles
+    assert selected_styles(normalize_viz_config()['style']) == ['altair']
     assert not normalize_viz_config({'style': 'opal'})['opal']
     path = tmp_path / 'profile_quality_scores.csv'
     path.write_text('annotator,sample,ground_truth,truth_source,schema,f1,r2,reason\n'
@@ -538,7 +543,7 @@ def test_repeated_render_invalidates_stale_pages_only(tmp_path, monkeypatch):
     assert not quality.exists() and binning.is_file()
     assert score_main(['annotators', '--annotation-dir', str(tmp_path / 'empty'),
                        '--output-dir', str(tmp_path)]) == 0
-    assert not binning.exists() and all(path.is_file() for path in other)
+    assert not binning.exists() and not any(path.exists() for path in other)
     assert render_scores(tmp_path, 'altair') == []
     assert (tmp_path / 'quality_scores.csv').is_file()
     assert (tmp_path / 'binning_scores.csv').is_file()
@@ -652,3 +657,369 @@ def test_legacy_profiles_only_invalidates_old_read_scores(tmp_path, monkeypatch)
                                 '--rank', 'none', '--threads', '1']) == 0
     assert 'read' in groups() and not f1.exists()
     assert not list(bundle_multiqc(tmp_path).glob('*F1_old.illumina_mqc.json'))
+
+
+def test_viz_style_fallback_and_reproduce(monkeypatch):
+    from samovar.score_views import selected_styles
+    from samovar.repro import _argv_from_args
+
+    assert selected_styles() == ['altair']
+    monkeypatch.setattr('importlib.util.find_spec', lambda key: object() if key == 'cnsplots' else None)
+    assert selected_styles() == ['cnsplots']
+    assert _argv_from_args('prepare', {'viz_style': ['opal', 'cnsplots']}) == [
+        '--viz-style', 'opal', '--viz-style', 'cnsplots']
+
+
+def test_multi_style_consumes_each_score_table_once(tmp_path, monkeypatch):
+    from samovar import score_views
+    from samovar.viz_annotation import score_main
+
+    plots = tmp_path / 'initial_annotations_plots'
+    plots.mkdir()
+    source = plots / 'quality_scores.csv'
+    source.write_text('annotator,schema,accuracy\nA,read-quality-v2,1\n')
+    reads, pages = [], []
+    original = score_views._matrix
+    interactive = score_views._interactive
+
+    def load(path, family):
+        reads.append(path)
+        return original(path, family)
+
+    def draw(matrix, title, path, opal):
+        pages.append(path.parent.name)
+        return interactive(matrix, title, path, opal)
+
+    monkeypatch.setattr(score_views, '_matrix', load)
+    monkeypatch.setattr(score_views, '_interactive', draw)
+    assert score_main(['render', '--output-dir', str(tmp_path), '--stage', 'initial',
+                       '--style', 'altair', 'opal', 'altair', 'cnsplots']) == 0
+    assert reads == [source] and pages == ['altair', 'opal']
+    assert {str(p.relative_to(plots)) for p in plots.rglob('*') if p.is_file()} == {
+        'quality_scores.csv', 'views/altair/quality_scores-1.html',
+        'views/opal/quality_scores-1.html', 'views/cnsplots/quality_scores-1.png'}
+
+
+def test_default_and_multi_style_full_score_once(tmp_path, monkeypatch):
+    from samovar import scores
+    from samovar.viz_annotation import score_main
+
+    folder = tmp_path / 'regenerated_annotations'
+    folder.mkdir()
+    (folder / 'combined_annotation_table.csv').write_text(
+        'seq,true,taxID_a_0,taxID_b_1,sample\nx,9606,9606,9606,1\ny,562,562,9606,1\n')
+    calls = []
+    original = scores.score_annotators
+
+    def once(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(scores, 'score_annotators', once)
+    for name, extra in [('single', []), ('double', ['--viz-style', 'altair', 'opal'])]:
+        out = tmp_path / name
+        assert score_main(['annotators', '--annotation-dir', str(folder), '--output-dir', str(out),
+                           '--rank', 'none', '--threads', '1', '--full', *extra]) == 0
+        assert not list(out.rglob('*.png')) and not (out / 'scores.html').exists()
+        assert {p.name for p in (out / 'views').iterdir()} == ({'altair', 'opal'} if extra else {'altair'})
+        assert (out / 'spearman_correlation.html').is_file() and list(out.glob('F1_*.html'))
+    assert len(calls) == 2
+    for filename in ('quality_scores.csv', 'binning_scores.csv', 'spearman_correlation.tsv'):
+        assert (tmp_path / 'single' / filename).read_bytes() == (tmp_path / 'double' / filename).read_bytes()
+
+
+def test_renderer_failure_falls_back_only_when_automatic(tmp_path, monkeypatch):
+    from samovar import score_views
+    from samovar.viz_annotation import score_main
+
+    folder = tmp_path / 'initial_annotations'
+    folder.mkdir()
+    (folder / 'combined_annotation_table.csv').write_text('seq,true,taxID_a_0,sample\nx,9606,9606,1\n')
+    out = tmp_path / 'initial_annotations_plots'
+    out.mkdir()
+    (out / 'scores.png').touch()
+    (out / 'F1_old.png').touch()
+    (out / 'spearman_correlation.html').touch()
+    (out / 'notes.html').touch()
+    interactive = score_views._interactive
+
+    def draw(matrix, title, path, opal):
+        if not opal:
+            raise ImportError('broken installation')
+        interactive(matrix, title, path, opal)
+
+    monkeypatch.setattr(score_views, '_interactive', draw)
+    args = ['annotators', '--annotation-dir', str(folder), '--output-dir', str(out),
+            '--rank', 'none', '--threads', '1']
+    assert score_main(args) == 0
+    assert (out / 'views/opal/quality_scores-1.html').is_file()
+    assert not list(out.glob('*.png')) and list(out.glob('*.html')) == [out / 'notes.html']
+    assert score_main(args + ['--viz-style', 'altair', 'cnsplots']) == 1
+    assert (out / 'views/cnsplots/quality_scores-1.png').is_file()
+    assert not list(out.rglob('quality_scores-*.html'))
+    assert (out / 'quality_scores.csv').is_file() and (out / 'binning_scores_mqc.json').is_file()
+
+
+def test_fallback_replaces_whole_stage_and_discards_partial_exports(tmp_path, monkeypatch):
+    from samovar import score_views as views
+    from samovar.viz_annotation import score_main
+
+    folder = tmp_path / 'initial_annotations'
+    folder.mkdir()
+    (folder / 'combined_annotation_table.csv').write_text('seq,true,taxID_a_0,sample\nx,9606,9606,1\n')
+    out = tmp_path / 'initial_annotations_plots'
+    original = views._interactive
+
+    def broken(matrix, title, path, opal):
+        original(matrix, title, path, opal)
+        if not opal and 'binning' in title:
+            raise RuntimeError('partial page')
+
+    monkeypatch.setattr(views, '_interactive', broken)
+    args = ['annotators', '--annotation-dir', str(folder), '--output-dir', str(out), '--rank', 'none']
+    assert score_main(args) == 0
+    assert not list((out / 'views/altair').glob('*.html'))
+    assert len(list((out / 'views/opal').glob('*.html'))) == 2
+    before = {p: p.read_bytes() for p in out.rglob('*.html')}
+    with pytest.raises(RuntimeError, match='partial page'):
+        views.redraw_stage(out, 'altair')
+    assert before == {p: p.read_bytes() for p in out.rglob('*.html')}
+    monkeypatch.setattr(views, '_draw_pages', lambda *args: 1 / 0)
+    previous = (out / 'quality_scores.csv').read_bytes()
+    (folder / 'combined_annotation_table.csv').write_text('seq,true,taxID_a_0,sample\nx,9606,562,1\n')
+    assert score_main(args) == 1
+    assert (out / 'quality_scores.csv').read_bytes() != previous
+    assert not list(out.rglob('*.html')) and not list(out.rglob('*.png'))
+    assert (out / 'binning_scores_mqc.json').is_file()
+
+
+def test_redraw_full_from_saved_matrices(tmp_path, monkeypatch):
+    from samovar.score_views import redraw_stage
+    from samovar.viz_annotation import score_main
+    from samovar.table_scorers import write_table_score_plots
+
+    src = tmp_path / 'regenerated_annotations'
+    src.mkdir()
+    (src / 'combined_annotation_table.csv').write_text(
+        'seq,true,taxID_a_0,taxID_b_1,sample\nx,9606,9606,9606,1\ny,562,562,9606,1\n')
+    out = tmp_path / 'regenerated_annotations_plots'
+    assert score_main(['annotators', '--annotation-dir', str(src), '--output-dir', str(out),
+                       '--full', '--rank', 'none', '--threads', '1']) == 0
+    payload = {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                      'candidates': [{'mode': 'direct', 'ks_statistic': 0.5}]}}}
+    (tmp_path / 'regenerated').mkdir()
+    (tmp_path / 'regenerated/table_selection.json').write_text(json.dumps(payload))
+    write_table_score_plots(payload, out)
+    before = {p: p.read_bytes() for p in out.glob('*') if p.suffix in {'.csv', '.tsv', '.json'}}
+    for panel in [*out.glob('F1_*.html'), out / 'spearman_correlation.html']:
+        panel.unlink()
+    for style, ext, other in [('cnsplots', 'png', 'html'), ('opal', 'html', 'png')]:
+        redraw_stage(out, style)
+        assert not list(out.rglob('*.' + other))
+        for pattern in ('F1_*', 'spearman_correlation', 'TableScore_toy_bars'):
+            assert list(out.glob(pattern + '.' + ext))
+        assert {p: p.read_bytes() for p in before} == before
+
+    before = {p: p.read_bytes() for p in out.rglob('*.html')}
+    monkeypatch.setattr('samovar.scores.save_scores_barplot', lambda *a, **kw: None)
+    with pytest.raises(RuntimeError, match='TableScore_toy_bars.png'):
+        redraw_stage(out, 'cnsplots')
+    assert before == {p: p.read_bytes() for p in out.rglob('*.html')}
+    assert not list(out.rglob('*.png'))
+
+
+@pytest.mark.parametrize('failed', ['viz_annotation._save_altair', 'annotation_correlation._save_altair_heatmap'])
+def test_partial_full_export_preserves_numbers(tmp_path, monkeypatch, failed):
+    from samovar.viz_annotation import score_main
+
+    folder = tmp_path / 'regenerated_annotations'
+    folder.mkdir()
+    (folder / 'combined_annotation_table.csv').write_text(
+        'seq,true,taxID_a_0,taxID_b_1,sample\nx,9606,9606,9606,1\ny,562,562,9606,1\n')
+    out = tmp_path / 'regenerated_annotations_plots'
+    monkeypatch.setattr('samovar.' + failed, lambda *a, **kw: None)
+    assert score_main(['annotators', '--annotation-dir', str(folder), '--output-dir', str(out),
+                       '--rank', 'none', '--full', '--threads', '1', '--viz-style', 'altair']) == 1
+    for name in ('quality_scores.csv', 'binning_scores.csv', 'spearman_correlation.tsv', 'spearman_correlation_mqc.json'):
+        assert (out / name).stat().st_size > 0
+    assert list(out.glob('F1_*_mqc.json'))
+
+
+def test_automatic_full_retry_and_rollback(tmp_path, monkeypatch):
+    from samovar import score_views as views
+    from samovar.viz_annotation import score_main
+
+    folder = tmp_path / 'regenerated_annotations'
+    folder.mkdir()
+    (folder / 'combined_annotation_table.csv').write_text(
+        'seq,true,taxID_a_0,taxID_b_1,sample\nx,9606,9606,9606,1\ny,562,562,9606,1\n')
+    out = tmp_path / 'regenerated_annotations_plots'
+    monkeypatch.setattr('samovar.annotation_correlation._save_altair_heatmap', lambda *a, **k: None)
+    assert score_main(['annotators', '--annotation-dir', str(folder), '--output-dir', str(out),
+                       '--rank', 'none', '--full', '--threads', '1']) == 0
+    assert (out / 'spearman_correlation.png').is_file() and list(out.glob('F1_*.png'))
+    assert not list(out.rglob('*.html'))
+    original = views._publish
+    calls = []
+
+    def fail_second(page, staging, plots):
+        calls.append(page)
+        if len(calls) == 2:
+            raise OSError('replace interrupted')
+        return original(page, staging, plots)
+
+    monkeypatch.setattr(views, '_publish', fail_second)
+    pages = views.render_scores(out, None)
+    assert len(pages) == 2 and all(page.parent.name == 'opal' for page in pages)
+    assert not list((out / 'views/altair').glob('*.html'))
+    before = {p: p.read_bytes() for p in pages}
+    calls.clear()
+    with pytest.raises(RuntimeError, match='replace interrupted'):
+        views.render_scores(out, 'opal')
+    assert before == {p: p.read_bytes() for p in pages}
+
+
+def test_regenerated_stage_negotiates_one_format_and_retires_old_panels(tmp_path, monkeypatch):
+    from samovar.score_views import redraw_stage
+    from samovar.viz_annotation import score_main
+    from samovar.table_scorers import write_table_score_plots
+
+    src = tmp_path / 'regenerated_annotations'
+    src.mkdir()
+    (src / 'combined_annotation_table.csv').write_text(
+        'seq,true,taxID_a_0,taxID_b_1,sample\nx,9606,9606,9606,1\ny,562,562,9606,1\n')
+    out = tmp_path / 'regenerated_annotations_plots'
+    selected = tmp_path / 'regenerated/.regenerated_abundance/table_selection.json'
+    selected.parent.mkdir(parents=True)
+    payload = {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                      'candidates': [{'mode': 'direct', 'ks_statistic': 0.5}]}}}
+    selected.write_text(json.dumps(payload))
+    other = selected.parent / 'table_score_plots'
+    args = ['annotators', '--annotation-dir', str(src), '--output-dir', str(out),
+            '--rank', 'none', '--threads', '1']
+    with monkeypatch.context() as m:
+        m.setattr('samovar.scores.save_scores_altair', lambda *a, **kw: None)
+        write_table_score_plots(payload, other)
+        write_table_score_plots(payload, out)
+        assert score_main(args + ['--full']) == 0
+        assert not list(out.rglob('*.html'))
+        assert (out / 'spearman_correlation.png').is_file()
+        assert (out / 'views/cnsplots/quality_scores-1.png').is_file()
+        assert (out / 'TableScore_toy_bars.png').is_file()
+    assert score_main(args + ['--no-full']) == 0
+    redraw_stage(out, 'opal')
+    assert not list(out.glob('spearman_correlation.html'))
+    assert not list(out.glob('F1_*.html'))
+    for folder in (other, out):
+        assert (folder / 'TableScore_toy_bars.html').is_file()
+        assert not list(folder.glob('TableScore_*.png'))
+
+
+def test_apply_full_fallback_without_cli_context(tmp_path, monkeypatch):
+    from samovar.apply import _viz_and_score
+
+    src = tmp_path / 'regenerated_annotations'
+    src.mkdir()
+    (src / 'combined_annotation_table.csv').write_text(
+        'seq,true,taxID_a_0,taxID_b_1,sample\nx,9606,9606,9606,1\ny,562,562,9606,1\n')
+    out = tmp_path / 'regenerated_annotations_plots'
+    monkeypatch.setattr('samovar.annotation_correlation._save_altair_heatmap', lambda *a, **k: None)
+    _viz_and_score(tmp_path, src, out, {'viz': {'full': True}}, 'regenerated')
+    assert (out / 'spearman_correlation.png').is_file()
+    assert (out / 'quality_scores.csv').is_file()
+    assert list(out.glob('F1_*.png')) and not list(out.rglob('*.html'))
+
+
+def test_empty_repeat_excludes_saved_correlation_from_views_and_multiqc(tmp_path):
+    from samovar.score_views import redraw_stage
+    from samovar.stage_report import bundle_multiqc
+    from samovar.viz_annotation import score_main
+
+    inputs = tmp_path / 'regenerated_annotations'
+    inputs.mkdir()
+    table = inputs / 'combined_annotation_table.csv'
+    table.write_text('seq,true,taxID_a_0,taxID_b_1,sample\nx,9606,9606,9606,1\ny,562,562,9606,1\n')
+    out = tmp_path / 'regenerated_annotations_plots'
+    args = ['annotators', '--annotation-dir', str(inputs), '--output-dir', str(out),
+            '--rank', 'none', '--threads', '1', '--full']
+    assert score_main(args) == 0
+    assert (out / 'spearman_correlation.html').is_file()
+    table.unlink()
+    assert score_main(args) == 0
+    redraw_stage(out, 'altair')
+    assert not list(out.glob('spearman_correlation*.html'))
+    assert not list(bundle_multiqc(tmp_path).glob('*spearman_correlation*_mqc.json'))
+
+
+def test_default_annotator_render_only_after_binning(tmp_path, monkeypatch):
+    from samovar import score_views
+    from samovar.viz_annotation import score_main
+
+    folder = tmp_path / 'initial_annotations'
+    folder.mkdir()
+    (folder / 'combined_annotation_table.csv').write_text('seq,true,taxID_a_0,sample\nx,9606,9606,1\n')
+    out = tmp_path / 'initial_annotations_plots'
+    calls = []
+    original = score_views.redraw_stage
+
+    def record(plots, style):
+        calls.append(sorted(p.name for p in plots.glob('*scores.csv')))
+        return original(plots, style)
+
+    monkeypatch.setattr(score_views, 'redraw_stage', record)
+    assert score_main(['annotators', '--annotation-dir', str(folder), '--output-dir', str(out),
+                       '--rank', 'none', '--threads', '1']) == 0
+    assert calls == [['binning_scores.csv', 'quality_scores.csv']]
+
+
+@pytest.mark.parametrize('has_profiles', [True, False])
+def test_pipeline_finalizes_default_once_and_keeps_export_errors_optional(tmp_path, monkeypatch, capsys, has_profiles):
+    from samovar import profile_pipeline, score_views
+    from samovar.viz_annotation import score_main
+
+    folder = tmp_path / 'initial_annotations'
+    folder.mkdir()
+    (folder / 'combined_annotation_table.csv').write_text('seq,true,taxID_a_0,sample\nx,9606,9606,1\n')
+    out = tmp_path / 'initial_annotations_plots'
+    calls = []
+
+    def broken(plots, style):
+        calls.append(sorted(p.name for p in plots.glob('*scores.csv')))
+        raise RuntimeError('optional figure failed')
+
+    monkeypatch.setattr(score_views, 'redraw_stage', broken)
+    assert score_main(['annotators', '--pipeline-stage', '--annotation-dir', str(folder),
+                       '--output-dir', str(out), '--rank', 'none', '--threads', '1']) == 0
+    assert not calls
+    # Exercise the real profile writer, including its no-data invalidation path.
+    monkeypatch.setattr(profile_pipeline, 'stage_tables', lambda *a: ({}, {}))
+    monkeypatch.setattr(profile_pipeline, 'ground_truths', lambda *a: [])
+    native = {'one': pd.DataFrame()} if has_profiles else {}
+    monkeypatch.setattr(profile_pipeline, 'read_profiles', lambda *a: (native, {name: {} for name in native}))
+    profiles = ['profiles', '--pipeline-stage', '--output-dir', str(tmp_path), '--stage', 'initial']
+    assert score_main(profiles) == 0
+    assert 'optional figure failed' in capsys.readouterr().err
+    expected = ['binning_scores.csv', 'quality_scores.csv']
+    if has_profiles:
+        expected.insert(1, 'profile_quality_scores.csv')
+    assert calls == [expected]
+    monkeypatch.setattr(profile_pipeline, 'score', lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        score_main(profiles)
+
+
+@pytest.mark.parametrize('styles', [['altair', 'cnsplots'], ['cnsplots', 'altair']])
+def test_prepare_redraw_keeps_successful_styles_on_failure(tmp_path, monkeypatch, styles):
+    from samovar import score_views
+
+    plots = tmp_path / 'initial_annotations_plots'
+    plots.mkdir()
+    (plots / 'binning_scores.csv').write_text('annotator,ppv\ntoy,0.5\n')
+    score_views.redraw_stage(plots, 'altair')
+    previous = next(plots.rglob('*.html'))
+    before = previous.read_bytes()
+    monkeypatch.setattr(score_views, '_interactive', lambda *args: 1 / 0)
+    with pytest.raises(RuntimeError, match='altair'):
+        score_views.redraw_stage(plots, styles)
+    assert previous.read_bytes() == before
+    assert (plots / 'views/cnsplots/binning_scores-1.png').stat().st_size > 0

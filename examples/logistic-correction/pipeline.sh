@@ -52,7 +52,7 @@ if [[ "${SAMOVAR_TOY:-0}" == "1" ]]; then
       --n_samples 2 \
       --total_reads "${SAMOVAR_N_READS:-400}" \
       --host_fraction 0.2
-  samovar prepare \
+  samovar prepare --viz-style cnsplots \
       --output_dir "$output_dir" \
       --test-genomes \
       --N_reads "${SAMOVAR_N_READS:-400}" \
@@ -73,7 +73,7 @@ else
       --total_reads "${SAMOVAR_N_READS:-8000}" \
       --output_dir "$output_dir" \
       --cores "${SAMOVAR_GENERATE_CORES:-4}"
-    samovar prepare \
+    samovar prepare --viz-style cnsplots \
       --output_dir "$output_dir" \
       --kraken2-test "kraken2 phage_test" \
       --kaiju-test "kaiju phage_test" \
@@ -93,7 +93,7 @@ else
       --total_reads "${SAMOVAR_N_READS:-8000}" \
       --output_dir "$output_dir" \
       --cores "${SAMOVAR_GENERATE_CORES:-4}"
-    samovar prepare \
+    samovar prepare --viz-style cnsplots \
       --output_dir "$output_dir" \
       --kraken2-test "kraken2 standard_8GB" \
       --kaiju-test "kaiju refseq" \

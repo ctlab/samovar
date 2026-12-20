@@ -64,7 +64,7 @@ samovar generate \
   --n_samples "$n_samples" \
   --total_reads "$total_reads" \
   --cores 1
-samovar prepare \
+samovar prepare --viz-style cnsplots \
   --output_dir "$part1" \
   "${prepare_depth[@]}" \
   --kraken2-test "kraken2 phage_test" \
@@ -80,7 +80,7 @@ samovar generate \
   --n_samples "$n_samples" \
   --total_reads "$total_reads" \
   --cores 1
-samovar prepare \
+samovar prepare --viz-style cnsplots \
   --output_dir "$part2" \
   "${prepare_depth[@]}" \
   --kraken2-test "kraken2 phage_test" \

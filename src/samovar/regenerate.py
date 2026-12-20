@@ -804,9 +804,8 @@ def regenerate_annotation_tables(
     )
     from samovar.table_scorers import (
         rank_methods_per_annotator,
-        write_table_score_plots,
+        publish_table_scores,
         write_table_selection,
-        table_score_plot_dirs,
     )
 
     cfg = dict(config or {})
@@ -882,7 +881,8 @@ def regenerate_annotation_tables(
         payload = {"winner": selected, "generate_errors": generate_errors, "unsupported": unsupported}
         if generate_errors:
             payload["failed"] = list(generate_errors)
-        write_table_selection(out / "table_selection.json", payload)
+        # The first success is provisional. Only scoring can replace the
+        # published selection consumed by prepare and MultiQC.
         write_table_selection(candidates_root / "table_selection.json", payload)
         return mixed
 
@@ -930,7 +930,9 @@ def regenerate_annotation_tables(
             break
     payload = {k: v for k, v in ranked.items() if k != "tables"}
     if select_best and not mixed:
-        write_table_selection(out / "table_selection.json", payload)
+        # Retain first-run diagnostics without overwriting a published score.
+        previous = out / "table_selection.json"
+        write_table_selection(candidates_root / "table_selection.json" if previous.exists() else previous, payload)
         raise RuntimeError(
             "No regeneration mode is comparable with the observed tables. "
             "An identity copy cannot win a comparison with itself."
@@ -943,13 +945,7 @@ def regenerate_annotation_tables(
             + (f" Unsupported: {unsupported}" if unsupported else "")
         )
     _write_abundance_tables(out, mixed)
-    write_table_selection(out / "table_selection.json", payload)
-    write_table_selection(candidates_root / "table_selection.json", payload)
-    try:
-        for dest in table_score_plot_dirs(out):
-            write_table_score_plots(payload, dest, config=cfg)
-    except Exception:
-        pass
+    publish_table_scores(payload, out, cfg, candidates=candidates_root)
     return mixed
 
 

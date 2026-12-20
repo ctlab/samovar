@@ -368,7 +368,7 @@ def score(root, stage, config):
     if not tables or (not gts and not (native or config.get("profile_truth"))):
         from samovar.score_views import invalidate_scores
 
-        invalidate_scores(root / f'{stage}_annotations_plots', config.get('viz', {}).get('style', 'altair'),
+        invalidate_scores(root / f'{stage}_annotations_plots', config.get('viz', {}).get('style'),
                     'profile_quality_scores')
         return False
     from samovar.scores import profile_scores
@@ -439,32 +439,12 @@ def score(root, stage, config):
     from samovar.score_views import publish_view
 
     result.to_csv(dest / "profile_quality_scores.csv", index=False)
-    if "f1" in result.columns:
-        from samovar.scores import save_scores_barplot
-
-        plot = result.loc[result["f1"].notna()].copy()
-        if not plot.empty and plot["sample"].nunique() > 1:
-            plot["annotator"] = plot["annotator"].astype(str) + " " + plot["sample"].astype(str)
-        save_scores_barplot(
-            plot,
-            dest / "profile_scores.png",
-            title="Profile comparison",
-            display={
-                "precision": "Precision",
-                "recall": "Recall",
-                "f1": "F1",
-                "jaccard": "Jaccard",
-                "r2": "R²",
-                "l1_norm": "L1",
-                "bray_curtis": "Bray–Curtis",
-            },
-        )
     data = {str(i): {k: (None if pd.isna(v) else v) for k, v in row.items()}
             for i, row in result.iterrows()}
     content = dict(id=f"{stage}_profile_scores", section_name="Taxonomic profiles",
                    description="Sample-level metrics; no per-read assignments inferred.", plot_type="table", data=data)
     (dest / "profile_quality_scores_mqc.json").write_text(json.dumps(content, indent=2, allow_nan=False) + "\n")
-    publish_view(dest, config.get('viz', {}).get('style', 'altair'), 'profile_quality_scores')
+    publish_view(dest, config.get('viz', {}).get('style'), 'profile_quality_scores')
     opal_gt = next(((truth, tm) for _name, truth, tm in gts if tm.get("kind") == "abundance"), None)
     if config.get("viz", {}).get("opal") and opal_gt is not None:
         from samovar.cami_profile import write_cami_profile

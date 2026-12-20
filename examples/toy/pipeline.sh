@@ -23,7 +23,7 @@ samovar generate \
     --output_dir "$output_dir" \
     "${samovar_example_generate_limits[@]}"
 
-samovar prepare \
+samovar prepare --viz-style cnsplots \
     --output_dir "$output_dir" \
     "${samovar_example_prepare_limits[@]}" \
     --test-genomes \

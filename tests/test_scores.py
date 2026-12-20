@@ -460,7 +460,7 @@ def test_score_annotators_without_ground_truth():
 
 
 @pytest.mark.parametrize("opal", [False, True])
-def test_viz_annotation_writes_scores_barplot(tmp_path, monkeypatch, opal):
+def test_viz_annotation_writes_static_scores(tmp_path, monkeypatch, opal):
     calls = []
     monkeypatch.setattr("samovar.opal.maybe_run_opal", lambda *args, **kwargs: calls.append(kwargs))
     df = pd.DataFrame(
@@ -482,10 +482,11 @@ def test_viz_annotation_writes_scores_barplot(tmp_path, monkeypatch, opal):
         rank="none",
         use_names=False,
         opal=opal,
+        style="cnsplots",
     )
     assert "scores" in results
     assert not results["scores"].empty
-    assert (out / "scores.png").is_file()
+    assert (out / "views/cnsplots/quality_scores-1.png").is_file()
     assert (out / "quality_scores.csv").is_file()
     assert not (out / "purity_by_taxon.csv").exists()
     csv = pd.read_csv(out / "quality_scores.csv")
@@ -500,7 +501,7 @@ def test_viz_annotation_writes_scores_barplot(tmp_path, monkeypatch, opal):
     assert bool(calls) == opal
     import matplotlib.image as mpimg
 
-    for name in ("scores.png",):
+    for name in ("views/cnsplots/quality_scores-1.png",):
         arr = mpimg.imread(out / name)
         assert arr.shape[1] >= 1400, f"{name} width {arr.shape[1]} is too low-res"
         assert arr.shape[0] >= 700, f"{name} height {arr.shape[0]} is too low-res"

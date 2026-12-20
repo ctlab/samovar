@@ -28,7 +28,7 @@ samovar generate \
     --total_reads 400 \
     --host_fraction 0.2
 
-samovar prepare \
+samovar prepare --viz-style cnsplots \
     --output_dir "$output_dir" \
     --test-genomes \
     --N_reads 200 \

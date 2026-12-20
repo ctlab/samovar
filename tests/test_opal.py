@@ -147,7 +147,7 @@ def test_viz_writes_opal_scores_plot(tmp_path):
     csv = pd.read_csv(out / "quality_scores.csv")
     assert "completeness" not in csv.columns
     assert csv["schema"].eq("read-quality-v2").all()
-    assert (out / "scores.png").is_file()
+    assert (out / "views/altair/quality_scores-1.html").is_file()
     assert not (out / "opal_scores.png").exists()
 
 

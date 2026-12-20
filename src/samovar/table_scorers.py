@@ -924,6 +924,11 @@ def write_table_selection(
     path = Path(dest)
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    path.write_text(_selection_text(payload), encoding="utf-8")
+    return path
+
+
+def _selection_text(payload):
     def _sanitize(obj: Any) -> Any:
         if isinstance(obj, dict):
             return {str(k): _sanitize(v) for k, v in obj.items()}
@@ -940,8 +945,7 @@ def write_table_selection(
             return _sanitize(obj.tolist())
         return obj
 
-    path.write_text(json.dumps(_sanitize(payload), indent=2) + "\n", encoding="utf-8")
-    return path
+    return json.dumps(_sanitize(payload), indent=2) + "\n"
 
 
 CANDIDATE_KEYS = (
@@ -954,19 +958,6 @@ CANDIDATE_KEYS = (
     "n_observed",
     "n_generated",
 )
-
-
-def _viz_backend_wanted(name: str, config: Optional[Dict[str, Any]] = None) -> bool:
-    selected = (config or {}).get("scoring_tools")
-    if selected is None:
-        return True
-    tokens = {str(x).strip().lower().replace("-", "_") for x in selected if str(x).strip()}
-    if not tokens:
-        return True
-    viz = {"altair", "cnsplots", "matplotlib"}
-    if tokens & viz:
-        return name.lower().replace("-", "_") in tokens
-    return True
 
 
 def _grid_to_frame(grid: Dict[str, Dict[str, Any]], modes: Sequence[str]) -> pd.DataFrame:
@@ -1056,12 +1047,124 @@ def _save_table_score_heatmap_png(matrix: pd.DataFrame, path: Path, title: str, 
     plt.close("all")
 
 
+def _table_signature(payload, pages):
+    from hashlib import sha256
+
+    return {'selection': sha256(_selection_text(payload).encode()).hexdigest(),
+            'pages': {p.name: sha256(p.read_bytes()).hexdigest() for p in pages}}
+
+
+def current_table_views(payload, primary, mirror, style):
+    """Reuse the earlier table stage only if both complete copies still match."""
+    suffix = '.png' if style == 'cnsplots' else '.html'
+    try:
+        saved = json.loads((primary / '.table-views.json').read_text())
+        for folder in (primary, mirror):
+            pages = [p for p in folder.glob('TableScore_*') if p.suffix in {'.png', '.html'}]
+            if not pages or any(p.suffix != suffix for p in pages) or saved != _table_signature(payload, pages):
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+class TableExportError(RuntimeError):
+    """The numeric report is complete but at least one figure is missing."""
+
+
+def publish_table_scores(payload, abundance_dir, config, *, candidates=None):
+    """Keep numerical failures fatal, and report optional figure errors separately."""
+    import logging
+
+    folders = table_score_plot_dirs(abundance_dir)
+    selections = [Path(abundance_dir) / 'table_selection.json']
+    if candidates is not None:
+        selections.append(Path(candidates) / 'table_selection.json')
+    try:
+        write_table_score_plots(payload, folders[0], config, selections=selections,
+                                mirror=folders[1] if len(folders) > 1 else None)
+    except TableExportError as exc:
+        logging.getLogger(__name__).warning('%s', exc)
+
+
 def write_table_score_plots(
     payload: Dict[str, Any],
     dest: PathLike,
     config: Optional[Dict[str, Any]] = None,
+    *, strict: bool = False, mirror: Optional[PathLike] = None, selections=(),
 ) -> List[Path]:
     """MultiQC JSON plus optional cnsplots PNG / Altair HTML for table scoring."""
+    from tempfile import TemporaryDirectory
+    from shutil import copyfile
+    from os.path import commonpath
+    from samovar.score_views import STYLES, _install_pages, selected_styles
+
+    out = Path(dest)
+    out.mkdir(parents=True, exist_ok=True)
+    # Respect explicit plot backends from pre-viz.style table scoring configs.
+    config = config or {}
+    backends = {str(x).strip().lower() for x in config.get('scoring_tools') or ()}
+    backends &= {'cnsplots', 'altair', 'matplotlib'}
+    style = (config.get('viz') or {}).get('style')
+    automatic = style is None and not backends
+    choices = STYLES if automatic else (selected_styles(style) if style else sorted(backends))
+    formats = dict.fromkeys('png' if s in {'matplotlib', 'cnsplots'} else 'html' for s in choices)
+    folders = [out] if mirror is None else [out, Path(mirror)]
+    root = Path(commonpath([*folders, *selections]))
+    written = []
+    if not strict:
+        # Build one numerical report; commit it and its mirror before rendering.
+        with TemporaryDirectory(dir=root) as tmp:
+            staging = Path(tmp)
+            primary = staging / out.relative_to(root)
+            reports = _table_panels(payload, primary, set())
+            if mirror is not None:
+                secondary = staging / folders[1].relative_to(root)
+                secondary.mkdir(parents=True, exist_ok=True)
+                reports += [copyfile(report, secondary / report.name) for report in reports]
+            obsolete = [path for folder in folders for path in folder.glob('TableScore_*_mqc.json')]
+            # Retire old figures with changed numerical data, not with a
+            # style-only retry of the same result (which can roll back).
+            prior = {p.relative_to(root): p.read_bytes() for p in obsolete}
+            if prior != {p.relative_to(staging): p.read_bytes() for p in reports}:
+                obsolete.extend(p for folder in folders for p in folder.glob('TableScore_*')
+                                if p.suffix in {'.png', '.html'})
+            # prepare redraws from the selection; MultiQC reads the reports.
+            # Roll both readers back to the same result on a failed rename.
+            saved = [write_table_selection(staging / path.relative_to(root), payload) for path in selections]
+            written.extend(_install_pages(staging, root, [*saved, *reports], obsolete))
+    errors = []
+    for ext in formats:
+        try:
+            with TemporaryDirectory(dir=root) as tmp:
+                staging = Path(tmp)
+                primary = staging / out.relative_to(root)
+                backend = 'cnsplots' if ext == 'png' else 'altair'
+                _table_panels(payload, primary, {backend})
+                pages = list(primary.glob(f'TableScore_*.{ext}'))
+                if mirror is not None:
+                    secondary = staging / folders[1].relative_to(root)
+                    secondary.mkdir(parents=True, exist_ok=True)
+                    pages += [copyfile(page, secondary / page.name) for page in pages]
+                obsolete = [path for folder in folders for path in folder.glob('TableScore_*')
+                            if path.suffix in {'.png', '.html'} and
+                            (automatic or path.suffix == '.' + ext or path.suffix[1:] not in formats)]
+                if automatic and mirror is not None:
+                    marker = primary / '.table-views.json'
+                    marker.write_text(json.dumps(_table_signature(payload, pages)))
+                    pages.append(marker)
+                written.extend(p for p in _install_pages(staging, root, pages, obsolete) if p.suffix != '.json')
+            if automatic:
+                return written
+        except Exception as exc:
+            errors.append(f'{ext}: {exc}')
+    if errors:
+        raise TableExportError('Incomplete TableScore export: ' + '; '.join(errors))
+    return written
+
+
+def _table_panels(payload, dest, backends):
+    from samovar.score_views import export_panel
     from samovar.scores import SCORE_DISPLAY, save_scores_altair, save_scores_barplot
     from samovar.stage_report import write_bargraph_mqc, write_heatmap_mqc, write_table_mqc
 
@@ -1071,12 +1174,9 @@ def write_table_score_plots(
     by_annotator = payload.get("by_annotator") or {}
     if not by_annotator and payload.get("candidates"):
         by_annotator = {"all": {"candidates": payload["candidates"], "score_matrix": {}}}
-    want_png = _viz_backend_wanted("cnsplots", config) or _viz_backend_wanted("matplotlib", config)
-    want_html = _viz_backend_wanted("altair", config)
-    try:
-        import altair  # noqa: F401
-    except ImportError:
-        want_html = False
+    strict = True
+    want_png = bool(backends & {'cnsplots', 'matplotlib'})
+    want_html = bool(backends & {'altair', 'opal'})
 
     all_rows: List[Dict[str, Any]] = []
     fallback_notes: List[str] = [
@@ -1121,33 +1221,17 @@ def write_table_score_plots(
             )
             written.append(mqc)
             if want_png:
-                png = out / f"TableScore_{slug}.png"
-                try:
-                    _save_table_score_heatmap_png(
-                        matrix,
-                        png,
-                        f"Table score — {annotator}",
-                        "Method",
-                        "Method",
-                    )
-                    if png.is_file():
-                        written.append(png)
-                except Exception:
-                    pass
-            if want_html:
-                try:
-                    from samovar.viz_annotation import _altair_heatmap, _save_altair
+                png = out / f'TableScore_{slug}.png'
+                if export_panel(png, lambda path: _save_table_score_heatmap_png(
+                        matrix, path, f'Table score — {annotator}', 'Method', 'Method'), strict=strict):
+                    written.append(png)
+            if want_html and matrix.size <= 2500:
+                from samovar.viz_annotation import _altair_heatmap, _save_altair
 
-                    html = out / f"TableScore_{slug}.html"
-                    _save_altair(
-                        _altair_heatmap(matrix, f"Table score — {annotator}", "Method", "Method"),
-                        html,
-                        n_cells=int(matrix.size),
-                    )
-                    if html.is_file() or html.with_suffix(".json").is_file():
-                        written.append(html if html.is_file() else html.with_suffix(".json"))
-                except Exception:
-                    pass
+                html = out / f'TableScore_{slug}.html'
+                if export_panel(html, lambda path: _save_altair(
+                        _altair_heatmap(matrix, f'Table score — {annotator}', 'Method', 'Method'), path), strict=strict):
+                    written.append(html)
         if rows:
             series: Dict[str, Dict[str, float]] = {metric_label: {}}
             for row in rows:
@@ -1168,29 +1252,15 @@ def write_table_score_plots(
                     xlab=metric_label,
                 )
                 written.append(bars)
-            frame = pd.DataFrame(rows)
-            if not frame.empty and "mode" in frame.columns:
-                plot_frame = frame.rename(columns={"mode": "annotator"})
+                plot_frame = pd.DataFrame(series[metric_label].items(), columns=['annotator', metric_name])
                 display = {metric_name: metric_label}
+                slug = re.sub(r'[^A-Za-z0-9._-]+', '_', str(annotator)).strip('_')
                 if want_png:
-                    try:
-                        save_scores_barplot(
-                            plot_frame,
-                            out / f"TableScore_{re.sub(r'[^A-Za-z0-9._-]+', '_', str(annotator)).strip('_')}_bars.png",
-                            title=f"Table score — {annotator}",
-                            display=display,
-                        )
-                    except Exception:
-                        pass
+                    export_panel(out / f'TableScore_{slug}_bars.png', lambda path: save_scores_barplot(
+                        plot_frame, path, title=f'Table score — {annotator}', display=display), strict=strict)
                 if want_html:
-                    try:
-                        save_scores_altair(
-                            plot_frame,
-                            out / f"TableScore_{re.sub(r'[^A-Za-z0-9._-]+', '_', str(annotator)).strip('_')}_bars.html",
-                            display=display,
-                        )
-                    except Exception:
-                        pass
+                    export_panel(out / f'TableScore_{slug}_bars.html', lambda path: save_scores_altair(
+                        plot_frame, path, display=display), strict=strict)
 
     if all_rows:
         table_path = out / "TableScore_quality_scores_mqc.json"
@@ -1285,12 +1355,7 @@ def stage_score_regenerated_tables(
     if mixed:
         write_abundance_dir(dest, mixed)
     payload = {k: v for k, v in ranked.items() if k != "tables"}
-    write_table_selection(dest / "table_selection.json", payload)
-    try:
-        for plot_dest in table_score_plot_dirs(dest):
-            write_table_score_plots(payload, plot_dest, config=cfg)
-    except Exception:
-        pass
+    publish_table_scores(payload, dest, cfg)
     return ranked
 
 

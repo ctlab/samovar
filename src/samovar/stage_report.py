@@ -1430,7 +1430,7 @@ def _copy_plot_assets(plots: Path, dest: Path, stage: str, order: int) -> List[P
     # however, invalidates every read-type heatmap from that scoring pass.
     stale_reads = _stale_score_table(plots / 'quality_scores.csv')
     sources = [path for path in sorted(plots.glob("*_mqc.json"))
-               if path.name not in score_json and not (stale_reads and path.name.startswith('F1_'))]
+               if path.name not in score_json and not (stale_reads and path.name.startswith(('F1_', 'spearman_correlation')))]
     names = [p.name for p in sources]
     for src in sources:
         if _skip_duplicate_ensemble_plot(src, names):
@@ -3135,12 +3135,10 @@ def bundle_multiqc(output_dir: PathLike, settings: Optional[Dict[str, Any]] = No
     ):
         for candidate in table_selection_paths(root):
             if candidate.is_file():
-                from samovar.table_scorers import write_table_score_plots
+                from samovar.table_scorers import _table_panels
 
-                write_table_score_plots(
-                    json.loads(candidate.read_text(encoding="utf-8")),
-                    plots,
-                )
+                # Report reconstruction only needs the numerical sections.
+                _table_panels(json.loads(candidate.read_text(encoding='utf-8')), plots, set())
                 break
 
     for i, stage in enumerate(REPORT_STAGES, start=1):

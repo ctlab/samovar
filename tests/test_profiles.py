@@ -1182,7 +1182,7 @@ def test_profile_comparison_includes_annotators_on_each_stage(tmp_path, monkeypa
         assert set(scores["annotator"]) == {"kraken2", "ext"}
         assert set(scores.loc[scores["annotator"] == "kraken2", "rank"]) == {"taxid"}
         assert set(scores.loc[scores["annotator"] == "ext", "rank"]) == {"species"}
-        assert (child / f"{stage}_annotations_plots" / "profile_scores.png").is_file()
+        assert (child / f"{stage}_annotations_plots" / "views/altair/profile_quality_scores-1.html").is_file()
         assert not (child / f"{stage}_profiles" / "kraken2.csv").exists()
         read = score_annotators(table, ["taxID_kraken2_0"], include_consensus=False)
         assert "ext" not in set(read["annotator"].astype(str))

@@ -139,10 +139,22 @@ it from complete named libraries.
 
 ### Score views
 
-Set `viz: {style: altair}` in the YAML passed to `prepare`. The default
-`altair` draws interactive dots, `opal` draws an annotated heatmap (both
-HTML), and `cnsplots` draws static dot plots (PNG). These views supplement
-the existing plots. `style: opal` does **not** enable external OPAL scoring
+By default, SAMOVAR draws one set of score figures: interactive dots with
+`altair` (HTML), or `cnsplots` (PNG) if Altair is absent. `opal` draws an
+annotated heatmap using Altair, so it requires the same package. Set
+`viz: {style: cnsplots}` or `viz: {style: [altair, opal]}` in the YAML passed
+to `prepare`. The CLI override `--viz-style altair opal` works on `prepare`,
+`score annotators` and `score profiles`. Repeated names are ignored. The
+requested styles share a single numerical result; F1 and Spearman heatmaps
+in `--viz-full` and TableScore panels are shared by format (HTML or PNG).
+While new table candidates await scoring, `.table_candidates/table_selection.json`
+records generation status. Redraw and MultiQC use the last published score,
+not that provisional status. An explicit style overrides legacy TableScore backend choices. Automatic
+rendering tries Altair, OPAL-style, then cnsplots. Explicit requests report
+incomplete exports without discarding successful pages or score tables. Instead of the former
+`scores.png`, `scores.html` and `profile_scores.png` use the paginated
+`views/<style>/` files below. To export PNGs for a paper use `cnsplots`.
+`style: opal` does **not** enable external OPAL scoring
 (`viz.opal`). Each metric uses its own scale; compare values within a column,
 not colours between columns. `NA` is not zero.
 
@@ -150,7 +162,7 @@ To redraw a completed stage without changing scores, checkpoints or repeat
 summaries, run:
 
 ```bash
-samovar score render --output-dir samovar_out --stage initial --style opal
+samovar score render --output-dir samovar_out --stage initial --style altair opal
 # samovar_out/initial_annotations_plots/views/opal/quality_scores-1.html
 # samovar_out/initial_annotations_plots/views/opal/profile_quality_scores-1.html
 # samovar_out/initial_annotations_plots/views/opal/binning_scores-1.html
@@ -159,8 +171,9 @@ samovar score render --output-dir samovar_out --stage initial --style opal
 Only families with saved scores are drawn (24 rows per page). Other stages:
 `regenerated` and `reprofiled`. Without `--style`, the command uses `viz.style`
 from `--config FILE` or the saved scoring YAML, falling back to Altair. HTML
-uses the Vega libraries from a CDN. Regenerate each desired style after changing
-scores; views in other styles are separate snapshots. When a scoring step has
+uses the Vega libraries from a CDN. Manual exports leave other styles intact. Re-scoring
+replaces prior pages for the affected families; preparing an already scored
+stage with a new style redraws saved scores, without repeating scoring. When a scoring step has
 no new data, an existing CSV is retained for inspection but `score render`
 skips it until refreshed (`.csv.stale` marker). If marking an unchanged
 CSV fails, scoring returns an error. Do not redraw that stage until scoring

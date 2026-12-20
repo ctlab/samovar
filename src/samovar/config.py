@@ -2107,7 +2107,7 @@ class PipelineConfig:
         if not isinstance(viz, dict):
             raise ValueError("viz must be a mapping")
         viz = dict(viz)
-        for key in ("full", "opal", "metrics_sample", "metrics"):
+        for key in ("full", "opal", "metrics_sample", "metrics", "style"):
             value = getattr(args, f"viz_{key}", None)
             if value is not None:
                 viz[key] = value
@@ -2365,6 +2365,7 @@ class PipelineConfig:
 
         # Generate annotation2iss config
         annotation2iss_config = {
+            "viz": self.viz,
             'run_dir': str(base_path),
             'initial_reads_manifest': init_annotator_config['reads_manifest'] or str(base_path / 'reads_manifest.tsv'),
             'regeneration': self.regeneration or {},
@@ -2461,6 +2462,15 @@ class PipelineConfig:
                 from samovar.exec_control import clear_checkpoints
                 for stage in ('viz_initial', 'viz_regenerated', 'viz_reprofiled'):
                     clear_checkpoints(str(base_path), stage)
+            elif (previous.get('viz') or {}).get('style') != self.viz.get('style'):
+                from samovar.score_views import redraw_stage
+
+                from samovar.stage_report import table_selection_paths
+
+                for stage in ('initial', 'regenerated', 'reprofiled'):
+                    table_only = stage == 'regenerated' and any(p.is_file() for p in table_selection_paths(base_path))
+                    if table_only or (base_path / '.log/checkpoints' / f'viz_{stage}.done').is_file():
+                        redraw_stage(base_path / f'{stage}_annotations_plots', self.viz.get('style'))
         with open(scoring_path, 'w') as f:
             yaml.dump(scoring_config, f)
         configs['scoring'] = str(scoring_path)
@@ -2906,13 +2916,13 @@ mkdir -p "$XDG_CACHE_HOME"
                     if csv else ""
                 )
                 lines.append(
-                    f"{score_bin} score annotators \\\n"
+                    f"{score_bin} score annotators --pipeline-stage \\\n"
                     f'    --annotation-dir "$out_dir/{stage}_annotations" \\\n'
                     f'    --output-dir "$out_dir/{stage}_annotations_plots"{csv_flag} \\\n'
                     f"    --show-top 0 --config {configs['scoring']}"
                 )
             lines.append(
-                f"{score_bin} score profiles \\\n"
+                f"{score_bin} score profiles --pipeline-stage \\\n"
                 f'    --output-dir "$out_dir" --stage {stage} \\\n'
                 f"    --config {configs['scoring']}"
             )

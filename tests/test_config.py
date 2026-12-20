@@ -335,7 +335,8 @@ def test_generate_pipeline(tmp_path):
         assert "set -e" in pipeline_content
         assert "_runtime-env" in pipeline_content
         assert "samovar\" score annotators" in pipeline_content or "samovar score annotators" in pipeline_content
-        assert "score profiles" in pipeline_content
+        assert "score profiles --pipeline-stage" in pipeline_content
+        assert "score annotators --pipeline-stage" in pipeline_content
         assert "workflow/compare_annotations.py" not in pipeline_content
         assert "workflow/compare_annotations.R" not in pipeline_content
         assert "export R_PATH=" not in pipeline_content
@@ -687,10 +688,12 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
     args = argparse.Namespace(input_config=str(source), input_dir=None, output_dir=str(tmp_path / "run with spaces"),
                               cores=2, viz_full=False if override else None,
                               viz_opal=False if override else None,
+                              viz_style=["altair", "opal"] if override else None,
                               viz_metrics_sample=0 if override else None,
                               viz_metrics=["accuracy,f1"] if override else None)
     config = PipelineConfig.from_args(args)
-    assert config.viz == {"style": "opal", "full": not override, "opal": not override,
+    assert config.viz == {"style": ["altair", "opal"] if override else "opal",
+                          "full": not override, "opal": not override,
                           "metrics_sample": 0 if override else 50000,
                           "metrics": ["accuracy", "f1"] if override else ["accuracy", "tnr"]}
     configs = config.generate_configs(config.output_dir)
@@ -710,7 +713,7 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
 
 
 @pytest.mark.parametrize("viz", [{"metrics_sample": -1}, {"metrics_sample": 1.5},
-                                 {"style": "typo"}, {"opal": "false"}, {"metrics": "typo"}, {"typo": True}])
+                                 {"style": "typo"}, {"style": []}, {"style": ["altair", "oops"]}, {"opal": "false"}, {"metrics": "typo"}, {"typo": True}])
 def test_viz_settings_reject_invalid_values(viz):
     with pytest.raises(ValueError):
         PipelineConfig(viz=viz)
@@ -1000,3 +1003,92 @@ def test_prepare_seed_overrides_are_recorded_in_hydra(tmp_path):
                                            'reads_generator': 11, 'reprofiler': 19}
     for key in ('annotation2iss', 'reprofiling', 'scoring'):
         assert snapshot['stage_configs'][key]['seed'] == 0
+
+
+def test_prepare_redraws_both_table_score_copies_before_viz(tmp_path):
+    import json
+    from samovar.table_scorers import write_table_score_plots
+
+    root = tmp_path / 'run'
+    args = argparse.Namespace(input_config=None, input_dir='/path/to/reads', output_dir=str(root), cores=1,
+                              viz_style=['altair'], viz_full=True)
+    config = PipelineConfig.from_args(args)
+    config.generate_configs(str(root))
+    selection = root / 'regenerated/.regenerated_abundance/table_selection.json'
+    selection.parent.mkdir(parents=True, exist_ok=True)
+    payload = {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                      'candidates': [{'mode': 'direct', 'ks_statistic': 0.5}]}}}
+    selection.write_text(json.dumps(payload))
+    mirror = selection.parent / 'table_score_plots'
+    write_table_score_plots(payload, mirror)
+    assert not (root / '.log/checkpoints/viz_regenerated.done').exists()
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in selection.parent.rglob('*.json')}
+    args.viz_style = ['cnsplots']
+    PipelineConfig.from_args(args).generate_configs(str(root))
+    for folder in (root / 'regenerated_annotations_plots', mirror):
+        assert (folder / 'TableScore_toy_bars.png').is_file()
+        assert not list(folder.glob('TableScore_*.html'))
+    assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before}
+
+
+@pytest.mark.parametrize('two_stage', [False, True])
+def test_prepare_after_failed_table_report_uses_last_published_selection(tmp_path, monkeypatch, two_stage):
+    import json
+    from samovar import score_views, table_scorers
+
+    root = tmp_path / 'run'
+    args = argparse.Namespace(input_config=None, input_dir='/path/to/reads', output_dir=str(root), cores=1,
+                              viz_style=['altair'])
+    PipelineConfig.from_args(args).generate_configs(str(root))
+    dest = root / 'regenerated/.regenerated_abundance'
+    candidates = dest / '.table_candidates'
+    primary, mirror = table_scorers.table_score_plot_dirs(dest)
+
+    def result(value):
+        return {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                        'candidates': [{'mode': 'direct', 'ks_statistic': value}]}}}
+
+    table_scorers.publish_table_scores(result(0.25), dest, {}, candidates=candidates)
+    before = {p: p.read_bytes() for folder in (primary, mirror) for p in folder.glob('*_mqc.json')}
+    assert len(before) >= 2
+    if two_stage:
+        import pandas as pd
+        from samovar.abundance import observed_abundance_dir, write_abundance_dir
+        from samovar.regenerate import stage_regenerate_tables
+
+        observed = pd.DataFrame({'taxid': [562, 9606], 'n_1': [9, 1], 'n_2': [7, 3]})
+        write_abundance_dir(observed_abundance_dir(root), {'toy': observed})
+        stage_regenerate_tables(root, {'table_reads_generators': ['direct', 'bootstrap'],
+                                       'N': 2, 'N_reads': 10, 'seed': 1})
+        assert json.loads((candidates / 'table_selection.json').read_text())['winner'] == 'direct'
+        assert json.loads((dest / 'table_selection.json').read_text()) == result(0.25)
+    publish = score_views._publish
+
+    def fail(page, staging, base):
+        if page.name.endswith('_mqc.json') and (base / page.relative_to(staging)).parent == mirror:
+            raise PermissionError('second report blocked')
+        return publish(page, staging, base)
+
+    with monkeypatch.context() as m:
+        m.setattr(score_views, '_publish', fail)
+        with pytest.raises(PermissionError, match='second report blocked'):
+            if two_stage:
+                table_scorers.stage_score_regenerated_tables(root, {'table_score': 'shannon_ks'})
+            else:
+                table_scorers.publish_table_scores(result(0.75), dest, {}, candidates=candidates)
+    for folder in ([dest] if two_stage else [dest, candidates]):
+        assert json.loads((folder / 'table_selection.json').read_text()) == result(0.25)
+    actual = []
+    draw = table_scorers.write_table_score_plots
+
+    def record(payload, *a, **kw):
+        actual.append(payload)
+        return draw(payload, *a, **kw)
+
+    monkeypatch.setattr(table_scorers, 'write_table_score_plots', record)
+    args.viz_style = ['cnsplots']
+    PipelineConfig.from_args(args).generate_configs(str(root))
+    assert actual == [result(0.25)]
+    assert {p: p.read_bytes() for p in before} == before
+    for folder in (primary, mirror):
+        assert (folder / 'TableScore_toy_bars.png').is_file()

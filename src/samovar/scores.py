@@ -1297,7 +1297,7 @@ def write_rank_scores(path, rows) -> None:
         writer.writerows(rows)
 
 
-def report_rank_fragments(frame, output_dir, *, rank="genus", paired_samples=(), style="altair"):
+def report_rank_fragments(frame, output_dir, *, rank="genus", paired_samples=(), style=None, defer=False):
     """Publish the existing rank scorer once for the annotation stage."""
     import hashlib
     import json
@@ -1331,7 +1331,7 @@ def report_rank_fragments(frame, output_dir, *, rank="genus", paired_samples=(),
                "description": "Rank-aware read/fragment scores; unknown truth is unscorable.",
                "plot_type": "table", "data": {str(i): row for i, row in enumerate(rows)}}
     (output / "binning_scores_mqc.json").write_text(json.dumps(payload, indent=2) + "\n")
-    publish_view(output, style, 'binning_scores')
+    publish_view(output, style, 'binning_scores', defer=defer)
     return True
 
 
