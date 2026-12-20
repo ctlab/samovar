@@ -1192,3 +1192,46 @@ def test_missing_annotator_output_includes_rule_log(tmp_path):
     text = str(caught.value)
     assert "Annotator output is missing" in text
     assert "Option o is ambiguous" in text
+
+
+@pytest.mark.parametrize('incremental', [False, True])
+def test_native_scores_bind_only_to_their_own_call(tmp_path, combiner, incremental):
+    from samovar.annotation_columns import confidence_columns
+    from samovar.annotators_wrapper import KaijuAnnotator, Kraken2Annotator
+
+    reports, ann = tmp_path / 'reports', tmp_path / 'ann'
+    reports.mkdir()
+    kaiju = reports / 's1_kaiju.kaiju.out'
+    kraken = reports / 's1_kraken2.kraken2.out'
+    kaiju.write_text('U\ta\t0\nC\tb\t562\t238\t562,561,\tp1,p2,\tMA,\n'
+                     'C\tc\t561\t0\t561,\tp3,\tMC,\n')
+    kraken.write_text('C\tb\t562\t126|126\t562:92 |:| 0:92\n'
+                      'U\ta\t0\t126|126\t0:91\nC\tc\tgenus (taxid 561)\t126\t561:92\n')
+    for name, cls, path in [('kaiju', KaijuAnnotator, kaiju), ('kraken2', Kraken2Annotator, kraken)]:
+        obj = cls(dict(run_name=name, cmd=name, db_path='.'), {})
+        frame = obj.parse_output(str(path)).set_index('seq')
+        assert str(frame.loc['b', 'taxID']) == '562'
+        if name == 'kaiju':
+            assert frame.loc['b', 'taxID_confidence'] == 238
+            assert pd.isna(frame.loc['a', 'taxID_confidence'])
+        else:
+            assert not confidence_columns(frame.columns)
+    if incremental:
+        for path in (kaiju, kraken):
+            _ingest(path, ann, reports / (path.name + '.ingested'))
+    else:
+        subprocess.check_call([str(combiner), '-i', str(reports), '-o', str(ann), '-s', '1', '--chunk-rows', '1'])
+    for restore in (False, True):
+        data = pd.read_csv(ann / 's1.annotation.csv').set_index('seq')
+        col = 'taxID_kaiju_0_confidence'
+        assert confidence_columns(data.columns) == {col: 'taxID_kaiju_0'}
+        assert data.loc['b', col] == 238 and data.loc['c', col] == 0
+        assert pd.isna(data.loc['a', col])
+        assert data.loc['b', 'taxID_kraken2_1'] == 562
+        assert data.loc['c', 'taxID_kraken2_1'] == 561
+        if not restore:
+            finalize_annotations(ann)
+            (ann / 's1.annotation.csv.tools').unlink(missing_ok=True)
+            extra = reports / 's1_z.custom_z.out'
+            _write_custom(extra, [('a', '562'), ('b', '4932')])
+            _ingest(extra, ann, reports / 'z.ingested')

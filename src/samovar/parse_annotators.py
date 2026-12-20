@@ -799,16 +799,33 @@ def _read_table_or_empty(file_path: str, columns: List[str]) -> pd.DataFrame:
 
 
 def read_kaiju_raw(file_path: str, db_path: Optional[str] = None) -> pd.DataFrame:
-    """Read raw Kaiju output file.
-    
-    Args:
-        file_path: Path to Kaiju output file
-        db_path: Optional path to Kaiju database file
-        
-    Returns:
-        DataFrame with columns: classified, seq, score, taxID, N
-    """
-    df = _read_table_or_empty(file_path, ["classified", "seq", "taxID"])
+    """Keep the per-call score in verbose Kaiju output on its native scale."""
+    columns = ["classified", "seq", "taxID"]
+    rows = []
+    verbose = None
+    if not os.path.exists(file_path):
+        return pd.DataFrame(columns=columns)
+    with open(file_path, encoding="utf-8") as handle:
+        for line in handle:
+            fields = line.rstrip("\r\n").split("\t")
+            if len(fields) < 3 or line.startswith("#"):
+                continue
+            score = None
+            if fields[0] == "C":
+                if verbose is None:
+                    verbose = len(fields) >= 7
+                if len(fields) >= 7 and fields[2] not in ("0", ""):
+                    if not verbose:
+                        raise ValueError("Mixed Kaiju output formats")
+                    score = fields[3] or None
+                    if score and not re.fullmatch("[0-9]+", score):
+                        raise ValueError("Invalid verbose Kaiju score")
+            rows.append((*fields[:3], score))
+    df = pd.DataFrame(rows, columns=columns + ["taxID_confidence"])
+    df["taxID"] = pd.to_numeric(df["taxID"])
+    if not verbose:
+        return df[columns]
+    df["taxID_confidence"] = pd.to_numeric(df["taxID_confidence"])
     return df
 
 
@@ -842,9 +859,11 @@ def read_kraken2_raw(file_path: str) -> pd.DataFrame:
     if df.empty:
         df["taxID"] = []
         return df
-    df["length"] = [re.sub(r"\|.*", "", i) for i in df["length"]]
-    df["taxID"] = [re.search(r'(?<=taxid )[0-9]*', i).group(0) for i in df["taxa"]]
-    df["taxa"] = [re.sub(r' \(.*', "", i) for i in df["taxa"]]
+    df["length"] = df["length"].astype(str).str.split("|", regex=False).str[0]
+    names = df["taxa"].astype(str)
+    named = names.str.extract(r"(?i)taxid ([0-9]+)", expand=False)
+    df["taxID"] = names.where(names.str.fullmatch("[0-9]+"), named.fillna("0"))
+    df["taxa"] = names.str.replace(r" \(.*", "", regex=True)
     return df
 
 

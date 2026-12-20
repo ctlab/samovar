@@ -1126,3 +1126,25 @@ def test_import_pytest_does_not_change_non_executable_tool_permissions(tmp_path,
     assert rc != 0
     assert binary.stat().st_mode == before
     assert "native_assembler" not in (json.loads(cfg.read_text()).get("tools") or {})
+
+
+def test_import_contract_exercises_flag_enabled_confidence(tmp_path, monkeypatch, capsys):
+    from samovar.paths import write_config
+
+    config = tmp_path / "config.json"
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(config))
+    write_config({"root": str(tmp_path), "tools": {}}, also_repo_build=False)
+    tool = tmp_path / "score_flag.py"
+    tool.write_text(
+        "from pathlib import Path\n"
+        "def main(argv):\n"
+        "    rows = 'seq\\ttaxID\\ttaxID_confidence\\nr0\\t562\\tbroken\\n' if '--emit-score' in argv "
+        "else 'seq\\ttaxID\\nr0\\t562\\n'\n"
+        "    Path(argv[argv.index('-o') + 1]).write_text(rows)\n"
+    )
+    tool.chmod(0o755)
+    before = config.read_bytes()
+    assert import_main(["--name", "score_flag", "--type", "annotator", "--exec-path", str(tool),
+                        "--flags=--emit-score", "--pytest"]) == 1
+    assert "Invalid native score" in capsys.readouterr().err
+    assert config.read_bytes() == before

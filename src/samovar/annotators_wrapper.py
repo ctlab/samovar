@@ -384,22 +384,12 @@ class Kraken2Annotator(BaseAnnotator):
         )
 
     def parse_output(self, file_path: str) -> pd.DataFrame:
-        df = _read_table_or_empty(file_path)
-        if df is None:
+        from samovar.parse_annotators import read_kraken2_raw
+
+        df = read_kraken2_raw(file_path)
+        if df.empty:
             return _empty_taxid_frame()
-        df.columns = ["classified", "seq", "taxa", "length", "k-mer"]
-
-        def extract_taxid(taxa_string):
-            if pd.isna(taxa_string):
-                return "0"
-            match = re.search(r"(?<=taxid )[0-9]*", str(taxa_string))
-            return match.group(0) if match else "0"
-
-        df["taxID"] = df["taxa"].apply(extract_taxid)
-        if "length" in df.columns:
-            df["length"] = df["length"].astype(str).str.replace(r"\|.*", "", regex=True)
-            return df[["seq", "taxID", "length"]]
-        return df[["seq", "taxID"]]
+        return df[["seq", "taxID", "length"]]
 
 
 # One kaiju-multi process once a cohort is larger than a single sample.
@@ -641,11 +631,12 @@ class KaijuAnnotator(BaseAnnotator):
         )
 
     def parse_output(self, file_path: str) -> pd.DataFrame:
-        df = _read_table_or_empty(file_path)
-        if df is None:
+        from samovar.parse_annotators import read_kaiju_raw
+
+        df = read_kaiju_raw(file_path)
+        if df.empty:
             return _empty_taxid_frame()
-        df.columns = ["classified", "seq", "taxID"]
-        return df[["seq", "taxID"]]
+        return df[[c for c in ("seq", "taxID", "taxID_confidence") if c in df]]
 
 
 class MetaPhlanAnnotator(BaseAnnotator):

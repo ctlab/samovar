@@ -489,6 +489,7 @@ std::string first_length_token(const std::string& raw) {
 }
 
 std::string extract_kraken2_taxid(const std::string& taxa) {
+    if (is_nonnegative_taxid(taxa)) return taxa;
     const std::string key = "taxid ";
     for (size_t i = 0; i + key.size() <= taxa.size(); ++i) {
         bool match = true;
@@ -952,6 +953,13 @@ bool parse_line(const std::string& line, ToolKind kind, const Schema& sch, Recor
         }
     } else {
         rec->tax[0] = normalize_taxid(f[2]);
+        if (f[0] == "C" && f.size() >= 7 && !is_unclassified_taxid(f[2])) {
+            if (rec->confidence.empty()) throw std::runtime_error("Mixed Kaiju output formats");
+            if (f[3].find_first_not_of("0123456789") != std::string::npos) {
+                throw std::runtime_error("Invalid verbose Kaiju score");
+            }
+            rec->confidence[0] = f[3];
+        }
     }
     for (char& ch : rec->seq) {
         if (ch == '\t') {
@@ -1102,6 +1110,18 @@ fs::path sort_annotator(const fs::path& input, ToolKind kind, const fs::path& tm
     }
 
     Schema sch = native_schema(kind);
+    // Inspect the first classified Kaiju row before spilling any chunks.
+    // Unclassified rows may have only three fields, even in verbose mode.
+    if (kind == ToolKind::Kaiju) {
+        std::string probe;
+        while (std::getline(in, probe)) {
+            if (probe.compare(0, 2, "C\t") != 0) continue;
+            if (split_tab(probe).size() >= 7) sch.confidence_targets.push_back("taxID");
+            break;
+        }
+        in.clear();
+        in.seekg(0);
+    }
     bool header_checked = kind != ToolKind::Custom;
     std::vector<Record> chunk;
     chunk.reserve(std::min(chunk_rows, static_cast<size_t>(65536)));

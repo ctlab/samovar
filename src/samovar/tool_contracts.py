@@ -54,7 +54,8 @@ CONTRACTS: Dict[str, Dict[str, str]] = {
         "feat_<tool>_<n>[_id]. A tool may emit only tax, only features, or both. "
         "Optional <output>_confidence columns bind to that exact tax/feature output; "
         "combined names append _confidence to its combined column. Missing values "
-        "stay missing (not zero), and confidence is never a taxonomic vote. "
+        "stay missing (not zero). Supply finite native scores without scaling or "
+        "copying between outputs. Confidence is never a taxonomic vote. "
         "taxID cells must be non-negative integers, unclassified, or GTDB tokens. "
         "Other columns are features only when named feat_*, length, GC, MAG_ID, "
         "an ACGT k-mer id, or z<n>; any other column is an error. "
@@ -401,6 +402,7 @@ def run_contract_pytest(
     tool_type: str,
     *,
     extra_args: Optional[list] = None,
+    annotator_flags: str = "",
     db_path: str = "",
 ) -> Tuple[int, str]:
     """Run the matching contract test. Return (returncode, combined output)."""
@@ -425,6 +427,8 @@ def run_contract_pytest(
     env["PYTHONPATH"] = src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env["SAMOVAR_CONTRACT_TOOL"] = str(Path(tool_path).resolve())
     env["SAMOVAR_CONTRACT_TYPE"] = group
+    if group == "annotator":
+        env["SAMOVAR_CONTRACT_FLAGS"] = annotator_flags or ""
     db = str(db_path or "").strip()
     if db:
         env["SAMOVAR_CONTRACT_DB"] = db

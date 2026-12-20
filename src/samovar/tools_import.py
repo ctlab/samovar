@@ -179,7 +179,7 @@ def warn_direct_samovar_flags(path: str, *, name: str, flags_translate: str) -> 
     if str(flags_translate or "").strip():
         return
     exe = Path(path).expanduser()
-    if exe.name == "kmcp":
+    if exe.name == "kmcp" or exe.name == name and name in {"kaiju", "kraken2"}:
         return  # Native search/profile adapter owns the SAMOVAR CLI contract.
     if not (exe.is_file() and os.access(exe, os.X_OK)):
         return
@@ -887,7 +887,8 @@ def main(argv: Optional[list] = None) -> int:
             if not db and group in {"annotator", "profiler"}:
                 db = _imported_database_path(args.name)
             try:
-                code, output = run_contract_pytest(dest, group, db_path=db)
+                options = {"annotator_flags": args.flags} if group == "annotator" and args.flags else {}
+                code, output = run_contract_pytest(dest, group, db_path=db, **options)
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 print(format_contract(group), file=sys.stderr)

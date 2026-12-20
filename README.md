@@ -137,6 +137,36 @@ the same inputs and pool settings before adding a library. If publication
 of the manifest was interrupted after generation, rerun `exec` to recover
 it from complete named libraries.
 
+### Per-output confidence
+
+An annotator supplies its own score in the TSV next to each named output.
+The following two predictions have different confidence fields and scales.
+
+```tsv
+seq	taxID_A	taxID_A_confidence	taxID_B	taxID_B_confidence
+r1	562	238	561	0.71
+r2	4932	217	4893	0.82
+```
+
+Check a custom adapter before registering it with
+`samovar tools import --type annotator --name demo --exec-path /path/to/adapter.py --flags=--emit-score --pytest`
+if it uses `--emit-score`. For a native executable named `kaiju` or `kraken2`,
+use the matching tool name and pass `--db-path /path/to/index` to the contract
+test. Include `--flags=-v` when importing verbose Kaiju or select verbose
+output at run time with `--kaiju-test "kaiju NAME -v"` where NAME is the
+registered index.
+
+* Kaiju verbose output binds its fourth field to the assigned taxID. For example,
+  the combined column is `taxID_kaiju_0_confidence`. The unscaled score depends
+  on the search mode. The hit list has no separate confidence per alternative.
+* Plain Kaiju and standard numeric or named Kraken 2 outputs supply no native
+  per-call score. The Kraken 2 confidence threshold, read lengths and k-mer
+  evidence never fill that field.
+* Each explicit taxonomic or feature output may have its own finite numeric
+  score. Leave missing cells empty. Zero is observed. These values do not
+  add votes. Only use a probability or percent scale with documented calibration
+  when explicitly configuring confidence-based consensus.
+
 ### Reconciling NCBI releases in a combined annotation table
 
 Use a separate, new CSV or TSV. Bind each taxonomic prediction column to
