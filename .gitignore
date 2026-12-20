@@ -12,6 +12,7 @@ tests_outs*/
 /samovar/*
 /samovar2/
 debug/
+methods.md
 
 .vscode/
 .Rproj.user/
