@@ -100,12 +100,12 @@ def load(root, split, samples, seen, tree):
     return frame
 
 
-def test(frame, tool, population):
+def test(frame, tool, population, names=NAMES):
     rng = np.random.default_rng(42)
     fail = frame[tool].ne(frame.true)
-    raw = frame.loc[fail, NAMES].mean() - frame.loc[~fail, NAMES].mean()
-    total = np.zeros(len(NAMES))
-    perm = np.zeros((B, len(NAMES)))
+    raw = frame.loc[fail, names].mean() - frame.loc[~fail, names].mean()
+    total = np.zeros(len(names))
+    perm = np.zeros((B, len(names)))
     weight = variable = nfail = 0
     strata = []
     for (sample, truth, amb), s in frame.groupby(['sample', 'true', 'ambiguous']):
@@ -116,13 +116,13 @@ def test(frame, tool, population):
             continue
         variable += n
         nfail += m
-        x = s[NAMES].to_numpy()
+        x = s[names].to_numpy()
         x -= x.mean(axis=0)
         total += x[f].sum(axis=0)
         weight += m * (n-m) / n
         for j in range(B):
             perm[j] += x[rng.choice(n, m, replace=False)].sum(axis=0)
-    result = pd.DataFrame(dict(feature=NAMES, n=len(frame), failures=fail.sum(),
+    result = pd.DataFrame(dict(feature=names, n=len(frame), failures=fail.sum(),
                                variable=variable, variable_failures=nfail, naive=raw.to_numpy(),
                                difference=np.nan, p=np.nan, holm=np.nan))
     if weight:
