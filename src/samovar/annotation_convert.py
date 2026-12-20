@@ -21,6 +21,7 @@ files (RFC 0.10.0; ``@TaxonomyID`` follows ``--taxonomy``).
 from __future__ import annotations
 
 import argparse
+import csv
 import importlib.util
 import subprocess
 import sys
@@ -725,9 +726,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Extra CLI flags forwarded to a custom converter (or --use-mpa-style / --taxdump)",
     )
     parser.add_argument(
+        "--source-taxdump", action="append", metavar="COLUMN=DIR",
+        help="Migrate a per-read CAT to --taxdump. Repeat for every taxID output. "
+             "Only --from annotation --to annotation, NCBI. Keep truth unchanged.",
+    )
+    parser.add_argument("--taxdump-history", metavar="JSON",
+                        help="Reviewed, pinned forward NCBI crosswalk for --source-taxdump")
+    parser.add_argument(
         "--taxdump",
         default="",
-        help="Taxonomy dump directory for --to kraken2 / cami (NCBI or GTDB)",
+        help="Target dump for migration or --to kraken2 / cami (NCBI or GTDB)",
     )
     parser.add_argument(
         "--taxonomy",
@@ -746,6 +754,18 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     try:
         formats = parse_export_formats(*(args.dest_format or []))
+        if args.source_taxdump or args.taxdump_history:
+            from samovar.taxdump_conversion import migrate_annotation
+
+            if (not args.source_taxdump or not args.taxdump_history
+                    or normalize_format(args.source_format) != "annotation" or formats != ["annotation"]
+                    or not args.taxdump or args.taxonomy.lower() != "ncbi"
+                    or args.n_reads is not None or args.converter or args.flags or args.mpa):
+                raise ValueError("--source-taxdump requires --from annotation --to annotation "
+                                 "--taxdump DIR --taxdump-history JSON without other conversions (NCBI only)")
+            print(migrate_annotation(args.input, args.output, args.source_taxdump, args.taxdump,
+                                     args.taxdump_history))
+            return 0
         if len(formats) > 1:
             written = export_annotation_formats(
                 args.input,
@@ -772,7 +792,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             mpa=args.mpa,
             taxonomy=args.taxonomy,
         )
-    except (UnknownFormatError, ValueError, FileNotFoundError) as exc:
+    except (UnknownFormatError, ValueError, OSError, csv.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     print(dest)

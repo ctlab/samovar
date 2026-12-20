@@ -137,6 +137,51 @@ the same inputs and pool settings before adding a library. If publication
 of the manifest was interrupted after generation, rerun `exec` to recover
 it from complete named libraries.
 
+### Reconciling NCBI releases in a combined annotation table
+
+Use a separate, new CSV or TSV. Bind each taxonomic prediction column to
+the NCBI dump used to build that annotator's index. Give the target dump
+explicitly. An example with two different source releases follows.
+
+```bash
+samovar convert --from annotation --to annotation -i calls.csv -o aligned.csv \
+  --source-taxdump taxID_kaiju_0=dumps/kaiju \
+  --source-taxdump taxID_kraken2_1=dumps/kraken2 --taxdump dumps/target \
+  --taxdump-history forward.json
+```
+
+Supply an independently reviewed forward NCBI crosswalk as JSON. Example
+with abbreviated SHA-256 values for one source follows.
+
+```json
+{"schema":"ncbi-forward-v1","evidence":"release history accession and revision",
+ "target_sha256":"abcd…","sources":{"1234…":{"11":"17","12":"12"}}}
+```
+
+The sources object is keyed by the SHA-256 of each raw nodes.dmp. Include
+only verified old-to-new string IDs, including verified unchanged IDs. Omit
+reused or uncertain IDs. The target digest hashes each filename in ASCII
+followed by its raw bytes, in order merged.dmp, delnodes.dmp, nodes.dmp.
+Prepare these pins from trusted snapshots. The manifest is the trust boundary.
+The converter checks it against the files and target merge chains. It cannot
+authenticate evidence or recover intervening deletions from endpoints alone.
+
+Source IDs must be active in their declared nodes.dmp. The target needs
+nodes.dmp, merged.dmp and delnodes.dmp. SAMOVAR follows target merge chains
+and checks terminal membership. It never guesses from names or ancestors.
+Unresolved, deleted or conflicting IDs produce a nonzero exit and only
+`aligned.csv.taxdump.tsv`. This dictionary records input column, source and
+target labels and file fingerprints, old and new IDs, ranks, status and
+counts. Each observed mapping is cached for the run. Review rank changes
+before scoring. A matching numeric ID alone cannot rule out historical reuse.
+Only use compatible NCBI releases and verify the source of each index.
+
+Identity, truth, features and confidence fields are copied verbatim as cell
+values. Truth must be independently aligned to the chosen reference before
+scoring. This explicit conversion leaves pipeline runs, profile units, indexes
+and installation settings unchanged.
+
+
 ### Score views
 
 By default, SAMOVAR draws one set of score figures: interactive dots with

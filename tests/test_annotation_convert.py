@@ -204,3 +204,98 @@ def test_convert_cli_multiple_to(tmp_path, monkeypatch):
     assert rc == 0
     assert list((dest / "cami").glob("*.profile"))
     assert list((dest / "kraken2_mpa").rglob("*.mpa"))
+
+
+def _dump_for_conversion(root, ids, merged=(), deleted=()):
+    root.mkdir()
+    (root / "nodes.dmp").write_text("1\t|\t1\t|\tno rank\t|\n" + "".join(
+        f"{i}\t|\t1\t|\tspecies\t|\n" for i in ids))
+    (root / "merged.dmp").write_text("".join(f"{i}\t|\t{j}\t|\n" for i, j in merged))
+    (root / "delnodes.dmp").write_text("".join(f"{i}\t|\n" for i in deleted))
+    (root / "VERSION").write_text("same-label\n")
+    return root
+
+
+def _forward_history(target, sources):
+    import hashlib
+    import json
+
+    digest = hashlib.sha256()
+    for name in ("merged.dmp", "delnodes.dmp", "nodes.dmp"):
+        digest.update(name.encode())
+        digest.update((target / name).read_bytes())
+    path = target / "history.json"
+    data = {"schema": "ncbi-forward-v1", "target_sha256": digest.hexdigest(), "evidence": "test fixture",
+            "sources": {hashlib.sha256((root / "nodes.dmp").read_bytes()).hexdigest(): mapping
+                        for root, mapping in sources.items()}}
+    path.write_text(json.dumps(data))
+    return ["--taxdump-history", str(path)]
+
+
+def test_reconcile_each_annotation_release(tmp_path):
+    import csv
+
+    left = _dump_for_conversion(tmp_path / "left", [11, 12])
+    right = _dump_for_conversion(tmp_path / "right", [17])
+    target = _dump_for_conversion(tmp_path / "new", [12, 17], [(11, 14), (14, 17)])
+    raw, out = tmp_path / "raw.csv", tmp_path / "converted.tsv"
+    raw.write_text("seq,sample,true,taxID_A_0,taxID_A_0_confidence,feat_A_0_length,taxID_B_1\n"
+                   '"a,b",01,11,11,0.70,11,17\nb,NA,12,12,,11,0\nc,NA,,11,,11,\n')
+    opts = ["--from", "annotation", "--to", "annotation", "-i", str(raw), "-o", str(out),
+            "--taxdump", str(target), "--source-taxdump", f"taxID_A_0={left}"]
+    opts += _forward_history(target, {left: {"11": "17", "12": "12"}, right: {"17": "17"}})
+    assert convert_main(opts) == 1
+    assert not out.exists()
+    opts.extend(["--source-taxdump", f"taxID_B_1={right}"])
+    assert convert_main(opts) == 0
+    assert out.read_text().splitlines()[1:] == [
+        "a,b\t01\t11\t17\t0.70\t11\t17", "b\tNA\t12\t12\t\t11\t0", "c\tNA\t\t17\t\t11\t"]
+    audit = Path(str(out) + ".taxdump.tsv")
+    with audit.open() as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    assert len({r["source_sha256"] for r in rows}) == 2
+    assert {(r["old_taxid"], r["new_taxid"], r["calls"]) for r in rows
+            if r["method"] == "merged"} == {("11", "17", "2")}
+    assert {r["method"] for r in rows} == {"same", "merged", "unclassified"}
+    assert convert_main(opts) == 1
+    assert convert_main(opts + ["--to", "abundance"]) == 1
+
+
+def test_taxdump_conversion_refuses_unknown_deleted_and_cycles(tmp_path):
+    import csv
+
+    original = _dump_for_conversion(tmp_path / "old", [11, 12, 13])
+    new = _dump_for_conversion(tmp_path / "current", [8], [(11, 19), (19, 11)], [12])
+    raw, out = tmp_path / "raw.tsv", tmp_path / "out.csv"
+    raw.write_text("seq\ttaxID_A\na\t11\nb\t12\nc\t13\nd\t8\n")
+    args = ["--from", "annotation", "--to", "annotation", "-i", str(raw), "-o", str(out),
+            "--source-taxdump", f"taxID_A={original}", "--taxdump", str(new)]
+    args += _forward_history(new, {original: {}})
+    assert convert_main(args) == 1
+    assert not out.exists()
+    with Path(str(out) + ".taxdump.tsv").open() as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    assert {r["method"] for r in rows} == {"deleted", "unknown_source", "unknown_target", "conflicting_history"}
+    assert all(not r["new_taxid"] for r in rows)
+
+
+def test_conversion_requires_continuity_and_pinned_history(tmp_path):
+    original = _dump_for_conversion(tmp_path / "old", [11, 12])
+    target = _dump_for_conversion(tmp_path / "current", [11, 12])
+    raw, out = tmp_path / "raw.csv", tmp_path / "out.csv"
+    raw.write_text("seq,taxID_A\na,11\n")
+    args = ["--from", "annotation", "--to", "annotation", "-i", str(raw), "-o", str(out),
+            "--source-taxdump", f"taxID_A={original}", "--taxdump", str(target)]
+    assert convert_main(args) == 1
+    args += _forward_history(target, {original: {"12": "12"}})
+    assert convert_main(args) == 1
+    assert not out.exists()
+    assert "unverified_history" in Path(str(out) + ".taxdump.tsv").read_text()
+    raw.write_text("seq,taxID_A\n")
+    args[7] = str(tmp_path / "empty.csv")
+    assert convert_main(args) == 0
+    assert "predictions_only_truth_unverified" in (tmp_path / "empty.csv.taxdump.tsv").read_text()
+    args[7] = str(tmp_path / "bad.csv")
+    (target / "merged.dmp").write_text("15 | 12 |\n")
+    assert convert_main(args) == 1
+    assert not Path(args[7]).exists()
