@@ -163,6 +163,13 @@ def test_annotator_contract(request, tmp_path, tiny_fastq):
                 from samovar.annotators_wrapper import KMCPAnnotator
                 native = KMCPAnnotator(dict(run_name="clf", type="kmcp", cmd=str(path), db_path=str(db), threads=1, extra=shlex.join(flags)), {})
                 subprocess.run(["bash", "-e", "-c", native.get_snakemake_shell_cmd(str(r1), str(r2), [str(out)])], check=True)
+            elif path.name.lower() == "centrifuge":
+                from samovar.annotators_wrapper import CustomAnnotator
+                for mate in (r1, r2):
+                    mate.write_text("@r0\n" + "ACGT" * 25 + "\n+\n" + "I" * 100 + "\n")
+                native = CustomAnnotator(dict(run_name="clf", type="centrifuge", cmd=str(path),
+                                               db_path=str(db), threads=1, extra=shlex.join(flags)), {}, "centrifuge")
+                subprocess.run(["bash", "-e", "-c", native.get_snakemake_shell_cmd(str(r1), str(r2), [str(out)])], check=True)
             else:
                 mates = ["-I", str(r2)]
                 if path.name.lower() == "kraken_bracken.sh":
