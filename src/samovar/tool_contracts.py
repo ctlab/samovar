@@ -403,6 +403,7 @@ def run_contract_pytest(
     *,
     extra_args: Optional[list] = None,
     annotator_flags: str = "",
+    tool_name: str = "",
     db_path: str = "",
 ) -> Tuple[int, str]:
     """Run the matching contract test. Return (returncode, combined output)."""
@@ -429,6 +430,7 @@ def run_contract_pytest(
     env["SAMOVAR_CONTRACT_TYPE"] = group
     if group == "annotator":
         env["SAMOVAR_CONTRACT_FLAGS"] = annotator_flags or ""
+    env["SAMOVAR_CONTRACT_NAME"] = str(tool_name or "").strip()
     db = str(db_path or "").strip()
     if db:
         env["SAMOVAR_CONTRACT_DB"] = db

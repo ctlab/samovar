@@ -888,7 +888,9 @@ def main(argv: Optional[list] = None) -> int:
             if not db and group in {"annotator", "profiler"}:
                 db = _imported_database_path(args.name)
             try:
-                options = {"annotator_flags": args.flags} if group == "annotator" and args.flags else {}
+                options = {"tool_name": args.name}
+                if group == "annotator" and args.flags:
+                    options["annotator_flags"] = args.flags
                 code, output = run_contract_pytest(test_dest, group, db_path=db, **options)
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)

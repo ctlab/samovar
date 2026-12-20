@@ -146,41 +146,23 @@ def test_annotator_contract(request, tmp_path, tiny_fastq):
         db = _annotator_db(request)
         if db is None:
             pytest.skip("contract needs a DB (pass --db-path or SAMOVAR_CONTRACT_DB)")
-        if path.name.lower() in {"kaiju", "kraken2"}:
-            from samovar.annotators_wrapper import KaijuAnnotator, Kraken2Annotator
-            for mate in (r1, r2):
-                mate.write_text("@r0\n" + "ACGT" * 25 + "\n+\n" + "I" * 100 + "\n")
-            kaiju = path.name.lower() == "kaiju"
-            cls = KaijuAnnotator if kaiju else Kraken2Annotator
-            native = cls(dict(run_name="clf", type=path.name.lower(), cmd=str(path), db_path=str(db),
-                              threads=1, extra=shlex.join(flags)), {})
-            outputs = [str(out)] if kaiju else [str(out) + ".report", str(out)]
-            cmd = native.get_snakemake_shell_cmd(str(r1), str(r2), outputs)
-            subprocess.run(["bash", "-e", "-c", cmd], check=True)
-            frame = native.parse_output(str(out))
-        else:
-            if path.name.lower() == "kmcp":
-                from samovar.annotators_wrapper import KMCPAnnotator
-                native = KMCPAnnotator(dict(run_name="clf", type="kmcp", cmd=str(path), db_path=str(db), threads=1, extra=shlex.join(flags)), {})
-                subprocess.run(["bash", "-e", "-c", native.get_snakemake_shell_cmd(str(r1), str(r2), [str(out)])], check=True)
-            elif path.name.lower() == "centrifuge":
-                from samovar.annotators_wrapper import CustomAnnotator
-                for mate in (r1, r2):
-                    mate.write_text("@r0\n" + "ACGT" * 25 + "\n+\n" + "I" * 100 + "\n")
-                native = CustomAnnotator(dict(run_name="clf", type="centrifuge", cmd=str(path),
-                                               db_path=str(db), threads=1, extra=shlex.join(flags)), {}, "centrifuge")
-                subprocess.run(["bash", "-e", "-c", native.get_snakemake_shell_cmd(str(r1), str(r2), [str(out)])], check=True)
-            else:
-                mates = ["-I", str(r2)]
-                if path.name.lower() == "kraken_bracken.sh":
-                    lengths = [x.name[8:-len("mers.kmer_distrib")] for x in Path(db).glob("database*mers.kmer_distrib")]
-                    length = min(int(n) for n in lengths if n.isdigit() and int(n) > 0)
-                    r1.write_text("@r0\n" + "A" * length + "\n+\n" + "I" * length + "\n")
-                    mates = []
-                subprocess.check_call([str(path), "-i", str(r1), *mates, "-d", str(db), "-o", str(out), "-t", "1", *flags])
-            from samovar.annotators_wrapper import CustomAnnotator
-            inst = CustomAnnotator({"run_name": "clf", "type": "clf", "cmd": str(path), "db_path": str(db), "threads": 1}, {}, "clf")
-            frame = inst.parse_output(str(out))
+        from samovar.annotators_wrapper import get_annotator_instance
+        tool_name = (os.environ.get("SAMOVAR_CONTRACT_NAME") or path.name).strip()
+        for mate in (r1, r2):
+            mate.write_text("@r0\n" + "ACGT" * 25 + "\n+\n" + "I" * 100 + "\n")
+        mate2 = str(r2)
+        if path.name.lower() == "kraken_bracken.sh":
+            lengths = [x.name[8:-len("mers.kmer_distrib")] for x in Path(db).glob("database*mers.kmer_distrib")]
+            length = min(int(n) for n in lengths if n.isdigit() and int(n) > 0)
+            r1.write_text("@r0\n" + "A" * length + "\n+\n" + "I" * length + "\n")
+            mate2 = ""
+        native = get_annotator_instance(tool_name, dict(run_name="clf", type=tool_name,
+                                        cmd=shlex.quote(str(path)), db_path=str(db),
+                                        threads=1, extra=shlex.join(flags)), {})
+        outputs = native.get_expected_outputs("contract", str(tmp_path))
+        command = native.get_snakemake_shell_cmd(str(r1), mate2, outputs)
+        subprocess.run(["bash", "-e", "-c", command], check=True)
+        frame = native.parse_output(next(output for output in outputs if output.endswith(".out")))
     assert "seq" in frame.columns
     from samovar.annotation_columns import confidence_columns
     import numpy as np
