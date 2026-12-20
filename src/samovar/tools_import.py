@@ -880,7 +880,8 @@ def main(argv: Optional[list] = None) -> int:
         )
         group = normalize_tool_group(args.type)
         if args.pytest:
-            print(f"Running contract pytest for {group} on {dest} …")
+            test_dest = tool_path([args.env, "", dest, group], args.exec_name or args.name)
+            print(f"Running contract pytest for {group} on {test_dest} …")
             db = str(getattr(args, "db_path", "") or "").strip()
             if not db:
                 db = os.environ.get("SAMOVAR_CONTRACT_DB", "").strip()
@@ -888,7 +889,7 @@ def main(argv: Optional[list] = None) -> int:
                 db = _imported_database_path(args.name)
             try:
                 options = {"annotator_flags": args.flags} if group == "annotator" and args.flags else {}
-                code, output = run_contract_pytest(dest, group, db_path=db, **options)
+                code, output = run_contract_pytest(test_dest, group, db_path=db, **options)
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 print(format_contract(group), file=sys.stderr)
