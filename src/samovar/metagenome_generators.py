@@ -47,6 +47,20 @@ class MissingMetagenomeGeneratorError(ValueError):
     """``tools.<name>`` is missing or is not a ``metagenome_generator``."""
 
 
+def library_template(name: Optional[str]) -> Dict[str, str]:
+    """Technology and mate layout of one generator. Names do not change the sample id."""
+    key = str(name or "").strip().lower().replace("-", "_")
+    if key in {"nanosim", "nanosim3", "ont", "nanopore", "simulator.py"}:
+        return {"technology": "ont", "layout": "se"}
+    if key in {"pacbio", "pacbio_hifi"}:
+        return {"technology": "pacbio", "layout": "se"}
+    if key in {"bgi", "mgi"}:
+        return {"technology": key, "layout": "pe"}
+    if key == "hybrid":
+        return {"technology": "hybrid", "layout": "pe"}
+    return {"technology": "illumina", "layout": "pe"}
+
+
 def resolve_metagenome_generator(name: Optional[str]) -> Tuple[str, str]:
     key = str(name or "").strip()
     if not key:
@@ -146,6 +160,11 @@ def attach_metagenome_flags(name: Optional[str], config: Dict[str, Any]) -> Dict
     else:
         cfg["extra_flags"] = merge_flag_strings(imported, existing)
     cfg["extra_argv"] = extra_flags_argv(cfg.get("extra_flags"))
+    from samovar.tool_spec import seed_from_argv
+
+    seed = seed_from_argv(cfg["extra_argv"], cfg.get("seed"))
+    if seed is not None:
+        cfg["seed"] = seed
     cfg["metagenome_generator"] = canon
     return cfg
 

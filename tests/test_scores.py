@@ -1,8 +1,7 @@
 """Accuracy purity, F1 purity, and annotator quality barplots."""
 
-import math
-
 import pandas as pd
+import numpy as np
 import pytest
 
 from samovar.kreport import KReportTaxonomy
@@ -33,7 +32,7 @@ def test_accuracy_purity_majority_within_true_taxid():
 
 
 def test_current_f1_equals_accuracy_and_macro_is_standard():
-    from samovar.scores import format_f1_caption, format_r2_caption, standard_classification_metrics
+    from samovar.scores import format_f1_caption, standard_classification_metrics
 
     true = ["A", "A", "A", "B", "B", "B"]
     pred = ["A", "A", "A", "A", "B", "B"]
@@ -48,14 +47,22 @@ def test_current_f1_equals_accuracy_and_macro_is_standard():
     caption = format_f1_caption(stats["legacy_closed_set_f1_accuracy"], std)
     assert "TP/N" in caption
     assert "F1-macro" in caption
-    assert "1 −" in format_r2_caption(0.5) or "SS" in format_r2_caption(0.5)
-    from samovar.scores import _r2_abundance
-    from samovar.viz_annotation import _r2_table
-    flat = pd.Series(["A", "A", "B", "B"])
-    assert _r2_abundance(flat, flat) == 1.0
-    assert math.isnan(_r2_abundance(flat, pd.Series(["A", "A", "A", "A"])))
-    _, plotted = _r2_table(flat, flat)
-    assert plotted == 1.0
+
+
+def test_saved_score_adapters_preserve_legacy_meaning_without_recalculation():
+    from samovar.scores import (
+        adapt_binning_scores,
+        adapt_profile_scores,
+        adapt_quality_scores,
+    )
+
+    read = adapt_quality_scores(pd.DataFrame([{"annotator": "old", "f1": 0.4, "r2": 0.3}]))
+    assert read.loc[0, "legacy_closed_set_f1_accuracy"] == 0.4
+    assert read.loc[0, "legacy_read_count_r2"] == 0.3
+    assert "r2" not in read
+    assert "not recalculated" in read.loc[0, "warning"]
+    assert adapt_profile_scores(pd.DataFrame([{"f1": 0.5}])).loc[0, "schema"] == "legacy-profile"
+    assert adapt_binning_scores(pd.DataFrame([{"f1": 0.5}])).loc[0, "schema"] == "legacy-binning"
 
 
 def test_f1_purity_penalises_external_calls_into_majority():
@@ -97,15 +104,186 @@ def test_majority_vote_prefers_classified():
         }
     )
     votes = majority_vote(df, ["kaiju", "kraken2"])
-    assert list(votes) == ["562", "562", "9606"]
+    assert list(votes) == ["562", "0", "9606"]
 
 
-def test_majority_vote_tie_keeps_the_first_column():
+def test_majority_vote_tie_abstains_independently_of_column_order():
     df = pd.DataFrame({"a": ["562", "0"], "b": ["9606", "9606"], "c": ["562", "0"]})
     assert list(majority_vote(df, ["a", "b", "c"])) == ["562", "9606"]
     tied = pd.DataFrame({"a": ["111"], "b": ["222"]})
-    assert list(majority_vote(tied, ["a", "b"])) == ["111"]
-    assert list(majority_vote(tied, ["b", "a"])) == ["222"]
+    assert list(majority_vote(tied, ["a", "b"])) == ["0"]
+    assert list(majority_vote(tied, ["b", "a"])) == ["0"]
+
+
+def test_consensus_diagnostics_excludes_truth_features_and_confidence():
+    from samovar.scores import resolve_consensus
+    frame = pd.DataFrame({
+        'seq': ['a', 'b', 'c'], 'taxID_one': [562, 562, 0],
+        'taxID_two': [9606, 562, 0], 'true': [562, 9606, 562],
+        'feat_gc': [562, 562, 562], 'taxID_two_confidence': [.9, .9, .9],
+        'taxID_SAMOVAR': [562, 562, 562],
+    })
+    result = resolve_consensus(frame, list(frame))
+    assert result.taxID_consensus.tolist() == ['0', '562', '0']
+    assert result.reason.tolist() == ['unresolved_tie', 'unique_majority', 'no_votes']
+    changed = frame.assign(true=9606)
+    pd.testing.assert_frame_equal(result, resolve_consensus(changed, list(reversed(frame.columns))))
+    assert resolve_consensus(frame, []).taxID_consensus.tolist() == ['0'] * 3
+    assert resolve_consensus(frame.iloc[:0], list(frame)).empty
+
+
+def _mean_policy(columns):
+    return {'strategy': 'mean', 'confidence': {
+        col: {'scale': 'probability', 'calibration': 'contract-probability-v1'} for col in columns}}
+
+
+def test_mean_confidence_uses_full_sample_valid_mask_and_explicit_units():
+    from samovar.scores import resolve_consensus
+    cols = ['taxID_a', 'taxID_b']
+    frame = pd.DataFrame({'seq': list('abcdef'), 'sample': ['s1'] * 3 + ['s2'] * 3,
+                          'taxID_a': [562] * 6, 'taxID_b': [9606] * 6,
+                          'taxID_a_confidence': [.9, np.nan, .3, 0, .1, np.inf],
+                          'taxID_b_confidence': [55] * 3 + [20] * 3, 'true': [562] * 6})
+    policy = _mean_policy(cols)
+    policy['confidence']['taxID_b']['scale'] = 'percent'
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['562'] * 3 + ['9606'] * 3
+    context = pd.DataFrame(result.attrs['confidence_context']).set_index(['sample', 'output'])
+    assert context.loc[('s1', 'taxID_a'), 'mean_confidence'] == pytest.approx(.6)
+    assert context.loc[('s2', 'taxID_a'), 'mean_confidence'] == pytest.approx(.05)
+    assert context.loc[('s2', 'taxID_a'), 'n_observed'] == 2
+    assert context.loc[('s2', 'taxID_a'), 'coverage'] == pytest.approx(2 / 3)
+    changed = resolve_consensus(frame.assign(true=0), list(reversed(cols)), policy)
+    assert changed.taxID_consensus.tolist() == result.taxID_consensus.tolist()
+    assert changed.selected_output.tolist() == result.selected_output.tolist()
+    # Sampling would select the .3 row, where a local/subset mean would lose.
+    sampled = score_annotators(frame.iloc[:3], cols, metrics_sample=1, seed=0, consensus=policy)
+    assert sampled.set_index('annotator').loc['SAMOVAR', 'accuracy'] == 1
+
+
+@pytest.mark.parametrize('strategy', ['mean', 'local'])
+def test_confidence_ranks_outputs_not_taxon_weight_sums_or_less_popular_candidates(strategy):
+    from samovar.scores import resolve_consensus
+    cols = ['taxID_a1', 'taxID_a2', 'taxID_b1', 'taxID_b2', 'taxID_c']
+    frame = pd.DataFrame(dict(zip(cols, [[562], [562], [9606], [9606], [4932]])))
+    for col, value in zip(cols, [.6, .6, .9, .1, 1]):
+        frame[col + '_confidence'] = value
+    policy = _mean_policy(cols)
+    policy['strategy'] = strategy
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['9606']
+    assert result.selected_output.tolist() == ['taxID_b1']
+    frame['taxID_a1_confidence'], frame['taxID_a2_confidence'] = .95, .95
+    shared = resolve_consensus(frame, list(reversed(cols)), policy)
+    assert shared.taxID_consensus.tolist() == ['562']
+    assert shared.selected_output.tolist() == ['taxID_a1']
+    # A unique vote-count winner ignores the higher-confidence minority.
+    frame['taxID_c'] = 562
+    assert resolve_consensus(frame, cols, policy).taxID_consensus.tolist() == ['562']
+
+
+def test_mean_equal_missing_and_incompatible_confidence():
+    from samovar.scores import resolve_consensus
+    cols = ['taxID_a', 'taxID_b']
+    frame = pd.DataFrame({'taxID_a': [562], 'taxID_b': [9606],
+                          'taxID_a_confidence': [.9], 'taxID_b_confidence': [.9]})
+    policy = _mean_policy(cols)
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['0']
+    assert result.confidence.isna().all()
+    frame['taxID_a_confidence'], frame['taxID_b_confidence'] = 0, np.nan
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['562']
+    assert result.confidence.tolist() == [0]
+    frame['taxID_a_confidence'] = np.inf
+    assert resolve_consensus(frame, cols, policy).reason.tolist() == ['missing_confidence']
+    frame['taxID_a_confidence'], frame['taxID_b_confidence'] = .9, .8
+    policy['confidence']['taxID_b']['calibration'] = 'incompatible-reference'
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['0']
+    assert result.reason.tolist() == ['incompatible_calibration']
+    assert resolve_consensus(frame, cols, {'strategy': 'mean'}).reason.tolist() == ['missing_confidence']
+
+
+@pytest.mark.parametrize('declaration', [
+    {'scale': 'raw', 'calibration': 'unknown'},
+    {'scale': 'probability'},
+    {'scale': 'probability', 'calibration': ''},
+])
+def test_mean_requires_an_explicit_comparable_confidence_contract(declaration):
+    from samovar.scores import normalize_consensus_config
+    with pytest.raises(ValueError, match='scale probability/percent'):
+        normalize_consensus_config({'strategy': 'mean', 'confidence': {'taxID_a': declaration}})
+
+
+@pytest.mark.parametrize('unusable', [np.nan, np.inf, -1, 2, 'invalid'])
+def test_local_confidence_overrides_mean_and_partial_values_use_mean_fallback(unusable):
+    from samovar.scores import resolve_consensus
+    cols = ['taxID_a', 'taxID_b']
+    frame = pd.DataFrame({'taxID_a': [562] * 5, 'taxID_b': [9606] * 5,
+                          'taxID_a_confidence': [.1, 1, 1, unusable, .5],
+                          'taxID_b_confidence': [.8, .1, .1, .1, .5], 'true': [562] * 5})
+    policy = {**_mean_policy(cols), 'strategy': 'local', 'fallback': 'mean'}
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['9606', '562', '562', '562', '0']
+    assert result.source.tolist() == ['local_confidence'] * 3 + ['mean_confidence', 'local_confidence']
+    assert result.fallback.tolist() == ['', '', '', 'missing_local_confidence', '']
+    assert result.loc[3, 'confidence'] == pytest.approx(.65)
+    assert result.loc[4, 'reason'] == 'unresolved_tie'
+    assert pd.isna(result.loc[4, 'confidence'])
+    other = resolve_consensus(frame.assign(true=9606), list(reversed(cols)), policy)
+    assert other.taxID_consensus.tolist() == result.taxID_consensus.tolist()
+
+
+def test_local_incompatible_calibration_is_explicit_fallback_not_raw_comparison():
+    from samovar.scores import resolve_consensus, normalize_consensus_config
+    cols = ['taxID_a', 'taxID_b']
+    policy = {**_mean_policy(cols), 'strategy': 'local'}
+    policy['confidence']['taxID_b']['calibration'] = 'another-context'
+    frame = pd.DataFrame({'taxID_a': [562], 'taxID_b': [9606],
+                          'taxID_a_confidence': [.9], 'taxID_b_confidence': [.1]})
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['0']
+    assert result.fallback.tolist() == ['incompatible_local_calibration']
+    assert result.reason.tolist() == ['incompatible_calibration']
+    with pytest.raises(ValueError, match='consensus.fallback'):
+        normalize_consensus_config({**policy, 'fallback': 'unavailable-quality-provider'})
+
+
+@pytest.mark.parametrize('strategy', ['mean', 'local'])
+def test_consensus_threshold_is_explicit_and_preserves_unique_majorities(strategy):
+    from samovar.scores import resolve_consensus
+    cols = ['taxID_a', 'taxID_b', 'taxID_c']
+    samples = ['below', 'boundary', 'majority', 'equal', 'missing', 'no_votes']
+    frame = pd.DataFrame({'sample': samples, 'taxID_a': [562] * 5 + [0],
+                          'taxID_b': [9606] * 5 + [0], 'taxID_c': [0, 0, 562, 0, 0, 0],
+                          'taxID_a_confidence': [.1, .5, 0, .7, np.nan, .9],
+                          'taxID_b_confidence': [.2, .3, .99, .7, np.inf, .9],
+                          'taxID_c_confidence': [1, 1, 0, 1, np.nan, .9]})
+    policy = {**_mean_policy(cols), 'strategy': strategy, 'min_confidence': .5}
+    result = resolve_consensus(frame, cols, policy)
+    assert result.taxID_consensus.tolist() == ['0', '562', '562', '0', '0', '0']
+    assert result.reason.tolist() == ['low_confidence', strategy + '_confidence',
+                                     'unique_majority', 'unresolved_tie', 'missing_confidence', 'no_votes']
+    assert result.confidence.dropna().tolist() == [.5]
+    assert result.abstained.tolist() == [True, False, False, True, True, True]
+    context = pd.DataFrame(result.attrs['consensus_summary']).set_index('sample')
+    assert context.n_reads.sum() == 6 and context.n_classified.sum() == 2
+    assert context.n_abstained.sum() == 4
+    assert context.loc['below', 'n_low_confidence'] == 1
+    assert context.loc['majority', 'coverage'] == 1
+    assert context.loc['missing', 'n_missing_confidence'] == 1
+    unfiltered = resolve_consensus(frame, cols, {**policy, 'min_confidence': None})
+    assert unfiltered.loc[0, 'taxID_consensus'] == '9606'
+    other = resolve_consensus(frame.assign(true=0), list(reversed(cols)), policy)
+    assert other.taxID_consensus.tolist() == result.taxID_consensus.tolist()
+
+
+@pytest.mark.parametrize('value', [True, -.1, 1.1, np.inf, np.nan, '0.5'])
+def test_consensus_threshold_requires_a_normalized_finite_value(value):
+    from samovar.scores import normalize_consensus_config
+    with pytest.raises(ValueError, match='consensus.min_confidence'):
+        normalize_consensus_config({'strategy': 'mean', 'min_confidence': value})
 
 
 def test_default_scores_skip_opal_and_split_read_types_once():
@@ -122,7 +300,7 @@ def test_default_scores_skip_opal_and_split_read_types_once():
     overall = plain[plain["read_type"] == "all"]
     assert "completeness" not in plain.columns
     assert "completeness" not in full.columns
-    assert overall["schema"].eq("read-quality-v1").all()
+    assert overall["schema"].eq("read-quality-v2").all()
     assert overall["accuracy"].tolist() == full["accuracy"].tolist()
     assert set(plain["read_type"]) == {"all", "illumina", "ont"}
     sampled = score_annotators(df.drop(columns=["read_type"]), ["kaiju"], metrics_sample=2, seed=1)
@@ -189,7 +367,7 @@ def test_false_taxids_stay_in_the_profile_counts():
     assert native["precision"] == pytest.approx(1 / 3)
     assert native["recall"] == pytest.approx(1 / 2)
     assert native["f1"] == pytest.approx(0.4)
-    assert native["l1_norm"] == pytest.approx(1.25)
+    assert native["l1_norm"] == pytest.approx(1.5)
     frame = pd.DataFrame({"true": y, "taxID_test_0": p, "sample": ["A", "A", "B", "B"]})
     table = score_annotators(frame, ["taxID_test_0"], include_consensus=False, opal=True)
     assert "opal_tp" not in table.columns and "l1_norm" not in table.columns
@@ -208,6 +386,40 @@ def test_false_taxids_stay_in_the_profile_counts():
     assert blank["fp"] == 0 and blank["fn"] == 2
     assert blank["precision"] != blank["precision"]
     assert blank["f1"] != blank["f1"]
+
+
+def test_binning_report_preserves_rank_scorer_and_summary(tmp_path, monkeypatch):
+    import json
+    from samovar.scores import report_rank_fragments
+    from samovar.repeats import _score_rows
+    import samovar.kreport
+    import samovar.taxdump
+
+    nodes = tmp_path / "nodes.dmp"
+    nodes.write_text("pinned taxonomy")
+    monkeypatch.setattr(samovar.taxdump, "nodes_dmp", lambda: nodes)
+    monkeypatch.setattr(samovar.kreport.KReportTaxonomy, "from_taxdump", lambda path: _RANK_TREE)
+    frame = pd.DataFrame({"sample": ["A"] * 5, "seq": ["a", "b", "c", "d", "e"],
+                          "true": [562, 562, 562, 562, 562],
+                          "taxID_k2_0": [562, 562, 4932, 0, 2]})
+    plots = tmp_path / "initial_annotations_plots"
+    plots.mkdir()
+    report_rank_fragments(frame, plots, rank="genus")
+    row = pd.read_csv(plots / "binning_scores.csv").iloc[0]
+    assert row["schema"] == "kraken2-rank-v1"
+    assert (row.tp, row.fp, row.fn, row.vp) == (2, 1, 1, 1)
+    assert row.f1 == pytest.approx(0.5)
+    payload = json.loads((plots / "binning_scores_mqc.json").read_text())
+    assert payload["data"]["0"]["truth_source"] == "annotation:true"
+    summary = []
+    _score_rows(summary, tmp_path, "initial", "0001", 42)
+    assert any(item["metric"] == "f1" and item["value"] == 0.5 for item in summary)
+    report_rank_fragments(frame, plots, rank="genus", paired_samples={"A"})
+    pair = pd.read_csv(plots / "binning_scores.csv").iloc[0]
+    assert pair.unit == "fragment"
+    assert (pair.tp, pair.fp, pair.fn, pair.vp, pair.total) == (2, 1, 1, 1, 5)
+    assert pair.f1 == pytest.approx(0.5)
+    assert "mate predictions unavailable" not in str(pair.reason)
 
 
 def test_same_short_name_keeps_both_profile_identities():
@@ -233,7 +445,7 @@ def test_score_annotators_without_ground_truth():
     assert "kaiju" in names and "kraken2" in names
     assert names[-1] == "SAMOVAR"
     assert table["legacy_closed_set_f1_accuracy"].isna().all()
-    assert table["r2"].isna().all()
+    assert "r2" not in table.columns
     assert (table["n_reads"] == 4).all()
 
 
@@ -271,7 +483,7 @@ def test_viz_annotation_writes_scores_barplot(tmp_path, monkeypatch, opal):
     assert "completeness" not in csv.columns
     assert "accuracy" in csv.columns
     assert "f1_macro" in csv.columns
-    assert csv["schema"].eq("read-quality-v1").all()
+    assert csv["schema"].eq("read-quality-v2").all()
     assert "legacy_closed_set_f1_accuracy" in csv.columns
     assert not (out / "opal_scores.png").exists()
     assert not (out / "opal_scores.html").exists()
@@ -283,7 +495,7 @@ def test_viz_annotation_writes_scores_barplot(tmp_path, monkeypatch, opal):
         assert arr.shape[1] >= 1400, f"{name} width {arr.shape[1]} is too low-res"
         assert arr.shape[0] >= 700, f"{name} height {arr.shape[0]} is too low-res"
     assert "legacy_closed_set_f1_accuracy" in csv.columns
-    assert "r2" in csv.columns
+    assert "r2" not in csv.columns
     assert "SAMOVAR" in set(csv["annotator"].astype(str))
     assert "consensus" not in set(csv["annotator"].astype(str))
 
@@ -326,11 +538,10 @@ def test_selected_metrics_skip_unused_computations(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("disabled metric was computed")
     monkeypatch.setattr(scores, "annotation_scores", forbidden)
-    monkeypatch.setattr(scores, "_r2_abundance", forbidden)
     frame = pd.DataFrame({"kaiju": ["562", "0"], "true": ["562", "562"]})
     result = scores.score_annotators(frame, ["kaiju"], metrics=["accuracy"])
     assert result.loc[0, "accuracy"] == 0.5
-    assert result["r2"].isna().all()
+    assert "r2" not in result.columns
     assert "f1_purity" not in result.columns
     assert result.loc[0, "n_reads"] == 2
 

@@ -41,6 +41,31 @@ namespace {
 constexpr size_t kDefaultChunk = 500000;
 constexpr size_t kIoBuf = 1 << 20;
 
+void arm_buffer(std::ios& stream, std::vector<char>& buf);
+
+// NFS reports EBUSY or ENOENT when renaming a file that has just been closed.
+void publish_rename(const fs::path& from, const fs::path& to) {
+    std::error_code ec;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        fs::rename(from, to, ec);
+        if (!ec) {
+            return;
+        }
+        if (attempt + 1 < 5) {
+            ::usleep(200000);
+        }
+    }
+    throw std::filesystem::filesystem_error("combine_annotations rename", to, ec);
+}
+
+void require_nonempty(const fs::path& path) {
+    std::error_code ec;
+    auto size = fs::file_size(path, ec);
+    if (ec || size == 0) {
+        throw std::runtime_error("Sorted annotator is empty: " + path.string());
+    }
+}
+
 enum class ToolKind { Kaiju, Kraken, Kraken2, Custom };
 
 std::string trim_cr(std::string s) {
@@ -75,20 +100,24 @@ std::vector<std::string> split_tab(const std::string& line) {
 struct Schema {
     std::vector<std::string> tax_ids;
     std::vector<std::string> feat_ids;
+    std::vector<std::string> confidence_targets;
     int seq_col = 0;
     std::vector<int> tax_cols;
     std::vector<int> feat_cols;
+    std::vector<int> confidence_cols;
 };
 
 struct Record {
     std::string seq;
     std::vector<std::string> tax;
     std::vector<std::string> feat;
+    std::vector<std::string> confidence;
 };
 
 void resize_record(Record* rec, const Schema& sch) {
     rec->tax.assign(sch.tax_ids.size(), "0");
     rec->feat.assign(sch.feat_ids.size(), "");
+    rec->confidence.assign(sch.confidence_targets.size(), "");
 }
 
 std::string drop_prefix_ci(const std::string& name, const std::string& prefix) {
@@ -229,6 +258,13 @@ std::string feat_header_id(const std::string& h) {
     return id == h ? h : id;
 }
 
+bool is_confidence_header(const std::string& h) {
+    const std::string low = to_lower(h);
+    const std::string suffix = "_confidence";
+    return low != "feat_confidence" && low.size() > suffix.size() &&
+           low.compare(low.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 Schema schema_from_header(const std::vector<std::string>& header) {
     Schema s;
     s.seq_col = 0;
@@ -240,6 +276,19 @@ Schema schema_from_header(const std::vector<std::string>& header) {
             continue;
         }
         if (is_skip_header(header[i])) {
+            continue;
+        }
+        if (is_confidence_header(header[i])) {
+            std::string target = header[i].substr(0, header[i].size() - 11);
+            if (std::find(header.begin(), header.end(), target) == header.end() ||
+                is_confidence_header(target) ||
+                (!is_tax_header(target) && !is_allowed_feature_header(target))) {
+                throw std::runtime_error("Confidence column has no tax/feature output: " + header[i]);
+            }
+            std::string prefix = is_tax_header(target) ? "taxID" : "feat";
+            std::string id = is_tax_header(target) ? tax_header_id(target) : feat_header_id(target);
+            s.confidence_targets.push_back(prefix + (id.empty() ? "" : "_" + id));
+            s.confidence_cols.push_back(static_cast<int>(i));
             continue;
         }
         if (is_tax_header(header[i])) {
@@ -296,6 +345,10 @@ void write_schema(std::ostream& out, const Schema& s) {
     for (const auto& id : s.feat_ids) {
         out << '\t' << id;
     }
+    out << "\tCONF\t" << s.confidence_targets.size();
+    for (const auto& target : s.confidence_targets) {
+        out << '\t' << target;
+    }
     out << '\n';
 }
 
@@ -306,6 +359,7 @@ bool parse_schema_line(const std::string& line, Schema* s) {
     auto f = split_tab(line);
     s->tax_ids.clear();
     s->feat_ids.clear();
+    s->confidence_targets.clear();
     size_t i = 1;
     if (i < f.size() && to_lower(f[i]) == "tax") {
         ++i;
@@ -337,6 +391,15 @@ bool parse_schema_line(const std::string& line, Schema* s) {
     for (int k = 0; k < n_feat && i < f.size(); ++k) {
         s->feat_ids.push_back(f[i++]);
     }
+    if (i < f.size() && f[i] == "CONF") {
+        ++i;
+        if (i >= f.size()) return false;
+        int n_conf = std::stoi(f[i++]);
+        for (int k = 0; k < n_conf && i < f.size(); ++k) {
+            s->confidence_targets.push_back(f[i++]);
+        }
+        if (static_cast<int>(s->confidence_targets.size()) != n_conf) return false;
+    }
     return true;
 }
 
@@ -349,6 +412,11 @@ std::string combined_col(const std::string& prefix, const std::string& tool, siz
     return base + "_" + id;
 }
 
+std::string combined_confidence_col(const std::string& target, const std::string& tool, size_t i) {
+    const bool tax = is_tax_header(target);
+    return combined_col(tax ? "taxID" : "feat", tool, i,
+                        tax ? tax_header_id(target) : feat_header_id(target)) + "_confidence";
+}
 
 struct Options {
     std::string input_dir;
@@ -838,6 +906,10 @@ bool fill_from_fields(const std::vector<std::string>& f, const Schema& sch, Reco
             rec->feat[i] = val;
         }
     }
+    for (size_t i = 0; i < sch.confidence_cols.size(); ++i) {
+        int c = sch.confidence_cols[i];
+        if (c >= 0 && c < static_cast<int>(f.size())) rec->confidence[i] = f[static_cast<size_t>(c)];
+    }
     for (char& ch : rec->seq) {
         if (ch == '\t') {
             ch = ' ';
@@ -897,6 +969,9 @@ void write_tsv_record(std::ostream& out, const Record& r) {
     for (const auto& feat : r.feat) {
         out << '\t' << feat;
     }
+    for (const auto& confidence : r.confidence) {
+        out << '\t' << confidence;
+    }
     out << '\n';
 }
 
@@ -918,6 +993,9 @@ bool read_tsv_record(std::istream& in, const Schema& sch, Record* rec) {
     }
     for (size_t k = 0; k < rec->feat.size(); ++k) {
         rec->feat[k] = i < f.size() ? f[i++] : "";
+    }
+    for (size_t k = 0; k < rec->confidence.size(); ++k) {
+        rec->confidence[k] = i < f.size() ? f[i++] : "";
     }
     return true;
 }
@@ -950,13 +1028,19 @@ fs::path write_run(const fs::path& dir, size_t idx, std::vector<Record>& recs, c
         return a.seq < b.seq;
     });
     fs::path path = dir / ("run_" + std::to_string(idx) + ".tsv");
-    std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
-    std::vector<char> buf(kIoBuf);
-    out.rdbuf()->pubsetbuf(buf.data(), static_cast<std::streamsize>(buf.size()));
+    std::vector<char> buf;
+    std::ofstream out;
+    arm_buffer(out, buf);
+    out.open(path, std::ios::out | std::ios::binary | std::ios::trunc);
     write_schema(out, sch);
     for (const Record& r : recs) {
         write_tsv_record(out, r);
     }
+    out.flush();
+    if (!out) {
+        throw std::runtime_error("Cannot write sorted run " + path.string());
+    }
+    require_nonempty(path);
     return path;
 }
 
@@ -983,9 +1067,10 @@ fs::path merge_runs(const std::vector<fs::path>& runs, const fs::path& out_path,
             heap.push(Item{std::move(r), i});
         }
     }
-    std::ofstream out(out_path, std::ios::out | std::ios::binary | std::ios::trunc);
-    std::vector<char> buf(kIoBuf);
-    out.rdbuf()->pubsetbuf(buf.data(), static_cast<std::streamsize>(buf.size()));
+    std::vector<char> buf;
+    std::ofstream out;
+    arm_buffer(out, buf);
+    out.open(out_path, std::ios::out | std::ios::binary | std::ios::trunc);
     write_schema(out, sch);
     while (!heap.empty()) {
         Item cur = heap.top();
@@ -996,6 +1081,11 @@ fs::path merge_runs(const std::vector<fs::path>& runs, const fs::path& out_path,
             heap.push(Item{std::move(nxt), cur.src});
         }
     }
+    out.flush();
+    if (!out) {
+        throw std::runtime_error("Cannot write merged annotator " + out_path.string());
+    }
+    require_nonempty(out_path);
     return out_path;
 }
 
@@ -1003,9 +1093,13 @@ fs::path sort_annotator(const fs::path& input, ToolKind kind, const fs::path& tm
                         size_t chunk_rows, size_t file_index) {
     fs::path work = tmp / ("ann_" + std::to_string(file_index));
     fs::create_directories(work);
-    std::ifstream in(input, std::ios::in | std::ios::binary);
-    std::vector<char> buf(kIoBuf);
-    in.rdbuf()->pubsetbuf(buf.data(), static_cast<std::streamsize>(buf.size()));
+    std::vector<char> buf;
+    std::ifstream in;
+    arm_buffer(in, buf);
+    in.open(input, std::ios::in | std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("Cannot read annotator " + input.string());
+    }
 
     Schema sch = native_schema(kind);
     bool header_checked = kind != ToolKind::Custom;
@@ -1047,13 +1141,16 @@ fs::path sort_annotator(const fs::path& input, ToolKind kind, const fs::path& tm
     if (runs.empty()) {
         std::ofstream out(sorted, std::ios::trunc);
         write_schema(out, sch);
-        return sorted;
+        out.flush();
+        if (!out) {
+            throw std::runtime_error("Cannot write sorted annotator " + sorted.string());
+        }
+    } else if (runs.size() == 1) {
+        publish_rename(runs[0], sorted);
+    } else {
+        merge_runs(runs, sorted, sch);
     }
-    if (runs.size() == 1) {
-        fs::rename(runs[0], sorted);
-        return sorted;
-    }
-    merge_runs(runs, sorted, sch);
+    require_nonempty(sorted);
     return sorted;
 }
 
@@ -1135,9 +1232,10 @@ void merge_sample(const std::vector<fs::path>& sorted, const std::vector<std::st
     for (const auto& p : sorted) {
         streams.emplace_back(p);
     }
-    std::ofstream out(csv_path, std::ios::out | std::ios::binary | std::ios::trunc);
-    std::vector<char> buf(kIoBuf);
-    out.rdbuf()->pubsetbuf(buf.data(), static_cast<std::streamsize>(buf.size()));
+    std::vector<char> buf;
+    std::ofstream out;
+    arm_buffer(out, buf);
+    out.open(csv_path, std::ios::out | std::ios::binary | std::ios::trunc);
 
     out << "seq";
     for (size_t i = 0; i < streams.size(); ++i) {
@@ -1147,6 +1245,9 @@ void merge_sample(const std::vector<fs::path>& sorted, const std::vector<std::st
         }
         for (const auto& id : sch.feat_ids) {
             out << ',' << csv_escape(combined_col("feat", tools[i], i, id));
+        }
+        for (const auto& target : sch.confidence_targets) {
+            out << ',' << csv_escape(combined_confidence_col(target, tools[i], i));
         }
     }
     out << ",length,true,read_type\n";
@@ -1209,11 +1310,18 @@ void merge_sample(const std::vector<fs::path>& sorted, const std::vector<std::st
                     }
                     out << ',' << csv_escape(feat);
                 }
+                for (size_t k = 0; k < sch.confidence_targets.size(); ++k) {
+                    out << ',' << csv_escape(rec && k < rec->confidence.size() ? rec->confidence[k] : "");
+                }
             }
             out << ',' << csv_escape(length) << ',' << csv_escape(true_taxid_for(min_seq, truth))
                 << ',' << csv_escape(extract_read_type(min_seq)) << '\n';
             ++n;
         }
+    }
+    out.flush();
+    if (!out) {
+        throw std::runtime_error("Cannot write annotation table " + csv_path.string());
     }
     std::cerr << "Exported " << csv_path.filename().string() << " (" << n << " rows)\n";
 }
@@ -1223,6 +1331,7 @@ struct SavedTool {
     std::string tool;
     std::vector<std::string> tax_ids;
     std::vector<std::string> feat_ids;
+    std::vector<std::string> confidence_targets;
 };
 
 fs::path tools_sidecar(const fs::path& csv) { return fs::path(csv.string() + ".tools"); }
@@ -1324,6 +1433,9 @@ std::vector<SavedTool> read_sidecar(const fs::path& csv) {
         auto feat = take_ids(n_feat, f.size() > 5 ? f[5] : "");
         tool.tax_ids = std::move(tax);
         tool.feat_ids = std::move(feat);
+        if (f.size() > 6) {
+            tool.confidence_targets = take_ids(std::stoi(f[6]), f.size() > 7 ? f[7] : "");
+        }
         tools.push_back(std::move(tool));
     }
     return tools;
@@ -1336,17 +1448,27 @@ fs::path staging_path(const fs::path& dest) {
     return root / (dest.filename().string() + ".tmp");
 }
 
-void write_sidecar(const fs::path& csv, const std::vector<SavedTool>& tools) {
-    fs::path dest = tools_sidecar(csv);
-    fs::path tmp = staging_path(dest);
-    std::ofstream out(tmp, std::ios::trunc);
+void write_sidecar_body(std::ostream& out, const std::vector<SavedTool>& tools) {
     for (const auto& tool : tools) {
         out << tool.filename << '\t' << tool.tool << '\t' << tool.tax_ids.size() << '\t'
             << tool.feat_ids.size() << '\t' << join_pipe(tool.tax_ids) << '\t' << join_pipe(tool.feat_ids)
+            << '\t' << tool.confidence_targets.size() << '\t' << join_pipe(tool.confidence_targets)
             << '\n';
     }
-    out.close();
-    fs::rename(tmp, dest);
+}
+
+void write_sidecar(const fs::path& csv, const std::vector<SavedTool>& tools) {
+    fs::path dest = tools_sidecar(csv);
+    fs::path tmp = staging_path(dest);
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        write_sidecar_body(out, tools);
+        out.flush();
+        if (!out) {
+            throw std::runtime_error("Cannot write tools sidecar " + tmp.string());
+        }
+    }
+    publish_rename(tmp, dest);
 }
 
 SavedTool tool_from_sorted(const fs::path& sorted, const std::string& filename, const std::string& tool) {
@@ -1359,6 +1481,7 @@ SavedTool tool_from_sorted(const fs::path& sorted, const std::string& filename, 
     saved.tool = tool;
     saved.tax_ids = in.schema().tax_ids;
     saved.feat_ids = in.schema().feat_ids;
+    saved.confidence_targets = in.schema().confidence_targets;
     return saved;
 }
 
@@ -1372,6 +1495,7 @@ fs::path explode_tool(const fs::path& csv, const SavedTool& tool, size_t col0, c
     Schema sch;
     sch.tax_ids = tool.tax_ids;
     sch.feat_ids = tool.feat_ids;
+    sch.confidence_targets = tool.confidence_targets;
     write_schema(out, sch);
     std::string line;
     while (std::getline(in, line)) {
@@ -1387,6 +1511,7 @@ fs::path explode_tool(const fs::path& csv, const SavedTool& tool, size_t col0, c
         rec.seq = fields[0];
         rec.tax.assign(tool.tax_ids.size(), "0");
         rec.feat.assign(tool.feat_ids.size(), "");
+        rec.confidence.assign(tool.confidence_targets.size(), "");
         for (size_t k = 0; k < tool.tax_ids.size(); ++k) {
             size_t col = col0 + k;
             rec.tax[k] = col < fields.size() ? fields[col] : "0";
@@ -1394,6 +1519,10 @@ fs::path explode_tool(const fs::path& csv, const SavedTool& tool, size_t col0, c
         for (size_t k = 0; k < tool.feat_ids.size(); ++k) {
             size_t col = col0 + tool.tax_ids.size() + k;
             rec.feat[k] = col < fields.size() ? fields[col] : "";
+        }
+        for (size_t k = 0; k < tool.confidence_targets.size(); ++k) {
+            size_t col = col0 + tool.tax_ids.size() + tool.feat_ids.size() + k;
+            rec.confidence[k] = col < fields.size() ? fields[col] : "";
         }
         write_tsv_record(out, rec);
     }
@@ -1497,7 +1626,7 @@ int run_append(const Options& opt) {
             size_t index = 1;
             std::vector<std::pair<SavedTool, fs::path>> exploded;
             for (const auto& tool : original) {
-                size_t width = tool.tax_ids.size() + tool.feat_ids.size();
+                size_t width = tool.tax_ids.size() + tool.feat_ids.size() + tool.confidence_targets.size();
                 if (tool.filename == opt.add_name) {
                     col += width;
                     continue;
@@ -1534,7 +1663,7 @@ int run_append(const Options& opt) {
         }
         fs::path tmp_csv = staging_path(out_csv);
         merge_sample(sorted, names, tmp_csv, truth_ptr);
-        fs::rename(tmp_csv, out_csv);
+        publish_rename(tmp_csv, out_csv);
         write_sidecar(out_csv, tools);
     } catch (const std::exception& ex) {
         std::cerr << "combine_annotations append failed: " << ex.what() << "\n";
@@ -1592,7 +1721,7 @@ int run_retrue(const Options& opt) {
     }
     in.close();
     out.close();
-    fs::rename(tmp, csv);
+    publish_rename(tmp, csv);
     return 0;
 }
 
@@ -1657,6 +1786,7 @@ std::vector<SavedTool> tools_from_header(const std::vector<std::string>& header)
     struct Spec {
         std::vector<std::string> tax_ids;
         std::vector<std::string> feat_ids;
+        std::vector<std::string> confidence_targets;
     };
     std::map<std::pair<int, std::string>, Spec> groups;
     for (const auto& name : header) {
@@ -1670,7 +1800,11 @@ std::vector<SavedTool> tools_from_header(const std::vector<std::string>& header)
         }
         auto& spec = groups[{std::stoi(match[3].str()), match[2].str()}];
         std::string ident = match.size() > 4 && match[4].matched ? match[4].str() : "";
-        if (match[1].str() == "taxID") {
+        if (is_confidence_header(name) &&
+            std::find(header.begin(), header.end(), name.substr(0, name.size() - 11)) != header.end()) {
+            std::string id = ident == "confidence" ? "" : ident.substr(0, ident.size() - 11);
+            spec.confidence_targets.push_back(match[1].str() + (id.empty() ? "" : "_" + id));
+        } else if (match[1].str() == "taxID") {
             spec.tax_ids.push_back(ident);
         } else {
             spec.feat_ids.push_back(ident);
@@ -1687,6 +1821,7 @@ std::vector<SavedTool> tools_from_header(const std::vector<std::string>& header)
         tool.tool = item.first.second;
         tool.tax_ids = item.second.tax_ids;
         tool.feat_ids = item.second.feat_ids;
+        tool.confidence_targets = item.second.confidence_targets;
         tools.push_back(std::move(tool));
         ++position;
     }
@@ -1701,6 +1836,9 @@ std::vector<std::string> restore_columns(const std::vector<SavedTool>& tools) {
         }
         for (const auto& ident : tools[index].feat_ids) {
             columns.push_back(combined_col("feat", tools[index].tool, index, ident));
+        }
+        for (const auto& target : tools[index].confidence_targets) {
+            columns.push_back(combined_confidence_col(target, tools[index].tool, index));
         }
     }
     columns.push_back("length");
@@ -1803,7 +1941,7 @@ int run_restore(const Options& opt) {
             }
             return 0;
         }
-        fs::rename(tmp, csv);
+        publish_rename(tmp, csv);
     } catch (const std::exception& ex) {
         std::cerr << "combine_annotations restore failed: " << ex.what() << "\n";
         return 1;
@@ -1937,7 +2075,7 @@ int run_finalize(const Options& opt) {
         if (!out) {
             throw std::runtime_error("Cannot write " + tmp.string());
         }
-        fs::rename(tmp, dest);
+        publish_rename(tmp, dest);
         if (!opt.keep_parts) {
             for (const auto& path : parts) {
                 fs::remove(path);

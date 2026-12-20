@@ -421,13 +421,16 @@ def ready_catalog_database(
     if not path.is_dir():
         return ""
     kind = str(tool or "").strip().lower()
-    if kind == "kraken2":
-        ready = (path / "hash.k2d").is_file() or (path / "taxo.k2d").is_file()
-    elif kind == "kaiju":
-        ready = any(path.glob("*.fmi"))
-    else:
-        ready = any(path.iterdir())
-    return str(path) if ready else ""
+    markers = {"kraken2": ("hash.k2d", "taxo.k2d", "opts.k2d"), "kaiju": ("*.fmi",),
+               "kraken": ("database.kdb",), "krakenuniq": ("database.kdb",),
+               "krakenunique": ("database.kdb",)}.get(kind)
+    if markers:
+        # Official archives may wrap the index in one directory.
+        for folder in [path, *(child for child in path.iterdir() if child.is_dir())]:
+            if all(any(p.is_file() for p in folder.glob(marker)) for marker in markers):
+                return str(folder)
+        return ""
+    return str(path) if any(path.iterdir()) else ""
 
 
 def lookup_database_record(

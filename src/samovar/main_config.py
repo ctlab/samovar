@@ -79,6 +79,7 @@ TOOL_GROUPS = (
     "mag_homology",
     "mag_mapping",
     "feature_importance",
+    "resampling",
     "workflow",
 )
 
@@ -136,6 +137,8 @@ TOOL_GROUP_ALIASES: Dict[str, str] = {
     "reprofile": "reprofiler",
     "reprofiler": "reprofiler",
     "reprofiling": "reprofiler",
+    "resampling": "resampling",
+    "resample": "resampling",
     "feature_importance": "feature_importance",
     "feature-importance": "feature_importance",
     "featureimportance": "feature_importance",
@@ -599,6 +602,7 @@ def set_tool(
     flags_translate: Any = None,
     version: Optional[str] = None,
     citation: Any = None,
+    hybrid: Any = None,
 ) -> Dict[str, Any]:
     from samovar.tool_spec import (
         bare_tool_name,
@@ -659,6 +663,9 @@ def set_tool(
         rec["citation"] = prev_cites
     if rec.get("citation") == []:
         rec.pop("citation", None)
+    kept_hybrid = hybrid if hybrid is not None else previous.get("hybrid")
+    if isinstance(kept_hybrid, dict) and kept_hybrid.get("roles"):
+        rec["hybrid"] = kept_hybrid
     if not rec["lazy-install"]:
         from samovar.tool_spec import lazy_install_for
 
@@ -669,8 +676,10 @@ def set_tool(
         rec["flags-translate"] = dict(DEFAULT_FLAGS_TRANSLATE.get(bare) or {})
     ver = str(version or key_ver or previous.get("_version") or "").strip()
     if not ver and rec["exec"]["path"] and bare not in {"samovar"}:
-        ver = probe_tool_version(rec["exec"]["path"], bare)
-    disk_key = join_tool_key(bare or name, ver)
+        ver = probe_tool_version(rec["exec"]["path"], bare) or "unknown"
+    if ver == "unknown":
+        rec["version"] = "unknown"
+    disk_key = join_tool_key(bare or name, "" if ver == "unknown" else ver)
     for stored in list(tools):
         if bare_tool_name(stored) == bare:
             tools.pop(stored, None)
@@ -1223,6 +1232,7 @@ def apply_legacy_updates(cfg: Dict[str, Any], updates: Dict[str, Any]) -> Dict[s
                         flags_translate=rec.get("flags-translate"),
                         version=str(rec.get("_version") or ""),
                         citation=rec.get("citation"),
+                        hybrid=rec.get("hybrid"),
                     )
             continue
         if key == "tool_envs":
@@ -1680,7 +1690,6 @@ def _tools_for_disk(cfg: Dict[str, Any]) -> Dict[str, Any]:
         join_tool_key,
         lazy_install_for,
         parse_tool_record,
-        probe_tool_version,
         split_tool_key,
     )
     from samovar.version import get_version
@@ -1697,9 +1706,11 @@ def _tools_for_disk(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if bare == "samovar" and not ver:
             ver = get_version()
         elif not ver and exe.get("path") and bare not in {"samovar"}:
-            ver = probe_tool_version(str(exe.get("path")), bare, cfg=cfg)
+            ver = "unknown"
+        if ver == "unknown":
+            rec["version"] = "unknown"
         if not rec.get("lazy-install"):
-            rec["lazy-install"] = lazy_install_for(bare, ver)
+            rec["lazy-install"] = lazy_install_for(bare, "" if ver == "unknown" else ver)
         if not rec.get("flags-translate"):
             rec["flags-translate"] = dict(DEFAULT_FLAGS_TRANSLATE.get(bare) or {})
         rec["exec"] = {
@@ -1709,7 +1720,7 @@ def _tools_for_disk(cfg: Dict[str, Any]) -> Dict[str, Any]:
         }
         rec["type"] = rec.get("type") or tool_group_for(bare)
         rec["flags"] = str(rec.get("flags") or "")
-        key = join_tool_key(bare, ver)
+        key = join_tool_key(bare, "" if ver == "unknown" else ver)
         out[key] = rec
     return out
 

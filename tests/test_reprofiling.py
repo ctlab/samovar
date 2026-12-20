@@ -49,13 +49,17 @@ class TestReprofiling(unittest.TestCase):
 
     def test_preprocess_data(self):
         """Test data preprocessing"""
-        processed_df = preprocess_data(self.test_data.copy())
+        source = self.test_data.copy()
+        source['taxid_annotator1_confidence'] = [np.nan, 0.0] * 8
+        processed_df = preprocess_data(source)
+        self.assertEqual(processed_df['taxid_annotator1_confidence'].tolist(), [-1.0, 0.0] * 8)
         
         # Check if seq column is removed
         self.assertNotIn('seq', processed_df.columns)
         
         # Check if taxID columns are converted to numeric
-        taxid_cols = [col for col in processed_df.columns if col.startswith('taxid_')]
+        from samovar.annotation_columns import is_tax_column
+        taxid_cols = [col for col in processed_df.columns if is_tax_column(col)]
         for col in taxid_cols:
             self.assertTrue(pd.api.types.is_numeric_dtype(processed_df[col]))
         
@@ -76,6 +80,15 @@ class TestReprofiling(unittest.TestCase):
         processed = preprocess_data(df)
         self.assertTrue(pd.api.types.is_integer_dtype(processed['feat_assembly_0_MAG_ID']))
         self.assertEqual(processed['feat_assembly_0_MAG_ID'].nunique(), 2)
+
+    def test_confidence_tracks_normalized_tax_output(self):
+        frame = pd.DataFrame({
+            'taxID_demo_0': [562, np.nan],
+            'taxID_demo_0_confidence': [0.9, np.nan],
+        })
+        processed = preprocess_data(frame, drop_missing_true=False)
+        self.assertEqual(processed['taxid_demo_confidence'].tolist(), [0.9, -1])
+        self.assertNotIn('taxID_demo_0_confidence', processed)
 
     def test_train_models(self):
         """Test model training functionality"""
@@ -213,8 +226,8 @@ class TestReprofiling(unittest.TestCase):
         self.assertIsNotNone(best)
         self.assertTrue(metrics)
 
-    def test_passthrough_reprofile_tables(self):
-        from samovar.reprofiling import passthrough_reprofile_tables
+    def test_missing_training_truth_does_not_copy_true(self):
+        from samovar.reprofilers import EmptyReprofileError, run_builtin_reprofiler
         import tempfile
         from pathlib import Path
 
@@ -222,13 +235,21 @@ class TestReprofiling(unittest.TestCase):
             src = Path(raw) / "in"
             dst = Path(raw) / "out"
             src.mkdir()
-            pd.DataFrame({"taxid_a": [1, 2], "true": [562, 562]}).to_csv(
-                src / "sample.annotation.csv", index=False
+            original = pd.DataFrame(
+                {"seq": ["r1", "r2"], "taxID_tool_0": [0, 0], "true": [562, 9606]}
             )
-            n = passthrough_reprofile_tables(str(src), str(dst))
-            self.assertEqual(n, 1)
-            out = pd.read_csv(dst / "sample_reprofiled.csv")
-            self.assertEqual(list(out["taxid_SAMOVAR"]), [562, 562])
+            original.to_csv(src / "A.annotation.csv", index=False)
+            with self.assertRaises(EmptyReprofileError):
+                run_builtin_reprofiler(
+                    "random_forest",
+                    pd.DataFrame(),
+                    {},
+                    None,
+                    {"initial_dir": str(src), "output_dir": str(dst)},
+                )
+            self.assertEqual(pd.read_csv(src / "A.annotation.csv").to_dict("list"), original.to_dict("list"))
+            self.assertFalse(dst.exists())
+            self.assertFalse(any(src.rglob("*SAMOVAR*")))
 
     @pytest.mark.optional
     def test_fit_uses_prepare_cores(self):
@@ -360,4 +381,4 @@ class TestReprofiling(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main() 
+    unittest.main()

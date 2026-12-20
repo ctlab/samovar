@@ -76,11 +76,12 @@ def test_build_kraken2_example_omit_skips_escherichia(tmp_path):
 def test_build_kaiju_example_omit_skips_phix(tmp_path):
     genomes = _tiny_genome_dir(tmp_path)
     cfg = tmp_path / "db.yaml"
-    cfg.write_text(yaml.dump({"input_dir": [str(genomes)], "output_dir": str(tmp_path / "prep")}))
+    cfg.write_text(yaml.dump({"input_dir": [str(genomes)], "output_dir": str(tmp_path / "prep"), "fetch_missing": False}))
     db_path = tmp_path / "kaiju_db"
     added = []
 
     def fake_add(input_file, taxid, db_path="kaiju_db", protein=False, fetch_missing=True):
+        assert fetch_missing is False
         added.append(str(taxid))
         Path(db_path).mkdir(parents=True, exist_ok=True)
         lib = Path(db_path) / "library.faa"

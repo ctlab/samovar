@@ -256,8 +256,197 @@ def test_drop_r2_when_source_is_single_end(tmp_path):
     assert kept.is_file()
 
 
+def _record(name, base):
+    return f"@{name}\n{base}\n+\n{'I' * len(base)}\n"
+
+
+def test_deinterleave_one_group_keeps_the_other(tmp_path):
+    from samovar.seqio import deinterleave_marked_groups
+
+    illumina = tmp_path / "1_illumina.fastq"
+    illumina.write_text(_record("a/1", "AA") + _record("a/2", "TT") + _record("b/1", "CC") + _record("b/2", "GG"))
+    ont = tmp_path / "1_ont.fastq"
+    ont.write_text(_record("ont", "NNNN"))
+    source = tmp_path / "input"
+    source.mkdir()
+    illumina_src = source / illumina.name
+    illumina_src.write_text(illumina.read_text())
+    written = deinterleave_marked_groups(tmp_path, ["illumina"])
+    assert [p.name for p in written] == ["1_illumina_R1.fastq", "1_illumina_R2.fastq"]
+    assert (tmp_path / "1_illumina_R1.fastq").read_text() == _record("a/1", "AA") + _record("b/1", "CC")
+    assert (tmp_path / "1_illumina_R2.fastq").read_text() == _record("a/2", "TT") + _record("b/2", "GG")
+    parked = tmp_path / ".interleaved" / "1_illumina.fastq"
+    assert parked.read_text() == illumina_src.read_text()
+    assert not illumina.exists()
+    assert ont.read_text() == _record("ont", "NNNN")
+    assert deinterleave_marked_groups(tmp_path, ["illumina"]) == []
+
+
+def test_deinterleave_rejects_odd_records(tmp_path):
+    from samovar.seqio import deinterleave_marked_groups
+
+    path = tmp_path / "1_illumina.fastq"
+    path.write_text(_record("only", "A"))
+    with pytest.raises(ValueError, match="even count"):
+        deinterleave_marked_groups(tmp_path, ["illumina"])
+    assert path.is_file()
+    assert not (tmp_path / "1_illumina_R1.fastq").exists()
+
+
 def test_list_fasta_includes_gzip(tmp_path):
     (tmp_path / "1.fna.gz").write_bytes(b"\x1f\x8b")
     (tmp_path / "notes.txt").write_text("nope")
     files = list_fasta_files(tmp_path, nucleotide=True, protein=False)
     assert [p.name for p in files] == ["1.fna.gz"]
+
+
+def test_single_end_uniform_mate_suffix_is_stripped(tmp_path):
+    from samovar.parse_annotators import extract_true_taxid
+    from samovar.seqio import normalize_single_end_read_ids
+
+    source = tmp_path / "origin.fastq"
+    source.write_text("@taxid:2886930_0_1/1\nAC\n+\nII\n@r/10\nGG\n+\nII\n")
+    staged = tmp_path / "initial"
+    staged.mkdir()
+    link = staged / "A.fastq"
+    link.symlink_to(source)
+    (staged / "pair_R1.fastq").write_text("@mate/1\nAA\n+\nI\n")
+    (staged / "pair_R2.fastq").write_text("@mate/2\nTT\n+\nI\n")
+    mixed = staged / "both.fastq"
+    mixed.write_text("@a/1\nA\n+\nI\n@a/2\nT\n+\nI\n")
+    clash = staged / "clash.fastq"
+    clash.write_text("@same/1\nA\n+\nI\n@same\nT\n+\nI\n")
+
+    written = normalize_single_end_read_ids(staged)
+    assert [path.name for path in written] == ["A.fastq"]
+    assert link.read_text().splitlines()[0] == "@taxid:2886930_0_1"
+    assert "r/10" in link.read_text()
+    assert not link.is_symlink()
+    assert source.read_text().splitlines()[0] == "@taxid:2886930_0_1/1"
+    assert extract_true_taxid(link.read_text().splitlines()[0]) == "2886930"
+    assert (staged / "pair_R1.fastq").read_text().startswith("@mate/1")
+    assert (staged / "pair_R2.fastq").read_text().startswith("@mate/2")
+    assert mixed.read_text().splitlines()[0] == "@a/1"
+    assert clash.read_text().splitlines()[0] == "@same/1"
+    assert normalize_single_end_read_ids(staged) == []
+
+
+def test_interleaved_groups_cli_lists_and_csv_are_equivalent():
+    from samovar.seqio import normalize_interleaved_groups
+    assert normalize_interleaved_groups(['illumina,bgi', 'BGI']) == ['illumina', 'bgi']
+    assert normalize_interleaved_groups('illumina,bgi') == ['illumina', 'bgi']
+
+
+@pytest.mark.parametrize('headers', [
+    ('a/1', 'b/2'), ('a/2', 'a/1'), ('a/1', 'a/1'),
+    ('a 2:N:0:1', 'a 1:N:0:1'),
+])
+def test_interleaved_rejects_wrong_pair_without_publishing(tmp_path, headers):
+    from samovar.seqio import deinterleave_marked_groups
+    path = tmp_path / 's_illumina.fastq'
+    data = ''.join(_record(h, 'AC') for h in headers)
+    path.write_text(data)
+    with pytest.raises(ValueError, match='not mates'):
+        deinterleave_marked_groups(tmp_path, ['illumina'])
+    assert path.read_text() == data
+    assert not (tmp_path / 's_illumina_R1.fastq').exists()
+    assert not (tmp_path / 's_illumina_R2.fastq').exists()
+
+
+def test_interleaved_rejects_unmatched_group_and_preserves_source(tmp_path):
+    from samovar.seqio import deinterleave_marked_groups
+    path = tmp_path / 'sample.fastq'
+    data = _record('a/1', 'AA') + _record('a/2', 'TT')
+    path.write_text(data)
+    with pytest.raises(ValueError, match='No FASTQ sample matched'):
+        deinterleave_marked_groups(tmp_path, ['illumina'])
+    assert path.read_text() == data
+
+
+def test_interleaved_casava_and_symlink_source(tmp_path):
+    from samovar.seqio import deinterleave_marked_groups
+    source = tmp_path / 'source.fastq'
+    data = _record('read 1:N:0:1', 'AA') + _record('read 2:N:0:1', 'TT')
+    source.write_text(data)
+    work = tmp_path / 'work'
+    work.mkdir()
+    (work / 'sample_illumina.fastq').symlink_to(source)
+    assert len(deinterleave_marked_groups(work, ['illumina', 'bgi'])) == 2
+    assert source.read_text() == data
+    assert deinterleave_marked_groups(work, ['illumina']) == []
+
+
+def test_unmarked_interleaved_fastq_becomes_a_pair(tmp_path):
+    from samovar.seqio import deinterleave_unmarked
+
+    paired = tmp_path / "A_illumina.fastq"
+    paired.write_text(_record("a/1", "AA") + _record("a/2", "TT"))
+    plain = tmp_path / "reads.fastq"
+    plain.write_text(_record("r1", "AC") + _record("r2", "GT"))
+    same = tmp_path / "dup.fastq"
+    same.write_text(_record("a", "AA") + _record("a", "TT"))
+    mates = tmp_path / "mates.fastq"
+    mates.write_text(_record("a/1", "AA") + _record("a/2", "TT"))
+    named = tmp_path / "1_bgi.fastq"
+    named.write_text(_record("a", "AA") + _record("a", "TT"))
+    uniform = tmp_path / "se.fastq"
+    uniform.write_text(_record("a/1", "AA") + _record("b/1", "TT"))
+
+    written = deinterleave_unmarked(tmp_path)
+    assert [path.name for path in written] == [
+        "1_bgi_R1.fastq", "1_bgi_R2.fastq", "A_illumina_R1.fastq", "A_illumina_R2.fastq",
+        "mates_R1.fastq", "mates_R2.fastq",
+    ]
+    assert (tmp_path / "A_illumina_R1.fastq").read_text() == _record("a/1", "AA")
+    assert (tmp_path / "A_illumina_R2.fastq").read_text() == _record("a/2", "TT")
+    assert plain.read_text().startswith("@r1")
+    assert same.read_text().startswith("@a")
+    assert uniform.read_text().startswith("@a/1")
+    assert not (tmp_path / "A_illumina.fastq").exists()
+    broken = tmp_path / "bad.fastq"
+    broken.write_text(_record("a/2", "AA") + _record("a/1", "TT"))
+    data = broken.read_text()
+    with pytest.raises(ValueError, match="not mates"):
+        deinterleave_unmarked(tmp_path)
+    assert broken.read_text() == data
+    assert not (tmp_path / "bad_R1.fastq").exists()
+
+
+def test_interleaved_gzip_matches_paired_reads(tmp_path):
+    import gzip
+    from samovar.seqio import deinterleave_marked_groups, open_text
+    left = _record('a/1', 'AC') + _record('b/1', 'TG')
+    right = _record('a/2', 'GT') + _record('b/2', 'CA')
+    path = tmp_path / 's_bgi.fastq.gz'
+    with gzip.open(path, 'wt') as out:
+        out.write(_record('a/1', 'AC') + _record('a/2', 'GT') + _record('b/1', 'TG') + _record('b/2', 'CA'))
+    deinterleave_marked_groups(tmp_path, ['bgi'])
+    with open_text(tmp_path / 's_bgi_R1.fastq.gz') as handle:
+        assert handle.read() == left
+    with open_text(tmp_path / 's_bgi_R2.fastq.gz') as handle:
+        assert handle.read() == right
+
+
+def test_manifest_working_reads_resolve_generated_and_scoped_names(tmp_path):
+    from samovar.seqio import manifest_working_read
+
+    reads = tmp_path / 'trimmed'
+    reads.mkdir()
+    row = {'sample_id': '1', 'library_id': 'illumina', 'path': str(tmp_path / '1_full_R1.fastq')}
+    r1 = reads / '1_full_R1.fastq'
+    r2 = reads / '1_full_R2.fastq'
+    r1.touch()
+    r2.touch()
+    assert manifest_working_read(reads, row, 'R1') == r1
+    row['path'] = str(tmp_path / '1_full_R2.fastq')
+    assert manifest_working_read(reads, row, 'R2') == r2
+    scoped = reads / '1__illumina_R2.fastq'
+    scoped.touch()
+    assert manifest_working_read(reads, row, 'R2') == scoped
+    r2.unlink()
+    scoped.unlink()
+    assert manifest_working_read(reads, row, 'R2') is None
+    single = reads / 'single.fastq'
+    single.touch()
+    row.update(sample_id='sample', path=str(tmp_path / 'single.fastq'))
+    assert manifest_working_read(reads, row, 'R1') == single

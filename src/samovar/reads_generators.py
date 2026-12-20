@@ -195,6 +195,11 @@ def attach_reads_flags(name: Optional[str], config: Dict[str, Any]) -> Dict[str,
         cfg.get("metagenome_generator_flags"),
     )
     cfg["extra_argv"] = extra_flags_argv(cfg.get("extra_flags"))
+    from samovar.tool_spec import seed_from_argv
+
+    seed = seed_from_argv(cfg["extra_argv"], cfg.get("seed"))
+    if seed is not None:
+        cfg["seed"] = seed
     cfg["reads_generator"] = canon
     return cfg
 
@@ -270,7 +275,7 @@ class IssReadsGenerator(ReadsGenerator):
             n_samples=int(cfg.get("n_samples") or 10),
             total_reads=int(cfg.get("total_reads") or cfg.get("N_reads") or 2000),
             host_fraction=cfg.get("host_fraction", "RANDOM"),
-            seed=int(cfg.get("seed") or 42),
+            seed=int(42 if cfg.get("seed") is None else cfg["seed"]),
             model=str(cfg.get("model") or "hiseq"),
             genomes=cfg.get("genomes"),
             cpus=int(cfg.get("cores") or cfg.get("cpus") or 2),
@@ -304,7 +309,7 @@ class CamisimReadsGenerator(ReadsGenerator):
                 "n_samples": int(cfg.get("n_samples") or 10),
                 "total_reads": int(cfg.get("total_reads") or 2000),
                 "host_fraction": cfg.get("host_fraction", "RANDOM"),
-                "seed": int(cfg.get("seed") or 42),
+                "seed": int(42 if cfg.get("seed") is None else cfg["seed"]),
                 "model": str(cfg.get("model") or "hiseq"),
                 "cores": int(cfg.get("cores") or 1),
                 "camisim_mode": mode,
@@ -384,6 +389,7 @@ def _try_python_callable(path: Path, name: str) -> Optional[Callable]:
         if spec is None or spec.loader is None:
             return None
         module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
     except Exception:
         return None
@@ -642,6 +648,147 @@ def _simulate_camisim_sample(
         alias_fastq_with_extra_ids(p1, p2, ids, gzip_reads=gzip_reads)
 
 
+def _simulate_library_templates(sample_tables, available_genomes, output_dir, *, annotator_cols,
+                                total_amount, model, read_length, cpus, seed, gzip_reads,
+                                reads_generator, metadata, config, genome_dir):
+    """Apply one mode-aware library plan through the ordinary simulator adapters."""
+    import json
+    import tempfile
+    from collections import Counter
+    from samovar.config import write_reads_manifest
+    from samovar.regenerate import library_templates, community_libraries, _allocate_community_total, rng_for
+    from samovar.seqio import _library_scope, iter_fastq_records
+    from samovar.parse_annotators import extract_true_taxid
+    from samovar.genome_index import resolve_reference_taxid, numeric_taxid_stem
+    from samovar.camisim import tag_read_id
+
+    templates = config.get('_library_templates') or library_templates(config)
+    if not templates:
+        return False
+    communities = {}
+    for sample, table in sample_tables.items():
+        for source in annotator_cols:
+            if 'N_' + source not in table:
+                continue
+            name = f'{sample}_{source}'
+            identity = (sample, source)
+            if name in communities and communities[name] != identity:
+                raise ValueError(f'Regenerated sample name {name!r} is ambiguous for {communities[name]!r} and {identity!r}')
+            communities[name] = identity
+    output = Path(output_dir)
+    scratch = output / '.tmp'
+    scratch.mkdir(parents=True, exist_ok=True)
+    references = {}
+    from samovar.genome_index import _file_sha256
+    for requested, path in available_genomes.items():
+        actual = numeric_taxid_stem(resolve_reference_taxid(path))
+        if not actual:
+            raise ValueError(f'Cannot establish actual taxonomy of selected reference {path}')
+        stat = Path(path).stat()
+        references[str(requested)] = {'path': str(Path(path).resolve()), 'actual_taxid': actual,
+                                      'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns,
+                                      'fasta_sha256': _file_sha256(Path(path), decompress=True)}
+    plan = {'schema_version': 1, 'mode': config.get('regeneration_mode', 'direct'),
+            'source_tools': config.get('source_tools') or [], 'communities': [],
+            'source_profiles': {path.stem: str(path.resolve()) for path in Path(config['observed_abundance_dir']).glob('*.csv')}
+                               if config.get('observed_abundance_dir') else {},
+            'references': references,
+            'configuration': {'regeneration': config.get('regeneration') or {}, 'N_reads': config.get('N_reads'),
+                              'seed': seed, 'mode': config.get('regeneration_mode', 'direct')}}
+    if config.get('_selected_regeneration_modes'):
+        plan['configuration']['selected_modes'] = config['_selected_regeneration_modes']
+    manifest = []
+    with tempfile.TemporaryDirectory(prefix='regeneration_', dir=scratch) as folder:
+        for sample, table in sample_tables.items():
+            for source in annotator_cols:
+                column = 'N_' + source if 'N_' + source in table else None
+                if column is None:
+                    continue
+                libraries, lineage = community_libraries(config, templates, sample, source)
+                community = f'{sample}_{source}'
+                requested_depth = total_amount if total_amount is not None else config.get('N_reads')
+                depth = int(requested_depth if requested_depth is not None else round(table[column].sum())) if table[column].sum() > 0 else 0
+                if depth < 0:
+                    raise ValueError('Regenerated community depth must be nonnegative')
+                allocations = _allocate_community_total(pd.Series({lib['library_id']: lib['weight'] for lib in libraries}), depth)
+                entry = {'sample_id': community, 'table_sample': sample, 'source_tool': source,
+                         'lineage': lineage, 'requested_fragments': depth, 'libraries': [],
+                         'requested_abundance': {str(taxid): float(value) for taxid, value in zip(table.taxid, table[column]) if value > 0}}
+                for lib in libraries:
+                    pool = (_library_scope(lib['pool'], source) if lineage['kind'] == 'direct' and lib['pool']
+                            else 'synthetic_' + community if lineage['kind'] != 'direct' else '')
+                    count = int(allocations[lib['library_id']])
+                    effective_seed = int(rng_for(seed, community, lib['library_id']).integers(0, 2**31-1))
+                    backend = Path(folder) / _library_scope(community, lib['library_id'])
+                    local = dict(config)
+                    local.pop('initial_reads_manifest', None)
+                    local.pop('regeneration', None)
+                    local.pop('metagenome_generator', None)
+                    local['reads_generator'] = lib['reads_generator']
+                    flags = shlex.join(extra_flags_argv(lib.get('extra_flags', '')) + extra_flags_argv(config.get('reads_generator_flags') or ''))
+                    local['reads_generator_flags'] = flags
+                    local['extra_flags'] = flags
+                    from samovar.tool_spec import seed_from_argv
+                    effective_seed = seed_from_argv(attach_reads_flags(lib['reads_generator'], local)['extra_argv'], effective_seed)
+                    local['filename_ids'] = []
+                    local['N_reads'] = local['total_reads'] = count
+                    observed = table[['taxid', column]].rename(columns={column: 'N_simulation'})
+                    from samovar.table2iss import _scale_amounts
+                    observed['N_simulation'] = _scale_amounts(observed['N_simulation'].tolist(), count)
+                    simulate_from_sample_tables({community: observed}, available_genomes, str(backend),
+                                                annotator_cols={'simulation': 'N_simulation'}, total_amount=count,
+                                                model=lib.get('model') or model, read_length=lib.get('read_length') or read_length,
+                                                cpus=cpus, seed=effective_seed, gzip_reads=gzip_reads,
+                                                reads_generator=lib['reads_generator'], extra_ids=[],
+                                                metadata=metadata, config=local, genome_dir=genome_dir)
+                    one = find_fastq_mate(backend, f'{community}_simulation')
+                    two = find_fastq_mate(backend, f'{community}_simulation', 'R2')
+                    if one is None or (lib['layout'] == 'pe' and two is None):
+                        raise RuntimeError(f"Generator {lib['reads_generator']} did not produce {lib['layout']} library {community}/{lib['library_id']}")
+                    truth = Counter()
+                    if lib['layout'] == 'pe':
+                        from itertools import zip_longest
+                        from samovar.seqio import fastq_record_id
+                        for left, right in zip_longest(iter_fastq_records(one), iter_fastq_records(two)):
+                            if left is None or right is None or fastq_record_id(left[0]) != fastq_record_id(right[0]):
+                                raise ValueError(f'Generated paired IDs/order differ for {community}/{lib["library_id"]}')
+                    suffix = '.fastq.gz' if gzip_reads else '.fastq'
+                    stem = _library_scope(community, lib['library_id'])
+                    paths = [(one, 'R1'), (two, 'R2')] if lib['layout'] == 'pe' else [(one, '')]
+                    for path, mate in paths:
+                        dest = output / (stem + ('_' + mate if mate else '') + suffix)
+                        pending = dest.with_name('.pending.' + dest.name)
+                        with open_text(pending, 'wt') as handle:
+                            for header, sequence, plus, quality in iter_fastq_records(path):
+                                requested = extract_true_taxid(header)
+                                if requested not in references:
+                                    raise ValueError(f'Regenerated read has missing reference/truth: {header.strip()}')
+                                actual = references[requested]['actual_taxid']
+                                header = tag_read_id(header, lib['technology'], actual).replace('taxid:', f'requested:{requested}|taxid:', 1)
+                                handle.write(header + '\n' + sequence + plus + quality)
+                                if mate != 'R2':
+                                    truth[actual] += 1
+                        pending.replace(dest)
+                        manifest.append({'sample_id': community, 'library_id': lib['library_id'],
+                                         'path': str(dest.resolve()), 'technology': lib['technology'],
+                                         'layout': lib['layout'], 'mate': mate, 'generation_id': source,
+                                         'pool': pool, 'hybrid': lib['hybrid'],
+                                         'settings': f"reads_generator={lib['reads_generator']};model={lib.get('model') or model};seed={effective_seed}"})
+                    realized = sum(truth.values())
+                    if count > 0 and not realized:
+                        raise RuntimeError(f"Generator produced an empty positive-depth library {community}/{lib['library_id']}")
+                    entry['libraries'].append({**lib, 'pool': pool, 'requested_fragments': count,
+                                               'realized_fragments': realized, 'seed': effective_seed,
+                                               'actual_truth': dict(truth)})
+                plan['communities'].append(entry)
+    pending = output / '.regeneration.pending.json'
+    pending.write_text(json.dumps(plan, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    pending.replace(output / '.regeneration.json')
+    pending_manifest = write_reads_manifest(str(output / '.reads_manifest.pending.tsv'), manifest)
+    Path(pending_manifest).replace(output / 'reads_manifest.tsv')
+    return True
+
+
 def simulate_from_sample_tables(
     sample_tables: Dict[str, pd.DataFrame],
     available_genomes: Dict[str, str],
@@ -672,8 +819,17 @@ def simulate_from_sample_tables(
     )
 
     cfg = dict(config or {})
+    if cfg.get('initial_reads_manifest') or cfg.get('regeneration'):
+        if _simulate_library_templates(sample_tables, available_genomes, output_dir,
+                                       annotator_cols=annotator_cols, total_amount=total_amount,
+                                       model=model, read_length=read_length, cpus=cpus, seed=seed,
+                                       gzip_reads=gzip_reads, reads_generator=reads_generator,
+                                       metadata=metadata, config=cfg, genome_dir=genome_dir):
+            return
     if not cfg.get("metagenome_generator"):
         cfg = attach_reads_flags(reads_generator, cfg)
+    from samovar.tool_spec import seed_from_argv
+    seed = seed_from_argv(extra_flags or cfg.get("extra_argv") or [], seed)
     sample_names = list(sample_tables)
     annotators = list(annotator_cols.keys()) or ["any"]
     meta_name = cfg.get("metagenome_generator")
@@ -686,6 +842,7 @@ def simulate_from_sample_tables(
 
         cfg = attach_metagenome_flags(meta_name, cfg)
         mkind, mcanon = resolve_metagenome_generator(meta_name)
+        seed = seed_from_argv(extra_flags or cfg.get("extra_argv") or [], seed)
         flags = list(
             extra_flags or cfg.get("extra_argv") or extra_flags_argv(cfg.get("extra_flags"))
         )
@@ -996,6 +1153,7 @@ out_dir="{base}"
 mkdir -p "$out_dir"
 
 "$PYTHON_PATH" -c "from samovar.reads_generators import run_generate_from_yaml; run_generate_from_yaml(r'{config_path}')"
+"$PYTHON_PATH" -c "import sys, yaml; from pathlib import Path; from samovar.config import write_generated_reads_manifest; data = yaml.safe_load(Path(r'{config_path}').read_text()) or {{}}; write_generated_reads_manifest(sys.argv[1], type('A', (), data)())" "$out_dir"
 """
     pipeline_path.write_text(pipeline_content, encoding="utf-8")
     _ = cores

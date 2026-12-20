@@ -99,6 +99,222 @@ def test_prepare_cores_are_training_threads(tmp_path):
     assert cpu.model is None or "cuml" not in type(cpu.model).__module__
 
 
+def test_resampled_cat_is_the_saved_tbml_training_artifact(tmp_path):
+    import joblib
+    import json
+
+    regenerated, ground, _ = _tiny_tables()
+    regenerated["sample"] = "synthetic"
+    initial = {
+        "s1": pd.DataFrame(
+            {
+                "seq": [f"a{i}" for i in range(4)],
+                "taxid_dummy": [9606] * 4,
+                "length": [50] * 4,
+            }
+        ),
+        "s2": pd.DataFrame(
+            {
+                "seq": [f"b{i}" for i in range(4)],
+                "taxid_dummy": [562] * 4,
+                "length": [50] * 4,
+            }
+        ),
+    }
+    output = tmp_path / "resampled"
+    result = run_reprofiler(
+        "rf",
+        regenerated=regenerated,
+        ground_truth=ground,
+        initial=initial,
+        output_dir=output,
+        config={
+            "seed": 3,
+            "feature_importance": "none",
+            "n_estimators": 4,
+            "resampling": {
+                "tool": "builtin",
+                "mode": "separate",
+                "columns": ["taxid_dummy", "length"],
+                "groups": [
+                    {
+                        "name": "case",
+                        "samples": ["s1"],
+                        "dataset": "regenerated",
+                        "size": 8,
+                    },
+                    {
+                        "name": "control",
+                        "samples": ["s2"],
+                        "dataset": "regenerated",
+                        "size": 8,
+                    },
+                ],
+            },
+        },
+    )
+    table = pd.read_csv(output / "resampled_training_table.csv")
+    assert len(table) == 16
+    assert table["draw_id"].is_unique
+    report = json.loads((output / "resampling.json").read_text())
+    assert report["seed"] == 3 and len(report["groups"]) == 2
+    model = joblib.load(output / "trained_model_case.joblib")
+    assert model.samovar_resampling_ == result.models["case"].samovar_resampling_
+    assert model.samovar_resampling_["solver"] == "raking-v1"
+    distributions = json.loads((output / "group_distributions.json").read_text())
+    assert set(distributions) == {"case", "control"}
+    assert distributions["case"]["taxid_dummy"] != distributions["control"]["taxid_dummy"]
+    assert "true" not in distributions["case"] and "taxid_SAMOVAR" not in distributions["case"]
+    assert (output / "trained_model_control.joblib").is_file()
+    assert not (output / "trained_model.joblib").exists()
+    zero = tmp_path / "seed-zero"
+    run_reprofiler(
+        "linear",
+        regenerated=regenerated,
+        ground_truth=ground,
+        initial=initial,
+        output_dir=zero,
+        config={
+            "seed": 0,
+            "feature_importance": "none",
+            "resampling": {
+                "mode": "separate",
+                "columns": ["taxid_dummy"],
+                "groups": [
+                    {
+                        "name": "both",
+                        "samples": ["s1", "s2"],
+                        "dataset": "regenerated",
+                        "size": 8,
+                    }
+                ],
+            },
+        },
+    )
+    assert json.loads((zero / "resampling.json").read_text())["seed"] == 0
+
+
+def test_grouped_run_without_a_mode_fails(tmp_path):
+    regenerated, ground, initial = _tiny_tables()
+    with pytest.raises(ValueError, match="needs mode separate or finetune"):
+        run_reprofiler(
+            "linear",
+            regenerated=regenerated,
+            ground_truth=ground,
+            initial={"s1": initial["sample.annotation"]},
+            output_dir=tmp_path,
+            config={
+                "feature_importance": "none",
+                "resampling": {
+                    "columns": ["taxid_dummy"],
+                    "groups": [
+                        {"name": "A", "samples": ["s1"], "dataset": "regenerated", "size": 2}
+                    ],
+                },
+            },
+        )
+
+
+def test_finetune_linear_keeps_a_base_class_and_trees_refuse(tmp_path):
+    regenerated = pd.DataFrame(
+        {
+            "taxid_dummy": [1, 1, 1, 2],
+            "length": [10, 10, 10, 10],
+            "true": [1, 1, 1, 2],
+        }
+    )
+    initial = {
+        "wide": pd.DataFrame({"taxid_dummy": [1, 2], "length": [10, 10]}),
+        "narrow": pd.DataFrame({"taxid_dummy": [1, 1], "length": [10, 10]}),
+    }
+    groups = [
+        {"name": "wide", "samples": ["wide"], "dataset": "regenerated", "size": 2},
+        {"name": "narrow", "samples": ["narrow"], "dataset": "regenerated", "size": 2, "mode": "finetune"},
+    ]
+    output = tmp_path / "linear"
+    result = run_reprofiler(
+        "linear",
+        regenerated=regenerated,
+        ground_truth={},
+        initial=initial,
+        output_dir=output,
+        config={
+            "seed": 0,
+            "feature_importance": "none",
+            "resampling": {"mode": "separate", "columns": ["taxid_dummy"], "groups": groups},
+        },
+    )
+    assert set(result.models) == {"wide", "narrow"}
+    narrow_rows = pd.read_csv(output / "resampled_training_table.csv")
+    narrow_rows = narrow_rows[narrow_rows["resampling_group"] == "narrow"]
+    assert set(narrow_rows["true"].astype(int)) == {1}
+    assert 2 in set(int(label) for label in result.models["narrow"].classes_)
+    with pytest.raises(ValueError, match="finetune is not supported"):
+        run_reprofiler(
+            "rfc2",
+            regenerated=regenerated,
+            ground_truth={},
+            initial=initial,
+            output_dir=tmp_path / "forest",
+            config={
+                "seed": 0,
+                "feature_importance": "none",
+                "n_estimators": 2,
+                "resampling": {"mode": "finetune", "columns": ["taxid_dummy"], "groups": groups},
+            },
+        )
+
+
+def test_benchmark_refuses_grouped_correction(tmp_path):
+    regenerated, ground, _ = _tiny_tables()
+    with pytest.raises(ValueError, match="benchmark mode does not train"):
+        run_reprofiler(
+            "linear",
+            regenerated=regenerated,
+            ground_truth=ground,
+            initial={"s1": pd.DataFrame({"taxid_dummy": [1], "length": [10]})},
+            output_dir=tmp_path,
+            config={
+                "mode": "benchmark",
+                "feature_importance": "none",
+                "resampling": {
+                    "mode": "separate",
+                    "columns": ["taxid_dummy"],
+                    "groups": [
+                        {"name": "A", "samples": ["s1"], "dataset": "regenerated", "size": 2}
+                    ],
+                },
+            },
+        )
+
+
+def test_prepare_writes_resampling_config(tmp_path):
+    import yaml
+
+    block = {
+        "tool": "builtin",
+        "columns": ["taxid_dummy"],
+        "groups": [
+            {
+                "name": "all",
+                "samples": ["s1"],
+                "dataset": "regenerated",
+                "size": 4,
+            }
+        ],
+    }
+    config = PipelineConfig(
+        input_dir="in",
+        output_dir=str(tmp_path),
+        resampling=block,
+    )
+    paths = config.generate_configs(str(tmp_path))
+    repro = yaml.safe_load(Path(paths["reprofiling"]).read_text())
+    assert repro["resampling"] == block
+    script = Path(config.generate_pipeline(str(tmp_path))).read_text()
+    assert f"--config {paths['reprofiling']}" in script
+
+
 @pytest.mark.optional
 def test_prepare_gpu_flag_reaches_ml(tmp_path):
     import yaml
@@ -111,6 +327,50 @@ def test_prepare_gpu_flag_reaches_ml(tmp_path):
     assert "--gpu" in script
     assert 'export SAMOVAR_CORES="2"' in script
     assert '--cores "$SAMOVAR_CORES"' in script
+
+
+def test_rfc2_contract_flags_survive_training_and_reload(tmp_path):
+    import joblib
+
+    regenerated, ground, initial = _tiny_tables()
+    result = run_reprofiler(
+        "rfc2",
+        regenerated=regenerated,
+        ground_truth=ground,
+        initial=initial,
+        output_dir=tmp_path / "rfc2",
+        config={
+            "seed": 0,
+            "cores": 1,
+            "no_gpu": True,
+            "feature_importance": "none",
+            "reprofiler_flags": (
+                "--n_estimators 4 --min-confidence=0.99 "
+                "--min-class-count 100 --custom-flag 1"
+            ),
+        },
+    )
+    model = result.model
+    assert model.n_estimators == 4
+    assert model.samovar_min_confidence_ == 0.99
+    assert model.samovar_min_class_count_ == 100
+    loaded = joblib.load(tmp_path / "rfc2" / "trained_model.joblib")
+    predicted = predict_taxid(initial["sample.annotation"], loaded)
+    assert set(predicted["taxid_SAMOVAR"]) == {0}
+    assert set(predicted["taxid_SAMOVAR_abstain_reason"]) == {"rare_class"}
+    with pytest.raises(ValueError, match="invalid value"):
+        run_reprofiler(
+            "rfc2",
+            regenerated=regenerated,
+            ground_truth=ground,
+            initial=initial,
+            output_dir=tmp_path / "bad",
+            config={
+                "no_gpu": True,
+                "feature_importance": "none",
+                "reprofiler_flags": "--n_estimators lots --another 2",
+            },
+        )
 
 
 def test_train_models_single_method():
@@ -131,6 +391,8 @@ def test_saved_categorical_dictionaries(method, tmp_path):
 
     regenerated = pd.DataFrame({
         "seq": [f"r{i}" for i in range(90)],
+        "read_id": [f"source{i}" for i in range(90)],
+        "library_id": ["lib1", "lib2", "lib3"] * 30,
         "feat_assembly_0_MAG_ID": ["M0001", "M0002", "M0003"] * 30,
         "feat_label": ["a", "b", "c"] * 30,
         "feat_numeric": [1, 2, 3] * 30,
@@ -144,6 +406,7 @@ def test_saved_categorical_dictionaries(method, tmp_path):
         config={"feature_importance": "none", "cores": 2 if method == "linear" else 1},
     )
     model = joblib.load(tmp_path / method / "trained_model.joblib")
+    assert not {"seq", "sample", "read_id", "library_id"}.intersection(model.feature_names_in_)
     assert model.samovar_preprocessing_ == result.model.samovar_preprocessing_
     assert model.samovar_preprocessing_["version"] == 1
     processed = preprocess_for_model(subset, model)
@@ -600,3 +863,79 @@ def test_rfc2_abstains_saves_the_rule_and_is_stable_across_chunks(tmp_path):
     assert int(again["taxid_SAMOVAR"].iloc[0]) == 0
     assert loaded.samovar_min_confidence_ == 1.1
     assert loaded.samovar_class_counts_[562] == model.samovar_class_counts_[562]
+
+
+def test_failed_reprofile_does_not_copy_initial_truth(tmp_path, monkeypatch):
+    from samovar.reprofilers import ReprofileResult, run_builtin_reprofiler
+
+    per_sample = tmp_path / "per_sample"
+    per_sample.mkdir()
+    original = pd.DataFrame({"seq": ["r1", "r2"], "taxID_tool_0": [0, 0], "true": [562, 9606]})
+    original.to_csv(per_sample / "A.annotation.csv", index=False)
+    combined = tmp_path / "combined"
+    combined.mkdir()
+    original.assign(sample="A").to_csv(combined / "combined_annotation_table.csv", index=False)
+    empty = tmp_path / "empty.csv"
+    pd.DataFrame({"seq": [], "taxID_tool_0": [], "true": []}).to_csv(empty, index=False)
+
+    def assert_refused(name, regenerated, initial_dir, dest):
+        with pytest.raises(EmptyReprofileError, match="taxid_SAMOVAR"):
+            run_builtin_reprofiler(
+                name,
+                regenerated,
+                {},
+                None,
+                {"initial_dir": str(initial_dir), "output_dir": str(dest)},
+            )
+        assert not dest.exists() or list(dest.rglob("trained_model.joblib")) == []
+        assert list(dest.glob("*reprofiled*")) == []
+        assert not list(initial_dir.glob("*SAMOVAR*"))
+
+    assert_refused("random_forest", pd.DataFrame(), per_sample, tmp_path / "missing")
+    assert_refused("random_forest", pd.DataFrame({"taxID_tool_0": [1, 2]}), per_sample, tmp_path / "no_true")
+    assert_refused("linear", pd.DataFrame({"taxID_tool_0": [1], "true": [None]}), combined, tmp_path / "linear")
+    assert_refused(
+        "random_forest",
+        pd.DataFrame({"taxID_tool_0": [1, 2], "true": ["nope", "also"]}),
+        combined,
+        tmp_path / "invalid",
+    )
+    assert pd.read_csv(per_sample / "A.annotation.csv").to_dict("list") == original.to_dict("list")
+
+    cli = tmp_path / "cli"
+    assert main([
+        "--reprofiler", "random_forest",
+        "--initial", str(per_sample),
+        "--regenerated", str(empty),
+        "--output_dir", str(cli),
+    ]) == 1
+    assert list(cli.glob("*reprofiled*")) == []
+    assert list(cli.glob("trained_model.joblib")) == []
+
+    def fail_training(*args, **kwargs):
+        raise ValueError("fit failed")
+
+    monkeypatch.setattr("samovar.reprofilers.train_models", fail_training)
+    trained = tmp_path / "trained"
+    with pytest.raises(EmptyReprofileError, match="fit failed"):
+        run_builtin_reprofiler(
+            "random_forest",
+            pd.DataFrame({"taxID_tool_0": [1, 2], "true": [562, 9606]}),
+            {},
+            None,
+            {"output_dir": str(trained)},
+        )
+    assert list(trained.glob("trained_model.joblib")) == []
+
+    monkeypatch.setattr(
+        "samovar.reprofilers.run_builtin_reprofiler",
+        lambda *args, **kwargs: ReprofileResult(tables={}),
+    )
+    with pytest.raises(EmptyReprofileError, match="returned no tables"):
+        run_reprofiler(
+            "random_forest",
+            regenerated_path=empty,
+            initial_dir=per_sample,
+            output_dir=tmp_path / "empty_builtin",
+        )
+    assert list((tmp_path / "empty_builtin").glob("*")) == []

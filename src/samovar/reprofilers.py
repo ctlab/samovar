@@ -15,7 +15,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 import yaml
@@ -36,7 +36,6 @@ from samovar.reprofiling import (
     fit_logistic,
     load_read_features,
     merge_read_features,
-    passthrough_reprofile_tables,
     plot_roc_curves,
     predict_taxid,
     preprocess_data,
@@ -87,7 +86,7 @@ class MissingReprofilerError(ValueError):
 
 
 class EmptyReprofileError(ValueError):
-    """A custom reprofiler returned no tables. The true column is not copied."""
+    """No trained reprofile. The true column is not copied into taxid_SAMOVAR."""
 
 
 @dataclass
@@ -218,6 +217,12 @@ def attach_reprofiler_flags(name: str, config: Dict[str, Any]) -> Dict[str, Any]
         cfg.get("extra_flags"),
     )
     cfg["extra_argv"] = extra_flags_argv(cfg["extra_flags"])
+    from samovar.tool_spec import seed_from_argv
+
+    seed = seed_from_argv(cfg["extra_argv"], cfg.get("seed"))
+    if seed is not None:
+        cfg["seed"] = seed
+
     return cfg
 
 
@@ -321,6 +326,8 @@ def stream_profile_csv(
             features_df=features_df,
             classify_unclassified=classify_unclassified,
         )
+        if 'sample' not in result:
+            result['sample'] = path.name.split('.')[0]
         result.to_csv(dest, index=False, mode="w" if first else "a", header=first)
         first = False
         written += len(result)
@@ -397,7 +404,7 @@ def _stream_profile_combined(
         else:
             groups = list(chunk.groupby("sample", sort=False))
         for sample, group in groups:
-            raw = group.drop(columns=["sample"], errors="ignore")
+            raw = group
             result = _profile_frame(
                 raw,
                 model,
@@ -427,10 +434,7 @@ def load_regenerated_table(path: Optional[PathLike]) -> pd.DataFrame:
     if target.is_dir():
         combined = target / "combined_annotation_table.csv"
         if combined.is_file():
-            frame = pd.read_csv(combined)
-            if "sample" in frame.columns:
-                frame = frame.drop(columns=["sample"])
-            return frame
+            return pd.read_csv(combined)
         parts = sorted(target.glob("*.annotation.csv"))
         frames = []
         for path in parts:
@@ -460,6 +464,8 @@ def profile_tables_with_model(
             features_df=features_df,
             classify_unclassified=classify_unclassified,
         )
+        if 'sample' not in out[_reprofiled_stem(stem)]:
+            out[_reprofiled_stem(stem)]['sample'] = stem
     return out
 
 
@@ -555,6 +561,47 @@ def _coerce_result(value: Any, initial: Dict[str, pd.DataFrame]) -> ReprofileRes
     )
 
 
+_RFC2_FLAG_MAP = {
+    "--n_estimators": ("n_estimators", int),
+    "--n-estimators": ("n_estimators", int),
+    "--min_confidence": ("min_confidence", float),
+    "--min-confidence": ("min_confidence", float),
+    "--min_class_count": ("min_class_count", int),
+    "--min-class-count": ("min_class_count", int),
+}
+
+
+def _rfc2_flag_values(argv: Sequence[str]) -> Dict[str, Any]:
+    """Read RFC2 contract flags from a ``--flags ml "..."`` string.
+
+    Any number of contract flags may appear. Tokens that are not part of this
+    contract stay in ``extra_argv`` and do not stop the run.
+    """
+    extra = list(argv or [])
+    out: Dict[str, Any] = {}
+    i = 0
+    while i < len(extra):
+        token = str(extra[i])
+        flag, inline = (token.split("=", 1) if token.startswith("--") and "=" in token else (token, None))
+        mapped = _RFC2_FLAG_MAP.get(flag)
+        if mapped is None:
+            i += 1
+            continue
+        key, caster = mapped
+        if inline is None:
+            if i + 1 >= len(extra):
+                raise ValueError(f"RFC2 flag {flag} needs a value")
+            inline = extra[i + 1]
+            i += 2
+        else:
+            i += 1
+        try:
+            out[key] = caster(inline)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"RFC2 flag {flag} has invalid value {inline!r}") from exc
+    return out
+
+
 def _linear_flag_values(argv: Sequence[str]) -> Dict[str, Any]:
     extra = list(argv or [])
     out: Dict[str, Any] = {"C": 1.0, "max_iter": 500, "use_priors": False}
@@ -608,13 +655,16 @@ def reprofile_linear(
     """Logistic regression builtin (same contract as imported ML tools)."""
     cfg = dict(config or {})
     flags = _linear_flag_values(cfg.get("extra_argv") or extra_flags_argv(cfg.get("extra_flags")))
-    seed = int(cfg.get("seed") or 42)
+    seed = 42 if cfg.get("seed") is None else int(cfg.get("seed"))
     features_df = cfg.get("features_df")
     df = preprocess_data(regenerated)
+    if df.empty or "true" not in df.columns:
+        raise EmptyReprofileError(
+            "Reprofiler 'linear' has no usable training truth. "
+            "Refusing to copy the true column into taxid_SAMOVAR."
+        )
     output_dir = Path(cfg.get("output_dir") or ".")
     output_dir.mkdir(parents=True, exist_ok=True)
-    if df.empty or "true" not in df.columns:
-        return ReprofileResult(tables={})
     feature_cols = sorted([c for c in df.columns if c not in {"seq", "true"}])
     kwargs: Dict[str, Any] = {
         "C": flags["C"],
@@ -659,23 +709,22 @@ def run_builtin_reprofiler(
     }:
         return reprofile_linear(regenerated, ground_truth, initial, cfg)
     _ = ground_truth
-    features_df = cfg.get("features_df")
-    validation = merge_read_features(regenerated.copy(), features_df)
+    validation = merge_read_features(regenerated.copy(), cfg.get("features_df"))
+    if cfg.get("samovar_cluster_levels"):
+        validation.attrs["samovar_cluster_levels"] = cfg["samovar_cluster_levels"]
     if "seq" in validation.columns:
         validation = validation.drop(columns=["seq"])
     if "true" in validation.columns:
         validation = validation.dropna(subset=["true"])
+    canon = str(name or "").lower().replace("-", "_")
+    if validation.empty or "true" not in validation.columns:
+        raise EmptyReprofileError(
+            f"Reprofiler {canon!r} has no usable training truth. "
+            "Refusing to copy the true column into taxid_SAMOVAR."
+        )
     output_dir = Path(cfg.get("output_dir") or ".")
     output_dir.mkdir(parents=True, exist_ok=True)
-    if validation.empty or "true" not in validation.columns:
-        passthrough_reprofile_tables(
-            str(cfg.get("initial_dir") or output_dir),
-            str(output_dir),
-            features_df=features_df,
-        )
-        return ReprofileResult(tables=load_csv_tables(output_dir, skip_prefixes=()))
-    seed = int(cfg.get("seed") or 42)
-    canon = str(name or "").lower().replace("-", "_")
+    seed = 42 if cfg.get("seed") is None else int(cfg.get("seed"))
     gpu = use_gpu(config=cfg)
     if canon == "rfc2" and not cfg.get("no_gpu"):
         reason = gpu_training_support("RandomForest")
@@ -686,6 +735,10 @@ def run_builtin_reprofiler(
         else:
             print(f"Warning: rfc2 is training on CPU. {reason}", file=sys.stderr)
             gpu = False
+    rfc2_flags = _rfc2_flag_values(cfg.get("extra_argv") or []) if canon == "rfc2" else {}
+    n_estimators = rfc2_flags.get("n_estimators", cfg.get("n_estimators"))
+    if n_estimators is None:
+        n_estimators = RFC2_N_ESTIMATORS if canon == "rfc2" else 100
     try:
         best, models, metrics, feature_cols = train_models(
             validation,
@@ -694,15 +747,15 @@ def run_builtin_reprofiler(
             n_jobs=training_n_jobs(config=cfg),
             gpu=gpu,
             abstain=canon == "rfc2",
-            n_estimators=int(cfg.get("n_estimators") or (RFC2_N_ESTIMATORS if canon == "rfc2" else 100)),
+            n_estimators=int(n_estimators),
+            min_class_count=rfc2_flags.get("min_class_count", cfg.get("min_class_count")),
+            min_confidence=rfc2_flags.get("min_confidence", cfg.get("min_confidence")),
         )
-    except ValueError:
-        passthrough_reprofile_tables(
-            str(cfg.get("initial_dir") or output_dir),
-            str(output_dir),
-            features_df=features_df,
-        )
-        return ReprofileResult(tables=load_csv_tables(output_dir, skip_prefixes=()))
+    except ValueError as exc:
+        raise EmptyReprofileError(
+            f"Reprofiler {canon!r} training failed: {exc}. "
+            "Refusing to copy the true column into taxid_SAMOVAR."
+        ) from exc
     tables, wrote = _emit_profiles(initial, best, cfg)
     processed = preprocess_for_model(validation, best)
     try:
@@ -769,6 +822,126 @@ def _align_ml_tables(regenerated, initial, initial_dir):
     return regen, {key: aligned[i + 1] for i, key in enumerate(keys)}
 
 
+def _group_modes(block: Mapping[str, Any]) -> Dict[str, str]:
+    default = str(block.get("mode") or "").strip().lower()
+    modes: Dict[str, str] = {}
+    for group in block.get("groups") or []:
+        name = str(group.get("name") or "")
+        mode = str(group.get("mode") or default).strip().lower()
+        if mode not in {"separate", "finetune"}:
+            raise ValueError(f"group {name or '?'} needs mode separate or finetune")
+        modes[name] = mode
+    return modes
+
+
+def _training_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    drop = [column for column in ("draw_id", "source_row", "resampling_group") if column in frame.columns]
+    return frame.drop(columns=drop)
+
+
+def _initial_for_group(initial: Mapping[str, pd.DataFrame], samples) -> Dict[str, pd.DataFrame]:
+    if not isinstance(initial, Mapping) or not initial:
+        raise ValueError("grouped reprofile needs the initial sample tables")
+    wanted = {str(sample) for sample in samples}
+    chosen: Dict[str, pd.DataFrame] = {}
+    for key, table in initial.items():
+        if str(key) in wanted:
+            chosen[key] = table
+            wanted.discard(str(key))
+    if wanted:
+        raise ValueError("group samples have no initial table: " + ", ".join(sorted(wanted)))
+    return chosen
+
+
+def _fit_finetuned_linear(base_rows: pd.DataFrame, group_rows: pd.DataFrame, seed: int):
+    """Continue one linear model on a group's rows. A fresh fit is not a substitute."""
+    import copy
+
+    from sklearn.linear_model import SGDClassifier
+
+    base = preprocess_data(base_rows)
+    schema = base.attrs.get("samovar_preprocessing")
+    part = preprocess_data(group_rows, preprocessing=schema)
+    features = sorted(column for column in base.columns if column != "true")
+    model = SGDClassifier(loss="log_loss", random_state=int(seed), max_iter=1000, tol=1e-3)
+    model.partial_fit(base[features], base["true"], classes=pd.unique(base["true"]))
+    continued = copy.deepcopy(model)
+    continued.partial_fit(part[features], part["true"])
+    continued.samovar_preprocessing_ = schema
+    return continued
+
+
+def _save_group_model(model, output_dir: Path, name: str, report) -> None:
+    if model is None:
+        return
+    if report is not None:
+        model.samovar_resampling_ = report
+    single = output_dir / "trained_model.joblib"
+    save_model(model, str(output_dir / f"trained_model_{name}.joblib"))
+    if single.exists():
+        single.unlink()
+
+
+def _run_grouped_reprofiler(
+    kind: str,
+    canon: str,
+    regenerated: pd.DataFrame,
+    ground_truth: Dict[str, pd.DataFrame],
+    initial: Mapping[str, pd.DataFrame],
+    config: Dict[str, Any],
+    modes: Dict[str, str],
+    report,
+) -> ReprofileResult:
+    import json
+
+    from samovar.resample import group_distributions
+
+    block = config["resampling"]
+    output_dir = Path(config.get("output_dir") or ".")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    distributions = group_distributions(initial, block["groups"], block.get("columns") or [])
+    (output_dir / "group_distributions.json").write_text(
+        json.dumps(distributions, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    aligned, aligned_initial = _align_ml_tables(regenerated, dict(initial), None)
+    if "resampling_group" not in aligned.columns:
+        raise ValueError("grouped training needs a resampling_group column")
+    base_rows = _training_rows(aligned)
+    seed = 42 if config.get("seed") is None else int(config["seed"])
+    tables: Dict[str, pd.DataFrame] = {}
+    models: Dict[str, Any] = {}
+    features_df = config.get("features_df")
+    classify = bool(config.get("classify_unclassified"))
+    for group in block["groups"]:
+        name = str(group["name"])
+        rows = aligned[aligned["resampling_group"].astype(str) == name]
+        train_rows = _training_rows(rows)
+        subset = _initial_for_group(aligned_initial, group["samples"])
+        if modes[name] == "finetune":
+            model = _fit_finetuned_linear(base_rows, train_rows, seed)
+            predicted = profile_tables_with_model(
+                subset, model, features_df=features_df, classify_unclassified=classify
+            )
+        elif kind == "builtin":
+            piece = run_builtin_reprofiler(canon, train_rows, ground_truth, subset, config)
+            model = piece.model
+            predicted = piece.tables
+        else:
+            piece = _run_custom(canon, train_rows, ground_truth, subset, config)
+            model = piece.model
+            predicted = piece.tables
+        _save_group_model(model, output_dir, name, report)
+        models[name] = model
+        tables.update(predicted or {})
+    return ReprofileResult(
+        tables=tables,
+        model=None,
+        models=models,
+        extras={"distributions": distributions},
+    )
+
+
 def run_reprofiler(
     name: Optional[str],
     *,
@@ -784,7 +957,7 @@ def run_reprofiler(
     kind, canon = resolve_reprofiler(name)
     cfg = attach_reprofiler_flags(canon if kind == "custom" else canon, dict(config or {}))
     cfg["output_dir"] = str(output_dir)
-    cfg["seed"] = int(cfg.get("seed") or 42)
+    cfg["seed"] = 42 if cfg.get("seed") is None else int(cfg.get("seed"))
     if initial_dir:
         cfg["initial_dir"] = str(initial_dir)
     if regenerated_path:
@@ -798,35 +971,63 @@ def run_reprofiler(
     truth = ground_truth if ground_truth is not None else load_csv_tables(
         ground_truth_dir, skip_prefixes=()
     )
-    if kind == "builtin":
-        init = initial
-    else:
-        init = initial if initial is not None else load_initial_tables(initial_dir)
-    regen, init = _align_ml_tables(regen, init, initial_dir)
+    resampling_report = None
+    resampling_initial = initial
+    block = cfg.get("resampling") if isinstance(cfg.get("resampling"), dict) else None
+    group_list = (block or {}).get("groups") or []
+    group_modes = _group_modes(block) if group_list else {}
+    if group_list and str(cfg.get("mode") or "").strip().lower() == "benchmark":
+        raise ValueError("benchmark mode does not train or apply group correction models")
+    if group_list and any(mode == "finetune" for mode in group_modes.values()):
+        if not (kind == "builtin" and canon == "linear"):
+            raise ValueError(f"finetune is not supported for reprofiler {canon}")
+    if block:
+        if resampling_initial is None:
+            resampling_initial = load_initial_tables(initial_dir)
+        from samovar.resample import apply_resampling
+
+        regen, resampling_report = apply_resampling(
+            regen,
+            resampling_initial,
+            cfg,
+            output_dir,
+        )
+        cfg["selected_regenerated_path"] = str(
+            Path(output_dir) / "resampled_training_table.csv"
+        )
     cfg["features_df"] = cfg.get("features_df")
     if cfg.get("features") and cfg["features_df"] is None:
         cfg["features_df"] = load_read_features(cfg.get("features"))
-
-    if kind == "builtin":
-        result = run_builtin_reprofiler(canon, regen, truth, init, cfg)
+    if group_list:
+        init = resampling_initial if resampling_initial is not None else {}
+        result = _run_grouped_reprofiler(
+            kind, canon, regen, truth, init, cfg, group_modes, resampling_report
+        )
     else:
-        result = _run_custom(canon, regen, truth, init, cfg)
+        if kind == "builtin":
+            init = initial
+        else:
+            init = resampling_initial if resampling_initial is not None else load_initial_tables(initial_dir)
+        regen, init = _align_ml_tables(regen, init, initial_dir)
+        # Use the full fitted vocabulary, including clusters absent from regenerated reads.
+        from samovar.kmer_cluster import cluster_levels_for_run
+        levels = cluster_levels_for_run(Path(output_dir).parent, regen.columns)
+        if levels:
+            regen.attrs["samovar_cluster_levels"] = levels
+            cfg["samovar_cluster_levels"] = levels
+
+        if kind == "builtin":
+            result = run_builtin_reprofiler(canon, regen, truth, init, cfg)
+        else:
+            result = _run_custom(canon, regen, truth, init, cfg)
+    if result.model is not None and resampling_report is not None:
+        result.model.samovar_resampling_ = resampling_report
     wrote = bool((result.extras or {}).get("wrote_tables"))
     if not result.tables and not wrote:
-        if kind != "builtin":
-            raise EmptyReprofileError(
-                f"Reprofiler {canon!r} returned no tables. "
-                "Refusing to copy the true column into taxid_SAMOVAR."
-            )
-        src = initial_dir or cfg.get("initial_dir")
-        if src:
-            passthrough_reprofile_tables(
-                str(src),
-                str(output_dir),
-                features_df=cfg.get("features_df"),
-            )
-        result.tables = load_csv_tables(output_dir, skip_prefixes=())
-        return result
+        raise EmptyReprofileError(
+            f"Reprofiler {canon!r} returned no tables. "
+            "Refusing to copy the true column into taxid_SAMOVAR."
+        )
     if result.tables:
         write_reprofile_result(result, output_dir)
     elif result.model is not None:
@@ -875,6 +1076,7 @@ def _try_python_callable(path: Path, name: str) -> Optional[Callable]:
         if spec is None or spec.loader is None:
             return None
         module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
     except Exception:
         return None

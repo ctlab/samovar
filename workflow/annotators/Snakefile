@@ -2,11 +2,11 @@ import os
 import shlex
 import re
 
-from samovar.annotators_wrapper import get_annotator_instance, use_kaiju_multi
+from samovar.annotators_wrapper import get_annotator_instance, kaiju_batch_groups, use_kaiju_multi
 from samovar.memory import annotator_job_threads, annotator_mem_mb, index_reserve_mb
 from samovar.tool_spec import annotator_priority, memory_tool_name
 from samovar.combine_tables import ambiguous_sample_run_stems
-from samovar.seqio import find_fastq_mate, list_fastq_samples
+from samovar.seqio import find_fastq_mate, list_fastq_samples, annotation_pool_rows, manifest_working_read
 
 try:
     workflow.rerun_triggers = ["mtime"]
@@ -14,11 +14,31 @@ except Exception:
     pass
 
 # Get all samples from input directories (plain or gzipped FASTQ / FQ)
+MANIFEST_SAMPLES = {}
+if config.get('manifest_annotations') and os.path.isfile(config.get('reads_manifest') or ''):
+    from samovar.config import load_reads_manifest
+    for row in load_reads_manifest(config['reads_manifest']):
+        MANIFEST_SAMPLES.setdefault(row['sample_id'], []).append(row)
+    if any(run.get('output_level') == 'profile' for run in config.get('run_config', [])):
+        if any(len({row['library_id'] for row in rows}) != 1 for rows in MANIFEST_SAMPLES.values()):
+            raise ValueError('Native profilers require one compatible library per regenerated community; select an explicit single-library regeneration.template')
+
+
+def manifest_input(sample, mate):
+    rows = MANIFEST_SAMPLES.get(sample, [])
+    for row in rows:
+        if row['layout'] == 'interleaved' or (row['mate'] or 'R1') == mate:
+            return manifest_working_read(config['r1_dir'], row, mate)
+    return None
+
+
 def get_samples():
+    if MANIFEST_SAMPLES:
+        return sorted(MANIFEST_SAMPLES)
     return list_fastq_samples(config["r1_dir"])
 
 def r1_input(wildcards):
-    found = find_fastq_mate(config["r1_dir"], wildcards.sample, "R1")
+    found = manifest_input(wildcards.sample, 'R1') if MANIFEST_SAMPLES else find_fastq_mate(config["r1_dir"], wildcards.sample, "R1")
     path = str(found) if found else os.path.join(config["r1_dir"], f"{wildcards.sample}_R1.fastq")
     return ancient(path)
 
@@ -26,8 +46,10 @@ def r2_input(wildcards):
     # Single-end samples have no mate. [] is not an input, so Snakemake does
     # not require sample_*_R2.fastq. shell_r2 then returns "" and the command
     # is built without paired flags.
-    found = find_fastq_mate(config["r2_dir"], wildcards.sample, "R2")
+    found = manifest_input(wildcards.sample, 'R2') if MANIFEST_SAMPLES else find_fastq_mate(config["r2_dir"], wildcards.sample, "R2")
     if found is None:
+        if MANIFEST_SAMPLES and any(row['mate'] == 'R2' or row['layout'] == 'interleaved' for row in MANIFEST_SAMPLES[wildcards.sample]):
+            return ancient(os.path.join(config['r2_dir'], f"{wildcards.sample}_R2.fastq"))
         return []
     return ancient(str(found))
 
@@ -58,6 +80,10 @@ for run_conf in config.get('run_config', []):
     ANNOTATORS[run_name] = get_annotator_instance(tool_type, run_conf, config)
     THREADS[run_name] = run_conf.get('threads', 1)
     TOOL_TYPES[run_name] = str(tool_type or run_name)
+
+RUN_CONFIGS = {run['run_name']: run for run in config.get('run_config', [])}
+POOL_GROUPS = {name: groups for name, run in RUN_CONFIGS.items()
+               if (groups := annotation_pool_rows(config, run))}
 
 _conflicts = ambiguous_sample_run_stems(SAMPLES, list(ANNOTATORS))
 if _conflicts:
@@ -132,7 +158,7 @@ CUSTOM_PRIORITY = max(
 
 KAIJU_RUNS = [
     name for name, ann in ANNOTATORS.items()
-    if type(ann).__name__ == "KaijuAnnotator"
+    if type(ann).__name__ == "KaijuAnnotator" and name not in POOL_GROUPS
 ]
 # One kaiju-multi job loads the FM-index once for the cohort. A wildcard
 # rule that also writes the same files would be ambiguous, so it is omitted.
@@ -191,6 +217,9 @@ def ingest_shell(wildcards, suffix):
 def get_all_expected_outputs():
     outputs = []
     for run_name, annotator in ANNOTATORS.items():
+        if run_name in POOL_GROUPS:
+            outputs.append(config["output_dir"] + "/" + run_name + ".routed.ingested")
+            continue
         for sample in SAMPLES:
             for path in annotator.get_expected_outputs(sample, config["output_dir"]):
                 if INCREMENTAL and path.endswith(".out"):
@@ -206,6 +235,27 @@ def all_inputs(wildcards):
 rule all:
     input:
         all_inputs
+
+rule routed_annotation:
+    input:
+        reads = lambda wildcards: sorted({row['path'] for group in POOL_GROUPS[wildcards.run_name] for row in group}),
+        catalog = lambda wildcards: catalog_dependency(wildcards),
+        model = lambda wildcards: cluster_dependency(wildcards) if wildcards.run_name in CLUSTER_RUNS else []
+    output:
+        config["output_dir"] + "/{run_name}.routed.ingested"
+    wildcard_constraints:
+        run_name = "(?:" + "|".join(re.escape(n) for n in POOL_GROUPS) + ")"
+    threads:
+        rule_threads
+    resources:
+        mem_mb=rule_mem
+    log:
+        config["output_dir"] + "/logs/{run_name}.pooling.log"
+    run:
+        from samovar.annotators_wrapper import run_pooled_annotation
+        run_conf = dict(RUN_CONFIGS[wildcards.run_name], threads=int(threads))
+        run_pooled_annotation(run_conf, config, POOL_GROUPS[wildcards.run_name], str(output[0]), str(log[0]),
+                              environment=mapping_environment(wildcards))
 
 rule profile_tool:
     wildcard_constraints:
@@ -278,6 +328,53 @@ from samovar.assembly_profiling import parse_slot_extra
 
 MAG_ROOT = str(config.get("mag_catalog_root") or Path(config["output_dir"]).parent / "MAG")
 MAG_PHASE = str(config.get("mag_catalog_phase") or "initial")
+# One model per configured run is fitted before any per-sample extraction.
+CLUSTER_ROOT = str(Path(MAG_ROOT).parent / "kmer_cluster_models")
+CLUSTER_RUNS = {name for name, ann in ANNOTATORS.items()
+                if type(ann).__name__ == "KmerClusterAnnotator"}
+CLUSTER_EXTERNAL = {name for name in CLUSTER_RUNS
+                    if str(ANNOTATORS[name].db_path or "").strip() not in ("", ".")}
+for _name in CLUSTER_RUNS - CLUSTER_EXTERNAL:
+    if Path(_name).name != _name or _name in (".", ".."):
+        raise ValueError("Invalid kmer-cluster run name")
+    ANNOTATORS[_name].db_path = str(Path(CLUSTER_ROOT) / _name / "model.joblib")
+
+
+def cluster_inputs(wildcards):
+    return [str(path) for sample in sorted(SAMPLES) for mate in ("R1", "R2")
+            if (path := find_fastq_mate(config["r1_dir"] if mate == "R1" else config["r2_dir"], sample, mate)) is not None]
+
+
+def cluster_dependency(wildcards):
+    name = wildcards.run_name
+    path = str(ANNOTATORS[name].db_path)
+    if name not in CLUSTER_EXTERNAL and Path(path).is_file():
+        from samovar.kmer_cluster import validate_model
+        pairs = None
+        if MAG_PHASE == "initial":
+            pairs = [(str(find_fastq_mate(config["r1_dir"], sample, "R1")),
+                      str(find_fastq_mate(config["r2_dir"], sample, "R2") or ""))
+                     for sample in sorted(SAMPLES)]
+        validate_model(path, ANNOTATORS[name].extra, pairs)
+    return [path]
+
+
+if MAG_PHASE == "initial" and CLUSTER_RUNS - CLUSTER_EXTERNAL:
+    rule train_kmer_cluster:
+        input: cluster_inputs
+        output: CLUSTER_ROOT + "/{run_name}/model.joblib"
+        wildcard_constraints:
+            run_name = "|".join(map(re.escape, sorted(CLUSTER_RUNS - CLUSTER_EXTERNAL)))
+        threads: lambda wildcards: THREADS.get(wildcards.run_name, 1)
+        run:
+            from samovar.kmer_cluster import train, training_options
+            pairs = [(str(find_fastq_mate(config["r1_dir"], sample, "R1")),
+                      str(find_fastq_mate(config["r2_dir"], sample, "R2") or ""))
+                     for sample in sorted(SAMPLES)]
+            train(pairs, str(output[0]), threads=int(threads),
+                  **training_options(ANNOTATORS[wildcards.run_name].extra))
+
+
 MAP_RUNS = {
     name for name, ann in ANNOTATORS.items()
     if type(ann).__name__ == "AssemblyAnnotator" and
@@ -295,6 +392,11 @@ def cohort_read_inputs(wildcards):
             if (path := find_fastq_mate(config["r1_dir"], sample, mate)) is not None]
 
 
+def catalog_samples(name):
+    groups = POOL_GROUPS.get(name)
+    return sorted({row['sample_id'] for group in groups for row in group}) if groups else sorted(SAMPLES)
+
+
 def catalog_dependency(wildcards):
     if wildcards.run_name not in MAP_RUNS:
         return []
@@ -302,15 +404,18 @@ def catalog_dependency(wildcards):
     manifest = root / "mapping.manifest.json"
     if MAG_PHASE == "initial" and manifest.is_file():
         from samovar.MAG.homology import validate_mapping_catalog
-        validate_mapping_catalog(root / "catalog.tsv", samples=SAMPLES)
+        validate_mapping_catalog(root / "catalog.tsv", samples=catalog_samples(wildcards.run_name))
     return [str(manifest)]
 
 
 def mapping_environment(wildcards):
-    if wildcards.run_name not in MAP_RUNS:
+    if type(ANNOTATORS[wildcards.run_name]).__name__ != "AssemblyAnnotator":
+        return ""
+    if wildcards.run_name not in MAP_RUNS and wildcards.run_name not in POOL_GROUPS:
         return ""
     catalog = str(Path(MAG_ROOT) / wildcards.run_name / "catalog.tsv")
-    return "export SAMOVAR_MAG_PHASE=map SAMOVAR_MAG_CATALOG=" + shlex.quote(catalog) + "; "
+    phase = " SAMOVAR_MAG_PHASE=map" if wildcards.run_name in MAP_RUNS else ""
+    return "export SAMOVAR_MAG_CATALOG=" + shlex.quote(catalog) + phase + "; "
 
 
 if MAG_PHASE == "initial" and MAP_RUNS:
@@ -343,9 +448,15 @@ if MAG_PHASE == "initial" and MAP_RUNS:
             env = os.environ.copy()
             env["SAMOVAR_MAG_CATALOG"] = str(catalog)
             env["SAMOVAR_MAG_PHASE"] = "build"
-            for sample in sorted(SAMPLES):
-                r1 = str(find_fastq_mate(config["r1_dir"], sample))
-                r2 = str(find_fastq_mate(config["r2_dir"], sample, "R2") or "")
+            builds = POOL_GROUPS.get(wildcards.run_name)
+            for index, sample in enumerate(sorted(SAMPLES) if not builds else range(len(builds))):
+                if builds:
+                    from samovar.seqio import assembly_pool_inputs
+                    r1, r2, _ = assembly_pool_inputs(builds[index], root / ".tmp" / "build_inputs" / str(index))
+                    sample = "pool_" + str(index)
+                else:
+                    r1 = str(find_fastq_mate(config["r1_dir"], sample))
+                    r2 = str(find_fastq_mate(config["r2_dir"], sample, "R2") or "")
                 dest = str(root / "build" / (sample + ".out"))
                 cmd = ann.get_snakemake_shell_cmd(r1, r2, [dest])
                 with (root / (sample + ".build.log")).open("w") as log:
@@ -353,7 +464,7 @@ if MAG_PHASE == "initial" and MAP_RUNS:
                                    stdout=log, stderr=subprocess.STDOUT, check=True)
             slots = parse_slot_extra(ann.extra or "")
             finalize_mapping_catalog(catalog, db=ann.db_path or "", threads=int(threads),
-                                     taxonomy_tool=slots.get("mag_taxonomy") or "gtdbtk", samples=SAMPLES)
+                                     taxonomy_tool=slots.get("mag_taxonomy") or "gtdbtk", samples=catalog_samples(wildcards.run_name))
 
 
 rule assembly:
@@ -450,84 +561,112 @@ if not BATCH_KAIJU:
 
 if BATCH_KAIJU:
     for _kaiju_run in KAIJU_RUNS:
-        _kaiju_db = ANNOTATORS[_kaiju_run]._database_and_nodes()[0]
-        _kaiju_mem = annotator_mem_mb(
-            "kaiju",
-            THREADS.get(_kaiju_run, 1),
-            MACHINE_CORES,
-            MEM_LIMIT,
-            db_path=_kaiju_db,
-        )
-        _kaiju_threads = annotator_job_threads(
-            "kaiju",
-            MACHINE_CORES,
-            _kaiju_mem,
-            MEM_LIMIT,
-            index_known=index_reserve_mb("kaiju", _kaiju_db) is not None,
-        )
-        rule:
-            name:
-                f"kaiju_multi_{_kaiju_run}"
-            output:
-                expand(
-                    marker_output("kaiju.out").replace("{run_name}", _kaiju_run),
-                    sample=SAMPLES,
-                )
-            threads:
-                _kaiju_threads
-            resources:
-                mem_mb=_kaiju_mem,
-            priority: annotator_priority("kaiju")
-            log:
-                f"{config['output_dir']}/logs/{_kaiju_run}.kaiju-multi.log"
-            benchmark:
-                f"{config['output_dir']}/runtime/batches/{_kaiju_run}.kaiju.tsv"
-            params:
-                cmd = lambda wildcards, output, run_name=_kaiju_run: ANNOTATORS[run_name].batch_shell(
-                    SAMPLES, config["r1_dir"], config["r2_dir"], config["output_dir"]
-                ),
-                ingest = "\n".join(
-                    ingest_shell(
-                        type("W", (), {"sample": sample, "run_name": _kaiju_run})(),
-                        "kaiju.out",
+        if INCREMENTAL:
+            _settled, _pending = kaiju_batch_groups(
+                SAMPLES, _kaiju_run, config["output_dir"], ANN_DIR
+            )
+        else:
+            _settled, _pending = [], list(SAMPLES)
+        _marker = marker_output("kaiju.out").replace("{run_name}", _kaiju_run)
+        if _pending:
+            _kaiju_db = ANNOTATORS[_kaiju_run]._database_and_nodes()[0]
+            _kaiju_mem = annotator_mem_mb(
+                "kaiju",
+                THREADS.get(_kaiju_run, 1),
+                MACHINE_CORES,
+                MEM_LIMIT,
+                db_path=_kaiju_db,
+            )
+            _kaiju_threads = annotator_job_threads(
+                "kaiju",
+                MACHINE_CORES,
+                _kaiju_mem,
+                MEM_LIMIT,
+                index_known=index_reserve_mb("kaiju", _kaiju_db) is not None,
+            )
+            _pending_samples = list(_pending)
+            rule:
+                name:
+                    f"kaiju_multi_{_kaiju_run}"
+                output:
+                    expand(_marker, sample=_pending_samples)
+                threads:
+                    _kaiju_threads
+                resources:
+                    mem_mb=_kaiju_mem,
+                priority: annotator_priority("kaiju")
+                log:
+                    f"{config['output_dir']}/logs/{_kaiju_run}.kaiju-multi.log"
+                benchmark:
+                    f"{config['output_dir']}/runtime/batches/{_kaiju_run}.kaiju.tsv"
+                params:
+                    cmd = lambda wildcards, output, run_name=_kaiju_run, pending=_pending_samples: ANNOTATORS[run_name].batch_shell(
+                        pending, config["r1_dir"], config["r2_dir"], config["output_dir"]
+                    ),
+                    ingest = "\n".join(
+                        ingest_shell(
+                            type("W", (), {"sample": sample, "run_name": _kaiju_run})(),
+                            "kaiju.out",
+                        )
+                        for sample in _pending_samples
                     )
-                    for sample in SAMPLES
-                )
-            shell:
-                """
-                mkdir -p "$(dirname {log:q})"
-                {params.cmd} 2> {log:q}
-                {params.ingest}
-                """
+                shell:
+                    """
+                    mkdir -p "$(dirname {log:q})"
+                    {params.cmd} 2> {log:q}
+                    {params.ingest}
+                    """
 
-        _kaiju_samples = [
-            f"{config['output_dir']}/runtime/samples/{_kaiju_run}/kaiju/{sample}.tsv"
-            for sample in SAMPLES
-        ]
-        KAIJU_RUNTIME.extend(_kaiju_samples)
-
+        # The named target must also exist when all samples are already ingested.
+        _runtime_samples = list(_pending) if _pending else list(SAMPLES)
         rule:
             name:
                 f"kaiju_runtime_{_kaiju_run}"
             input:
-                expand(
-                    marker_output("kaiju.out").replace("{run_name}", _kaiju_run),
-                    sample=SAMPLES,
-                )
+                expand(_marker, sample=_runtime_samples)
             output:
-                _kaiju_samples
+                [f"{config['output_dir']}/runtime/samples/{_kaiju_run}/kaiju/{sample}.tsv"
+                 for sample in _runtime_samples]
             threads:
                 1
             resources:
                 mem_mb=128
             params:
                 bench = f"{config['output_dir']}/runtime/batches/{_kaiju_run}.kaiju.tsv"
-            run:
-                from pathlib import Path
+            shell:
+                '"$PYTHON_PATH" -c "import sys; from pathlib import Path; from samovar.runtime import publish_shared_benchmark; '
+                'publish_shared_benchmark(Path(sys.argv[1]), [Path(p) for p in sys.argv[2:]])" {params.bench:q} {output:q}'
 
-                from samovar.runtime import publish_shared_benchmark
+        if _settled:
+            _settled_samples = list(_settled)
+            rule:
+                name:
+                    f"kaiju_kept_{_kaiju_run}"
+                output:
+                    _marker
+                wildcard_constraints:
+                    sample="|".join(re.escape(sample) for sample in _settled_samples)
+                threads:
+                    1
+                resources:
+                    mem_mb=256
+                benchmark:
+                    f"{config['output_dir']}/runtime/samples/{_kaiju_run}/kaiju/{{sample}}.tsv"
+                params:
+                    ingest = lambda wildcards, run_name=_kaiju_run: ingest_shell(
+                        type("W", (), {"sample": wildcards.sample, "run_name": run_name})(),
+                        "kaiju.out",
+                    )
+                shell:
+                    """
+                    {params.ingest}
+                    """
 
-                publish_shared_benchmark(Path(params.bench), [Path(path) for path in output])
+        _kaiju_samples = [
+            f"{config['output_dir']}/runtime/samples/{_kaiju_run}/kaiju/{sample}.tsv"
+            for sample in SAMPLES
+        ]
+        KAIJU_RUNTIME.extend(_kaiju_samples)
 
 rule metaphlan4:
     input:
@@ -616,6 +755,31 @@ rule gc:
         """
         mkdir -p "$(dirname {params.written:q})"
         mkdir -p "$(dirname {log:q})"
+        {params.cmd} 2> {log:q}
+        {params.ingest}
+        """
+
+rule kmer_cluster:
+    input:
+        r1 = r1_input,
+        r2 = r2_input,
+        model = cluster_dependency
+    output:
+        out = marker_output("kmer_cluster.out")
+    threads:
+        lambda wildcards: THREADS.get(wildcards.run_name, 1)
+    resources:
+        mem_mb=rule_mem
+    log:
+        f"{config['output_dir']}/logs/{{sample}}_{{run_name}}.kmer_cluster.log"
+    params:
+        written = lambda wildcards: disk_out(wildcards, "kmer_cluster.out"),
+        ingest = lambda wildcards: ingest_shell(wildcards, "kmer_cluster.out"),
+        cmd = lambda wildcards, input: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+            input.r1, shell_r2(wildcards, input), [disk_out(wildcards, "kmer_cluster.out")])
+    shell:
+        """
+        mkdir -p "$(dirname {params.written:q})" "$(dirname {log:q})"
         {params.cmd} 2> {log:q}
         {params.ingest}
         """

@@ -181,7 +181,7 @@ def test_cv_unavailable_uses_one_metric_for_all_methods(monkeypatch, tmp_path, u
     tables = {
         "direct": {"kaiju": observed.assign(N_1=[20, 0], N_2=[16, 0]),
                    "kraken2": observed.assign(taxid=["111", "222"])},
-        "sparsedossa2-stool": {"kaiju": observed,
+        "sparsedossa2-stool": {"kaiju": observed.assign(N_2=[8, 9]),
                               "kraken2": observed.assign(taxid=["111", "222"])},
     }
 

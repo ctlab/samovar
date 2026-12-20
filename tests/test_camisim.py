@@ -471,6 +471,10 @@ def test_harvest_prefers_pooled_mates(tmp_path):
     (raw / "sample0_5622.fq").write_text("@g2\nTT\n+\nII\n")
     rows = [{"genome_ID": "562", "NCBI_ID": "562"}]
     assert _mate_kind(raw / "sample_0_02.fq", rows) == "R2"
+    for index in range(4):
+        for extension in ('.fq', '.fastq.gz'):
+            assert _mate_kind(raw / f"sample_{index}{extension}", rows) == "R1"
+            assert _mate_kind(raw / f"sample_{index}_nanosim3{extension}", rows) == "R1"
     out = tmp_path / "initial"
     written = _harvest_camisim_reads(tmp_path / "raw", out, rows, "wgsim", 1)
     r1 = (out / "1_wgsim_R1.fastq").read_text()
@@ -478,10 +482,28 @@ def test_harvest_prefers_pooled_mates(tmp_path):
     assert "p1" in r1 and "g1" not in r1
     assert "p2" in r2 and "g2" not in r2
     assert written
+    for mate in (1, 2):
+        (raw / f"sample_0_0{mate}.fq").rename(raw / f"sample_0_art_0{mate}.fq")
+    _harvest_camisim_reads(tmp_path / "raw", out, rows, "wgsim", 1)
+    assert (out / "1_wgsim_R1.fastq").read_text() == r1
+    assert (out / "1_wgsim_R2.fastq").read_text() == r2
+    # New CAMISIM also emits pooled ONT plus the same per-genome reads.
+    ont = tmp_path / "raw-ont"
+    ont.mkdir()
+    for index in range(4):
+        record = f"@562c1_{index}_aligned\nACGT\n+\nIIII\n"
+        (ont / f"sample_{index}_nanosim3.fq").write_text(record)
+        (ont / f"sample{index}_562_nanosim3_aligned_reads.fastq").write_text(record)
+    _harvest_camisim_reads(ont, out, rows, "ont", 4)
+    from samovar.seqio import iter_fastq_records
+    for index in range(4):
+        records = list(iter_fastq_records(out / f"{index + 1}_ont_R1.fastq"))
+        assert len(records) == 1 and f"562c1_{index}_" in records[0][0]
 
 
 def test_ont_truth_recovers_normalized_ids_in_hybrid(tmp_path):
-    from samovar.camisim import _harvest_camisim_reads, _merge_hybrid_reads
+    import hashlib
+    from samovar.camisim import _camisim_sequence_prefix, _harvest_camisim_reads, _merge_hybrid_reads
     from samovar.parse_annotators import extract_true_taxid
     from samovar.seqio import iter_fastq_records
 
@@ -489,16 +511,23 @@ def test_ont_truth_recovers_normalized_ids_in_hybrid(tmp_path):
         {"genome_ID": "GCA_035764635.1", "NCBI_ID": "2681611"},
         {"genome_ID": "562_2", "NCBI_ID": "562"},
     ]
+    for row in rows:
+        seq_id = _camisim_sequence_prefix(row["genome_ID"]) + "c1"
+        genome = tmp_path / (row["genome_ID"] + ".fna")
+        genome.write_text(f">{seq_id} description\nACGT\n")
+        row["path"] = str(genome)
+    hashed = "NS" + hashlib.blake2b(b"5622c1", digest_size=8).hexdigest()
     raw = tmp_path / "raw"
     raw.mkdir()
     (raw / "sample_0.fq").write_text(
         "@GCA0357646351c1_0_aligned\nACGT\n+\nIIII\n"
         "@5622c1_1_aligned|taxid:sample_0\nACGT\n+\nIIII\n"
+        f"@{hashed}_2_aligned_0_F_0_4_0\nACGT\n+\nIIII\n"
     )
     out = tmp_path / "initial"
     _harvest_camisim_reads(raw, out, rows, "ont", 1)
     records = list(iter_fastq_records(out / "1_ont_R1.fastq"))
-    assert [extract_true_taxid(rec[0]) for rec in records] == ["2681611", "562"]
+    assert [extract_true_taxid(rec[0]) for rec in records] == ["2681611", "562", "562"]
     assert all("taxid:sample" not in rec[0] for rec in records)
     art = tmp_path / "art"
     art.mkdir()
@@ -507,7 +536,7 @@ def test_ont_truth_recovers_normalized_ids_in_hybrid(tmp_path):
     _harvest_camisim_reads(art, out, rows, "illumina", 1)
     _merge_hybrid_reads({"illumina": [], "ont": []}, out, 1)
     truth = [extract_true_taxid(rec[0]) for rec in iter_fastq_records(out / "1_full_R1.fastq")]
-    assert truth == ["562", "562", "2681611", "562"]
+    assert truth == ["562", "562", "2681611", "562", "562"]
     assert not (out / "1_full_R2.fastq").exists()
 
 
@@ -554,8 +583,8 @@ def test_hybrid_flattens_paired_and_single_end_reads(tmp_path):
 
     out = tmp_path / "initial"
     out.mkdir()
-    (out / "1_art_R1.fastq").write_text("@a1\nAC\n+\nII\n")
-    (out / "1_art_R2.fastq").write_text("@a2\nGT\n+\nII\n")
+    (out / "1_art_R1.fastq").write_text("@a|taxid:562|read_type:illumina/1\nAC\n+\nII\n")
+    (out / "1_art_R2.fastq").write_text("@a|taxid:562|read_type:illumina/2\nGT\n+\nII\n")
     (out / "1_nanosim3_R1.fastq").write_text("@n1\nAAAA\n+\nIIII\n")
     (out / "1_nanosim3_R2.fastq").write_text("")
 
@@ -564,7 +593,10 @@ def test_hybrid_flattens_paired_and_single_end_reads(tmp_path):
         canonicalize_single_end_fastqs(out)
 
     full_r1 = (out / "1_full.fastq").read_text()
-    assert "@a1" in full_r1 and "@a2" in full_r1 and "@n1" in full_r1
+    assert "@a__mate1|" in full_r1 and "@a__mate2|" in full_r1 and "@n1" in full_r1
+    from samovar.seqio import fastq_record_id, iter_fastq_records
+    ids = [fastq_record_id(record[0]) for record in iter_fastq_records(out / "1_full.fastq")]
+    assert len(set(ids)) == len(ids) == 3
     assert not (out / "1_full_R2.fastq").exists()
     assert (out / "1_nanosim3.fastq").is_file()
     assert (out / "1_art_R1.fastq").is_file()

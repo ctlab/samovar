@@ -109,6 +109,67 @@ def test_deleted_profiler_csv_reruns_annotate_and_downstream(tmp_path):
         raise AssertionError("partial profiler output was collected")
 
 
+def test_profiler_checkpoint_uses_manifest_sample_id(tmp_path):
+    import yaml
+    from samovar.config import write_reads_manifest
+    from samovar.exec_control import missing_profiler_reports
+
+    reads = tmp_path / 'initial_trimmed'
+    reads.mkdir()
+    r1 = reads / '1_full_R1.fastq'
+    r2 = reads / '1_full_R2.fastq'
+    for path in (r1, r2):
+        path.write_text('@r\nA\n+\nI\n')
+    rows = [{'sample_id': '1', 'library_id': 'illumina', 'path': str(path),
+             'technology': 'illumina', 'layout': 'pe', 'mate': mate,
+             'generation_id': '', 'repeat_id': ''} for path, mate in ((r1, 'R1'), (r2, 'R2'))]
+    manifest = write_reads_manifest(str(tmp_path / 'reads_manifest.tsv'), rows)
+    configs = tmp_path / '.log' / 'configs'
+    configs.mkdir(parents=True)
+    (configs / 'config_init.yaml').write_text(yaml.safe_dump({
+        'r1_dir': str(reads), 'reads_manifest': manifest, 'manifest_annotations': True,
+        'run_config': [{'run_name': 'bracken', 'output_level': 'profile'}]}))
+    reports = tmp_path / 'initial_reports'
+    reports.mkdir()
+    (reports / '1_bracken.profile.csv').write_text('taxid,N_1\n562,1\n')
+    assert missing_profiler_reports(tmp_path) == []
+    (reports / '1_bracken.profile.csv').unlink()
+    assert missing_profiler_reports(tmp_path) == ['initial_reports/1_bracken.profile.csv']
+
+
+def test_partial_incremental_annotations_keep_completed_sentinels(tmp_path):
+    reads = tmp_path / 'initial'
+    reads.mkdir()
+    (reads / 'A.fastq').write_text('@r\nA\n+\nI\n')
+    configs = tmp_path / '.log' / 'configs'
+    configs.mkdir(parents=True)
+    (configs / 'config_init.yaml').write_text(
+        f'r1_dir: {reads}\noutput_dir: {tmp_path / "initial_reports"}\n'
+        'incremental_annotations: true\nrun_config:\n'
+        '  - {run_name: k2, type: kraken2, output_level: read, cmd: kraken2}\n'
+        '  - {run_name: other, type: kraken2, output_level: read, cmd: kraken2}\n')
+    reports = tmp_path / 'initial_reports'
+    reports.mkdir()
+    sentinel = reports / 'A_k2.kraken2.ingested'
+    sentinel.write_text('ok\n')
+    (reports / 'A_k2.kraken2.report').write_text('report\n')
+    annotations = tmp_path / 'initial_annotations'
+    annotations.mkdir()
+    (annotations / 'A.annotation.csv').write_text('seq\nr\n')
+    (annotations / 'A.annotation.csv.tools').write_text('A_k2.kraken2.out\n')
+    mark_done(tmp_path, 'annotate_initial')
+    assert exec_control_main(['skip', str(tmp_path), 'annotate_initial']) == 1
+    assert sentinel.read_text() == 'ok\n'
+    (reads / 'B.fastq').write_text('@b\nA\n+\nI\n')
+    assert exec_control_main(['skip', str(tmp_path), 'annotate_initial']) == 1
+    (reports / 'B_k2.kraken2.ingested').write_text('empty\n')
+    assert exec_control_main(['skip', str(tmp_path), 'annotate_initial']) == 1
+    (reports / 'B_k2.kraken2.ingested').write_text('ok\n')
+    with pytest.raises(ValueError, match='Incomplete incremental annotation tables.*B'):
+        exec_control_main(['skip', str(tmp_path), 'annotate_initial'])
+    assert sentinel.read_text() == 'ok\n'
+
+
 def test_deleted_per_read_outputs_rerun_their_owner(tmp_path):
     reads = tmp_path / "initial"
     reads.mkdir()
@@ -161,7 +222,7 @@ def test_deleted_per_read_outputs_rerun_their_owner(tmp_path):
     (reports / "B_k2.kraken2.ingested").write_text("ok\n", encoding="utf-8")
     (reports / "A_k2.kraken2.ingested").unlink()
     assert not should_skip(tmp_path, "annotate_initial")
-    assert not (reports / "B_k2.kraken2.ingested").exists()
+    assert (reports / "B_k2.kraken2.ingested").exists()
     (reports / "A_k2.kraken2.ingested").write_text("ok\n", encoding="utf-8")
     (reports / "B_k2.kraken2.ingested").write_text("ok\n", encoding="utf-8")
     mark_done(tmp_path, "annotate_initial")
@@ -574,3 +635,65 @@ def test_empty_regen_with_positive_abundance_is_an_error(tmp_path):
     ok.mkdir(parents=True)
     ok.joinpath("a_concat_weighted_R1.fastq").write_text("@r\nAC\n+\nII\n")
     assert exec_control_main(["regen-reads", str(ok.parent)]) == 0
+
+
+def test_model_lineage_change_invalidates_only_reprofiling(tmp_path):
+    from samovar.exec_control import mark_done, should_skip, listed_done
+    cfg = tmp_path / '.log/configs/config_reprofiling.yaml'
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('reprofiler: rfc2\n')
+    scoring = cfg.with_name('config_scoring.yaml')
+    scoring.write_text('consensus: {strategy: abstain}\nviz: {full: false}\nprofile_truth: null\n')
+    models = tmp_path / 'reprofiled_annotations'
+    models.mkdir()
+    model = models / 'trained_model.joblib'
+    model.write_bytes(b'fitted categorical model')
+    mark_done(tmp_path, 'regenerate_reads')
+    mark_done(tmp_path, 'reprofile')
+    mark_done(tmp_path, 'viz_reprofiled')
+    assert should_skip(tmp_path, 'reprofile')
+    scoring.write_text('consensus: {strategy: mean}\nviz: {full: true}\nprofile_truth: null\n')
+    assert should_skip(tmp_path, 'reprofile')
+    model.write_bytes(b'changed schema')
+    assert not should_skip(tmp_path, 'reprofile')
+    assert 'regenerate_reads' in listed_done(tmp_path)
+    assert 'viz_reprofiled' not in listed_done(tmp_path)
+    mark_done(tmp_path, 'reprofile')
+    assert should_skip(tmp_path, 'reprofile')
+    cfg.write_text('reprofiler: rfc2\nresampling: {columns: [taxID_A]}\n')
+    assert not should_skip(tmp_path, 'reprofile')
+    mark_done(tmp_path, 'reprofile')
+    scoring.write_text('profile_truth: {path: changed-truth.csv, kind: abundance}\n')
+    assert not should_skip(tmp_path, 'reprofile')
+
+
+def test_legacy_model_signature_stays_strict_until_actual_refit(tmp_path):
+    import json
+    from samovar.exec_control import mark_done, should_skip, _model_signature
+    configs = tmp_path / '.log/configs'
+    configs.mkdir(parents=True)
+    scoring = configs / 'config_scoring.yaml'
+    scoring.write_text('consensus: {strategy: abstain}\n')
+    source = tmp_path / 'regenerated_annotations/combined_annotation_table.csv'
+    source.parent.mkdir()
+    source.write_text('seq,taxID_a,true\nr0,562,562\n')
+    model = tmp_path / 'reprofiled_annotations/trained_model.joblib'
+    model.parent.mkdir()
+    model.write_bytes(b'fitted legacy fixture')
+    mark_done(tmp_path, 'reprofile')
+    signature = tmp_path / '.log/checkpoints/reprofile.signature.json'
+    signature.write_text(json.dumps(_model_signature(tmp_path, version=1)))
+    assert should_skip(tmp_path, 'reprofile')
+    scoring.write_text('consensus: {strategy: mean}\n')
+    assert not should_skip(tmp_path, 'reprofile')
+    mark_done(tmp_path, 'reprofile')  # the pipeline writes this after fitting
+    assert json.loads(signature.read_text())['version'] == 2
+    assert should_skip(tmp_path, 'reprofile')
+    source.write_text('seq,taxID_a,true\nr0,9606,9606\n')
+    assert not should_skip(tmp_path, 'reprofile')
+    mark_done(tmp_path, 'reprofile')
+    saved = json.loads(signature.read_text())
+    saved['version'] = 99
+    signature.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match='Unsupported model checkpoint schema'):
+        should_skip(tmp_path, 'reprofile')

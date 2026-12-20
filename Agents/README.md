@@ -65,7 +65,8 @@ no dependency on `src/samovar`, the package config, or `.agents/`. Publish only
 after review; this change does not push or commit the main repository.
 
 - `bundle.json`: explicit list of installable skills: `samovar`,
-  `samovar-generate`, `samovar-build-database`, `samovar-prepare`, `samovar-exec`.
+  `samovar-generate`, `samovar-build-database`, `samovar-prepare`, `samovar-exec`,
+  `samovar-tools-import`.
 - `skills/<name>/SKILL.md`: standard skill format, without IDE-specific APIs.
 - `rules/*.md`: canonical conditional SAMOVAR policies. The source skills'
   `references/rules` link points here. Installation materializes regular files

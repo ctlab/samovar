@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from samovar.parse_annotators import Annotation, extract_true_taxid
-from samovar.annotation_io import read_annotation_dir
+from samovar.annotation_io import depool_annotations, read_annotation_dir
 from samovar.combine_tables import (
     ambiguous_sample_run_stems,
     apply_rank_level_csv,
@@ -19,10 +19,102 @@ from samovar.combine_tables import (
     ensure_combine_binary,
     finalize_annotations,
     ingest_annotator,
+    ingest_pooled_annotators,
 )
 
 
 REPO = Path(__file__).resolve().parents[1]
+
+
+def test_depool_keeps_fragments_and_annotation_columns(tmp_path):
+    membership = tmp_path / "members.tsv"
+    membership.write_text(
+        "pooled_read_id\tread_id\tsample_id\tlibrary_id\tmate\n"
+        "p1/1\tr/1\ts1\tshort\tR1\n"
+        "p1/2\tr/2\ts1\tshort\tR2\n"
+        "p2\tr\ts2\tont\tR1\n"
+    )
+    data = pd.DataFrame({"seq": ["p1", "p2"], "taxID_tool": [562, 0],
+                         "feat_confidence": [0.8, 0.0], "true": [562, 9606]})
+    result = depool_annotations(data, [membership])
+    assert set(result) == {"s1", "s2"}
+    assert result["s1"].iloc[0].to_dict() == {
+        "seq": "p1", "taxID_tool": 562, "feat_confidence": 0.8,
+        "true": 562, "library_id": "short", "read_id": "r",
+    }
+    assert result["s2"].iloc[0]["taxID_tool"] == 0
+    assert result["s2"].iloc[0]["read_id"] == "r"
+    with pytest.raises(ValueError, match="different read IDs"):
+        depool_annotations(data.iloc[:1], [membership])
+    membership.write_text(membership.read_text() + "p2\tr\ts2\tont\tR1\n")
+    with pytest.raises(ValueError, match="duplicate"):
+        depool_annotations(data, [membership])
+
+
+@pytest.mark.parametrize("incremental", (True, False))
+def test_pooled_outputs_reach_per_sample_cat_and_resume(tmp_path, incremental):
+    from samovar.seqio import _pooled_fastq, iter_fastq_records, fastq_record_id
+
+    outputs = []
+    for index, samples in enumerate((("s1", "s2"), ("s3", "s4"))):
+        folder = tmp_path / f"pool{index}"
+        folder.mkdir()
+        members = []
+        ids = []
+        for mate in (("R1", "R2") if index == 0 else ("R1",)):
+            rows = []
+            for sample in samples:
+                src = folder / f"{sample}_{mate}.fastq"
+                suffix = ("/1" if mate == "R1" else "/2") if index == 0 else ""
+                src.write_text(f"@r{suffix}\nACGT\n+\nIIII\n")
+                rows.append({"path": str(src), "sample_id": sample, "library_id": "short" if index == 0 else "ont"})
+            pooled = _pooled_fastq(rows, folder / f"reads_{mate}.fastq", mate)
+            members.append(Path(pooled + ".membership.tsv"))
+            if mate == "R1":
+                ids = [fastq_record_id(record[0]) for record in iter_fastq_records(pooled)]
+        output = folder / "pool_test.custom_test.out"
+        output.write_text("seq\ttaxID_A\ttaxID_B\tfeat_confidence\n" + "".join(
+            f"{seq}{mate}\t{562 if i == 0 else 0}\t9606\t{'0.8' if i == 0 else ''}\n"
+            for i, seq in enumerate(ids) for mate in (("/1", "/2") if index == 0 else ("",))))
+        outputs.append((output, members))
+    truth = tmp_path / "truth.tsv"
+    truth.write_text("seq\ttaxid\nr/1\t562\nr/2\t562\n")
+    annotation_dir = tmp_path / "ann"
+    sentinel = tmp_path / "test.routed.ingested"
+    for _ in range(2):
+        reports = tmp_path / "batch_reports"
+        ingest_pooled_annotators(outputs, annotation_dir, sentinel, truth_table=truth,
+                                 reports_dir=None if incremental else reports)
+        # A second tool returns real rows in one pool and a schema-only result
+        # in the other. Both samples must keep the same tool column identities.
+        assembly = []
+        for index, (source, members) in enumerate(outputs):
+            out = source.with_name('pool_assembly.assembly.out')
+            ids = [line.split('\t')[0].removesuffix('/1') for line in source.read_text().splitlines()[1::2]] if index == 0 else []
+            out.write_text('seq\ttaxID\tMAG_ID\n' + ''.join(f'{seq}\t562\tM0001\n' for seq in ids))
+            assembly.append((out, members))
+        ingest_pooled_annotators(assembly, annotation_dir, tmp_path / 'assembly.routed.ingested',
+                                 require_complete=False, logical_name='routed_assembly.assembly.out',
+                                 reports_dir=None if incremental else reports)
+        if not incremental:
+            combine_with_cpp(str(reports), str(annotation_dir), 1, truth_table=str(truth))
+        finalize_annotations(annotation_dir, truth_table=truth)
+        cat = pd.read_csv(annotation_dir / "combined_annotation_table.csv")
+        assert len(cat) == 4
+        assert set(cat["sample"]) == {"s1", "s2", "s3", "s4"}
+        assert cat["seq"].is_unique
+        assert set(cat["read_id"]) == {"r"}
+        assert set(cat["library_id"]) == {"short", "ont"}
+        assert set(cat["true"].astype(int)) == {562}
+        tax = next(column for column in cat if column.startswith("taxID_") and column.endswith("_A"))
+        tax_b = next(column for column in cat if column.startswith("taxID_") and column.endswith("_B"))
+        confidence = next(column for column in cat if "confidence" in column)
+        assert cat.set_index("sample").loc["s2", tax] == 0
+        assert (cat[tax_b] == 9606).all()
+        assert len([column for column in cat if column.startswith('taxID_')]) == 3
+        assert cat.set_index("sample").loc["s1", confidence] == 0.8
+        assert pd.isna(cat.set_index("sample").loc["s2", confidence])
+        assert sentinel.is_file()
 
 
 @pytest.fixture(scope="module")
@@ -109,6 +201,45 @@ def test_combine_merges_headered_features(tmp_path, combiner):
     assert int(by_seq.loc["readA|taxid:9606|", "feat_kmer2_1_AA"]) == 2
     assert int(by_seq.loc["readB|taxid:562|", "feat_kmer2_1_AT"]) == 3
     assert int(by_seq.loc["readB|taxid:562|", "taxID_kaiju_0"]) == 562
+
+
+@pytest.mark.parametrize('incremental', [False, True])
+def test_bound_confidence_survives_combine_and_restore(tmp_path, combiner, incremental):
+    from samovar.annotation_columns import confidence_columns
+
+    reports, ann = tmp_path / 'reports', tmp_path / 'ann'
+    reports.mkdir()
+    source = reports / 's1_demo.custom_demo.out'
+    _write_features(source,
+                    ['seq', 'taxID_species', 'taxID_genus', 'feat_gc',
+                     'taxID_species_confidence', 'taxID_genus_confidence', 'feat_gc_confidence'],
+                    [('a', '562', '561', '.4', '.9', '', '.8'),
+                     ('b', '0', '561', '.5', '', '.6', '')])
+    if incremental:
+        _ingest(source, ann, reports / 'demo.ingested')
+    else:
+        subprocess.check_call([str(combiner), '-i', str(reports), '-o', str(ann), '-s', '1', '--chunk-rows', '1'])
+    expected = {'taxID_demo_0_species_confidence': 'taxID_demo_0_species',
+                'taxID_demo_0_genus_confidence': 'taxID_demo_0_genus',
+                'feat_demo_0_gc_confidence': 'feat_demo_0_gc'}
+    for restore in (False, True):
+        data = pd.read_csv(ann / 's1.annotation.csv').set_index('seq')
+        assert confidence_columns(data.columns) == expected
+        assert data.loc['a', 'taxID_demo_0_species_confidence'] == .9
+        assert pd.isna(data.loc['b', 'taxID_demo_0_species_confidence'])
+        assert pd.isna(data.loc['a', 'taxID_demo_0_genus_confidence'])
+        assert data.loc['a', 'feat_demo_0_gc_confidence'] == .8
+        normalized = read_annotation_dir(ann)
+        assert len(confidence_columns(normalized.columns)) == 3
+        if not restore:
+            finalize_annotations(ann)
+            sidecar = ann / 's1.annotation.csv.tools'
+            if incremental:
+                assert sidecar.is_file()
+            sidecar.unlink(missing_ok=True)  # Batch mode already has no sidecar.
+            extra = reports / 's1_z.custom_z.out'
+            _write_custom(extra, [('a', '562'), ('b', '4932')])
+            _ingest(extra, ann, reports / 'z.ingested')
 
 
 def test_combine_assembly_mag_id_feature(tmp_path, combiner):
@@ -813,26 +944,32 @@ def test_append_one_sample_is_serialized(tmp_path, combiner):
     _same_table(ann / "s1.annotation.csv", batch / "s1.annotation.csv")
 
 
-def test_reprofile_passthrough_splits_combined_table(tmp_path):
-    from samovar.reprofiling import passthrough_reprofile_tables
+def test_combined_initial_without_a_model_is_not_copied(tmp_path):
+    from samovar.reprofilers import EmptyReprofileError, run_builtin_reprofiler
 
     src = tmp_path / "ann"
     src.mkdir()
-    pd.DataFrame(
+    original = pd.DataFrame(
         {
             "seq": ["a", "b"],
             "taxID_kaiju_0": [1, 2],
             "true": [1, 2],
             "sample": ["s1", "s2"],
         }
-    ).to_csv(src / "combined_annotation_table.csv", index=False)
+    )
+    original.to_csv(src / "combined_annotation_table.csv", index=False)
     dest = tmp_path / "out"
-    written = passthrough_reprofile_tables(str(src), str(dest))
-    assert written == 2
-    s1 = pd.read_csv(dest / "s1_reprofiled.csv")
-    assert "sample" not in s1.columns
-    assert list(s1["seq"]) == ["a"]
-    assert int(s1.loc[0, "taxid_SAMOVAR"]) == 1
+    with pytest.raises(EmptyReprofileError, match="taxid_SAMOVAR"):
+        run_builtin_reprofiler(
+            "random_forest",
+            pd.DataFrame(),
+            {},
+            None,
+            {"initial_dir": str(src), "output_dir": str(dest)},
+        )
+    assert pd.read_csv(src / "combined_annotation_table.csv").to_dict("list") == original.to_dict("list")
+    assert not dest.exists()
+    assert list(src.glob("*reprofiled*")) == []
 
 
 def test_empty_annotator_output_skips_and_finalize_still_writes(tmp_path):
@@ -879,6 +1016,7 @@ def test_parallel_samples_have_private_native_workspaces(tmp_path, combiner):
         assert len(frame) == 3000
         assert set(frame['taxID_kaiju_0']) == {562 + sample}
     assert not list(annotations.glob('.combine_*'))
+    assert not list(annotations.glob('.tmp/combine_*'))
 
 
 def test_parallel_append_same_sample_keeps_both_tools(tmp_path, combiner):
@@ -931,6 +1069,103 @@ def test_parallel_append_without_shared_tmp(tmp_path, combiner):
         frame = pd.read_csv(parent / f"s{sample}.annotation.csv")
         assert len(frame) == 200
         assert set(frame["taxID_kaiju_0"]) == {562 + sample}
+
+
+def test_remove_scratch_retries_a_busy_directory(monkeypatch):
+    import errno
+
+    from samovar.combine_tables import _remove_scratch
+
+    sleeps = []
+    monkeypatch.setattr(
+        "samovar.combine_tables.time.sleep", lambda seconds: sleeps.append(seconds)
+    )
+    calls = {"n": 0}
+
+    def busy_then_removed(path, ignore_errors=False, **kwargs):
+        calls["n"] += 1
+        if calls["n"] < 3 and not ignore_errors:
+            raise OSError(errno.EBUSY, "busy")
+
+    monkeypatch.setattr("samovar.combine_tables.shutil.rmtree", busy_then_removed)
+    _remove_scratch(Path("scratch"))
+    assert calls["n"] == 3
+    assert sleeps == [0.25, 0.25]
+
+    def missing(path, ignore_errors=False, **kwargs):
+        raise OSError(errno.ENOENT, "missing")
+
+    monkeypatch.setattr("samovar.combine_tables.shutil.rmtree", missing)
+    _remove_scratch(Path("already-gone"))
+
+    def denied(path, ignore_errors=False, **kwargs):
+        raise OSError(errno.EACCES, "denied")
+
+    monkeypatch.setattr("samovar.combine_tables.shutil.rmtree", denied)
+    with pytest.raises(OSError) as caught:
+        _remove_scratch(Path("denied"))
+    assert caught.value.errno == errno.EACCES
+
+    def stays_busy(path, ignore_errors=False, **kwargs):
+        if not ignore_errors:
+            raise OSError(errno.ENOTEMPTY, "busy")
+
+    monkeypatch.setattr("samovar.combine_tables.shutil.rmtree", stays_busy)
+    sleeps.clear()
+    _remove_scratch(Path("leftover"))
+    assert sleeps == [0.25, 0.25, 0.25, 0.25]
+
+
+def test_ingest_survives_a_busy_scratch_and_keeps_the_read_file_on_other_errors(
+    tmp_path, monkeypatch
+):
+    import errno
+
+    monkeypatch.setattr("samovar.combine_tables.time.sleep", lambda seconds: None)
+    ann = tmp_path / "ann"
+    out = tmp_path / "s_kaiju.kaiju.out"
+    sentinel = tmp_path / "s.ingested"
+    _write_kaiju(out, [("r1", 562)])
+
+    def stays_busy(path, ignore_errors=False, **kwargs):
+        if not ignore_errors:
+            raise OSError(errno.EBUSY, "busy")
+
+    monkeypatch.setattr("samovar.combine_tables.shutil.rmtree", stays_busy)
+    csv = ingest_annotator(out, ann, sentinel)
+    assert sentinel.read_text(encoding="utf-8") == "ok\n"
+    assert not out.exists()
+    frame = pd.read_csv(csv)
+    assert frame["seq"].tolist() == ["r1"]
+    assert int(frame.loc[0, "taxID_kaiju_0"]) == 562
+
+    again = tmp_path / "s_kraken2.kraken2.out"
+    again_sentinel = tmp_path / "s2.ingested"
+    _write_kraken2(again, [("r1", 9606, 40)])
+
+    def denied(path, ignore_errors=False, **kwargs):
+        raise OSError(errno.EACCES, "denied")
+
+    monkeypatch.setattr("samovar.combine_tables.shutil.rmtree", denied)
+    with pytest.raises(OSError) as caught:
+        ingest_annotator(again, ann, again_sentinel)
+    assert caught.value.errno == errno.EACCES
+    assert again.is_file()
+    assert not again_sentinel.exists()
+    kept = pd.read_csv(ann / "s.annotation.csv")
+    assert kept["seq"].tolist() == ["r1"]
+    kraken_cols = [name for name in kept.columns if name.startswith("taxID_kraken2_")]
+    assert len(kraken_cols) == 1
+    assert int(kept.loc[0, kraken_cols[0]]) == 9606
+
+    monkeypatch.undo()
+    ingest_annotator(again, ann, again_sentinel)
+    recovered = pd.read_csv(ann / "s.annotation.csv")
+    assert recovered["seq"].tolist() == ["r1"]
+    assert int(recovered.loc[0, "taxID_kaiju_0"]) == 562
+    recovered_kraken = [name for name in recovered.columns if name.startswith("taxID_kraken2_")]
+    assert recovered_kraken == kraken_cols
+    assert int(recovered.loc[0, recovered_kraken[0]]) == 9606
 
 
 def test_missing_annotator_output_includes_rule_log(tmp_path):

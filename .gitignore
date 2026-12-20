@@ -12,6 +12,7 @@ tests_outs*/
 /samovar/*
 /samovar2/
 debug/
+methods.md
 
 .vscode/
 .Rproj.user/
@@ -33,6 +34,9 @@ build/lib/
 build/bdist.*/
 build/temp.*/
 build/scripts-*/
+/bin/samovar_combine_annotations
+/bin/samovar_kmer
+/bin/samovar_spearman
 project/
 # Install / tool sidecars (not home — live next to the repo when needed)
 .cache/
@@ -100,3 +104,7 @@ contex.ignore
 !.cursor/rules/agents.mdc
 .cursor/rules/agents.mdc
 build/.config_path.lock
+TASK_ALIGNMENT.md
+IMPLEMENTATION_PLAN.md
+CHANGELOG.md
+DESIGN_GATES.md

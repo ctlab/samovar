@@ -156,6 +156,20 @@ ANNOTATOR_PRIORITY = {
 DEFAULT_ANNOTATOR_PRIORITY = 10
 
 
+def seed_from_argv(argv: Sequence[str], default=None):
+    """Resolve the last explicit contract --seed, including zero, over config."""
+    seed = default
+    tokens = list(argv)
+    for index, token in enumerate(tokens):
+        if token == "--seed":
+            if index + 1 == len(tokens):
+                raise ValueError("--seed needs an integer value")
+            seed = int(tokens[index + 1])
+        elif token.startswith("--seed="):
+            seed = int(token.split("=", 1)[1])
+    return seed
+
+
 def _tool_key(tool: str) -> str:
     return str(tool or "").strip().lower().replace("-", "_")
 
@@ -306,6 +320,8 @@ def flags_translate_for(name: str, record: Optional[Mapping[str, Any]] = None) -
 
 
 def lazy_install_for(name: str, version: str = "") -> str:
+    if str(version or "").strip() == "unknown":
+        version = ""
     bare = bare_tool_name(name)
     cmd = DEFAULT_LAZY_INSTALL.get(bare, "")
     if cmd and version and "conda install" in cmd and "=" not in cmd.split()[-1]:
@@ -390,6 +406,8 @@ def parse_tool_record(value: Any, name: str = "") -> Dict[str, Any]:
         cites = parse_citation_refs(value.get("citation") or value.get("citations"))
     if cites:
         rec["citation"] = cites
+    if isinstance(value, dict) and isinstance(value.get("hybrid"), dict):
+        rec["hybrid"] = value.get("hybrid")
     return rec
 
 

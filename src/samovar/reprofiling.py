@@ -20,6 +20,7 @@ from typing import Any, Optional
 from collections import Counter
 
 from samovar.memory import parallel_jobs, predict_threads, proba_chunk_rows, read_csv_memmap
+from samovar.annotation_columns import IDENTITY_COLUMNS, is_tax_column
 
 def _tool_name_from_column(col: str) -> Optional[str]:
     """Extract annotator name from taxid/taxID column labels, never from feat_."""
@@ -133,6 +134,16 @@ def standardize_taxid_columns(df, legacy_names=None):
         for new_name, cols in _tax_output_groups(tool, items, legacy_names).items():
             numeric = df[cols].apply(pd.to_numeric, errors="coerce")
             coalesced = numeric.bfill(axis=1).iloc[:, 0]
+            confidence_cols = [col + '_confidence' for col in cols]
+            if any(col in df for col in confidence_cols):
+                confidence = df.reindex(columns=confidence_cols).copy()
+                confidence.columns = cols
+                # Keep the confidence of the same output used for the vote;
+                # a missing confidence must not be borrowed from another output.
+                selected = numeric.notna() & numeric.notna().cumsum(axis=1).eq(1)
+                values = confidence.where(selected).sum(axis=1, min_count=1)
+                df.drop(columns=confidence_cols, errors='ignore', inplace=True)
+                df[new_name + '_confidence'] = values
             drop_cols = [c for c in cols if c != new_name]
             if drop_cols:
                 df = df.drop(columns=drop_cols)
@@ -179,16 +190,15 @@ def preprocess_data(df, drop_missing_true: bool = True, *, preprocessing=None):
     # unless this model was trained on the old single ``taxid_<tool>`` column.
     df = standardize_taxid_columns(df, legacy_names=legacy)
     
-    # Remove seq column as it's not needed for prediction
-    if 'seq' in df.columns:
-        df.drop('seq', axis=1, inplace=True)
-    
-    # Remove sample column if present
-    if 'sample' in df.columns:
-        df.drop('sample', axis=1, inplace=True)
+    if schema is not None and IDENTITY_COLUMNS.intersection(schema.get('features', {})):
+        raise IncompatiblePreprocessingError(
+            "Saved model was trained on read/library identity columns; "
+            "retrain the reprofiler from regenerated annotations."
+        )
+    df.drop(columns=list(IDENTITY_COLUMNS), errors='ignore', inplace=True)
     
     # Convert taxID columns to categorical and handle NA values
-    taxid_cols = [col for col in df.columns if col.startswith('taxid_')]
+    taxid_cols = [col for col in df.columns if is_tax_column(col)]
     for col in taxid_cols:
         digits = df[col].astype("string").str.extract(r"(\d+)", expand=False)
         df[col] = pd.to_numeric(digits, errors="coerce").fillna(0).astype(int)
@@ -207,8 +217,17 @@ def preprocess_data(df, drop_missing_true: bool = True, *, preprocessing=None):
         for col in df.columns:
             if col == "true":
                 continue
+            if col.lower().endswith('_confidence'):
+                features[col] = None
+                continue
             numeric = pd.to_numeric(df[col], errors="coerce")
             categorical = col == "read_type" or col == "MAG_ID" or col.endswith("_MAG_ID")
+            if col.startswith("feat_") and col.endswith("_kmer_cluster"):
+                values = set(pd.to_numeric(df[col], errors="coerce").dropna().astype(int))
+                levels = df.attrs.get("samovar_cluster_levels", {}).get(col, [])
+                values.update(int(value) for value in levels)
+                features[col] = {"__kmer_cluster__": sorted(v for v in values if v >= 0)}
+                continue
             if not categorical and (
                 numeric.notna().all()
                 or numeric.notna().sum() >= max(1, int(0.9 * len(df)))
@@ -220,15 +239,34 @@ def preprocess_data(df, drop_missing_true: bool = True, *, preprocessing=None):
         schema = {"version": 1, "features": features}
     if schema.get("version") != 1:
         raise IncompatiblePreprocessingError("Unsupported model preprocessing version; retrain the reprofiler")
+    output_features = []
     for col, categories in schema["features"].items():
+        if isinstance(categories, dict) and "__kmer_cluster__" in categories:
+            expanded = [f"{col}__cluster_{v}" for v in categories["__kmer_cluster__"]]
+            if encoded is None:
+                values = pd.to_numeric(df[col], errors="coerce") if col in df else pd.Series(float("nan"), index=df.index)
+                for value, name in zip(categories["__kmer_cluster__"], expanded):
+                    df[name] = values.eq(value).astype(int)
+            else:
+                for name in expanded:
+                    if name not in df:
+                        df[name] = 0
+            output_features.extend(expanded)
+            continue
+        output_features.append(col)
         if col not in df.columns:
-            df[col] = 0 if categories is None else -1
+            df[col] = 0 if categories is None and not col.lower().endswith('_confidence') else -1
         elif encoded is None:
             if categories is None:
-                df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+                numeric = pd.to_numeric(df[col], errors="coerce")
+                if col.lower().endswith('_confidence'):
+                    numeric = numeric.replace([np.inf, -np.inf], np.nan)
+                    df[col] = numeric.fillna(-1)
+                else:
+                    df[col] = numeric.fillna(0)
             else:
                 df[col] = _category_values(df[col], col).map(categories).fillna(-1).astype(int)
-    df = df[[*schema["features"], *(["true"] if "true" in df.columns else [])]]
+    df = df[[*output_features, *(["true"] if "true" in df.columns else [])]]
     df.attrs["samovar_preprocessing"] = schema
     
     # Convert true to numeric and handle NaN values
@@ -245,6 +283,16 @@ def preprocess_for_model(df, model, *, drop_missing_true=True):
     """Transform with saved dictionaries; legacy taxid/length models remain usable."""
     schema = getattr(model, "samovar_preprocessing_", None)
     names = getattr(model, "feature_names_in_", None)
+    if schema is not None:
+        import re
+        expected = [name for name in schema.get("features", {})
+                    if re.match(r"^feat_(?:kmer2|kmer_encoder)_.*_[ACGT]{1,8}$", name)]
+        present = set(df.columns)
+        if any(name not in present for name in expected):
+            raise IncompatiblePreprocessingError(
+                "The k-mer feature columns differ from the saved model; use the strand mode "
+                "and k-mer settings used during training, or retrain the reprofiler."
+            )
     if schema is None:
         df = standardize_taxid_columns(df.copy())
         if names is not None:
@@ -546,13 +594,18 @@ def fit_logistic(X, y, *, n_jobs=1, gpu=False, **kwargs) -> Any:
     return model
 
 
-def _choose_abstention(model, y_train):
-    """Save the fixed rfc2 refusal rule and the training class counts."""
+def _choose_abstention(model, y_train, *, min_class_count=None, min_confidence=None):
+    """Save the rfc2 refusal rule and the training class counts."""
     counts = {int(label): int(n) for label, n in y_train.value_counts().items()}
     model.samovar_abstain_ = True
     model.samovar_class_counts_ = counts
-    model.samovar_min_class_count_ = RFC2_MIN_CLASS_COUNT
-    model.samovar_min_confidence_ = RFC2_MIN_CONFIDENCE
+    model.samovar_n_estimators_ = int(getattr(model, "n_estimators", 0) or 0)
+    model.samovar_min_class_count_ = (
+        RFC2_MIN_CLASS_COUNT if min_class_count is None else int(min_class_count)
+    )
+    model.samovar_min_confidence_ = (
+        RFC2_MIN_CONFIDENCE if min_confidence is None else float(min_confidence)
+    )
 
 
 def _apply_abstention(model, label, confidence):
@@ -575,7 +628,18 @@ def _apply_abstention(model, label, confidence):
     return key, ""
 
 
-def train_models(df, test_size=0.2, random_state=42, methods=None, n_jobs=1, gpu=False, abstain=False, n_estimators=None):
+def train_models(
+    df,
+    test_size=0.2,
+    random_state=42,
+    methods=None,
+    n_jobs=1,
+    gpu=False,
+    abstain=False,
+    n_estimators=None,
+    min_class_count=None,
+    min_confidence=None,
+):
     """
     Train RandomForest and/or AdaBoost models for taxID prediction.
 
@@ -696,7 +760,12 @@ def train_models(df, test_size=0.2, random_state=42, methods=None, n_jobs=1, gpu
         model.fit(X_train, y_train)
         model.samovar_preprocessing_ = df_processed.attrs["samovar_preprocessing"]
         if abstain and name == "RandomForest":
-            _choose_abstention(model, y_train)
+            _choose_abstention(
+                model,
+                y_train,
+                min_class_count=min_class_count,
+                min_confidence=min_confidence,
+            )
         score = model.score(X_test, y_test)
         metrics[name] = score
         
@@ -913,76 +982,3 @@ def save_model(model, path):
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     joblib.dump(model, path)
-
-
-def passthrough_reprofile_tables(
-    reprofiling_dir: str,
-    output_dir: str,
-    features_df=None,
-) -> int:
-    """Write ``*_reprofiled.csv`` without a model so viz_reprofiled can run.
-
-    ``taxid_SAMOVAR`` copies ``true`` when present, otherwise 0.
-    """
-    os.makedirs(output_dir, exist_ok=True)
-    written = 0
-    names = sorted(os.listdir(reprofiling_dir))
-    per_sample = [
-        name
-        for name in names
-        if name.endswith(".csv") and not name.startswith("combined_annotation_table")
-    ]
-    if not per_sample:
-        for name in names:
-            if name.startswith("combined_annotation_table") and name.endswith(".csv"):
-                written += _passthrough_combined(
-                    os.path.join(reprofiling_dir, name), output_dir, features_df
-                )
-        return written
-    for filename in per_sample:
-        sample_file = os.path.join(reprofiling_dir, filename)
-        df = pd.read_csv(sample_file)
-        _write_passthrough_frame(df, output_dir, os.path.basename(sample_file).split(".")[0], features_df)
-        written += 1
-    return written
-
-
-def _write_passthrough_frame(df, output_dir, stem, features_df):
-    df = merge_read_features(df, features_df)
-    if "sample" in df.columns:
-        df = df.drop(columns=["sample"])
-    if "taxid_SAMOVAR" not in df.columns:
-        if "true" in df.columns:
-            df["taxid_SAMOVAR"] = df["true"]
-        else:
-            df["taxid_SAMOVAR"] = 0
-        df["taxid_SAMOVAR_confidence"] = 0
-    output_file = os.path.join(output_dir, f"{stem}_reprofiled.csv")
-    df.to_csv(output_file, index=False)
-
-
-def _passthrough_combined(path, output_dir, features_df) -> int:
-    seen = set()
-    n = 0
-    for chunk in pd.read_csv(path, chunksize=20_000):
-        if "sample" not in chunk.columns:
-            groups = [(os.path.basename(path).split(".")[0], chunk)]
-        else:
-            groups = list(chunk.groupby("sample", sort=False))
-        for sample, group in groups:
-            key = str(sample)
-            stem = key[:-11] if key.endswith("_reprofiled") else key
-            out = os.path.join(output_dir, f"{stem}_reprofiled.csv")
-            frame = merge_read_features(group.drop(columns=["sample"], errors="ignore"), features_df)
-            if "taxid_SAMOVAR" not in frame.columns:
-                if "true" in frame.columns:
-                    frame["taxid_SAMOVAR"] = frame["true"]
-                else:
-                    frame["taxid_SAMOVAR"] = 0
-                frame["taxid_SAMOVAR_confidence"] = 0
-            first = key not in seen
-            frame.to_csv(out, index=False, mode="w" if first else "a", header=first)
-            seen.add(key)
-            if first:
-                n += 1
-    return n

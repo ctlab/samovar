@@ -17,8 +17,11 @@ samovar tools import -n linear_classifier \
   --type ml \
   --flags "--max-iter 500"
 
-toy_db="$(samovar_toy_database_dir)"
-samovar_ensure_toy_annotators "$toy_db"
+for tool in kraken2 kaiju; do
+  samovar build --type "$tool" --config_path "$SAMOVAR/examples/toy/database.yaml" \
+    --db_path "$SAMOVAR/examples_outdir/toy/.database/${tool}_db" \
+    --index toy --if-missing --example-omit --threads "${SAMOVAR_CORES:-2}"
+done
 
 export SAMOVAR_ALLOW_TEST_GENOMES=1
 export SAMOVAR_REUSE_GENOMES=1

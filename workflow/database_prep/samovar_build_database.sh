@@ -16,6 +16,7 @@ show_usage() {
     echo "  --config_path PATH Path to config YAML file"
     echo "  --db_path PATH    Path to store the database"
     echo "  --index NAME      Record this database in the install config"
+    echo "  --if-missing      Reuse a usable --index from the install catalog before building"
     echo "  --flags FLAGS     Extra CLI flags stored with --index"
     echo "  --threads N       Workers (kaiju-mkbwt -n, kraken2-build --threads, centrifuge-build -p). Same as prepare --cores"
     echo "  --minimizer-len N Kraken/KrakenUniq override (default: 12–15 based on library size)"
@@ -35,6 +36,7 @@ index_name=""
 db_flags=""
 threads="1"
 minimizer_args=()
+if_missing=0
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -57,6 +59,10 @@ while [[ $# -gt 0 ]]; do
         --index)
             index_name="$2"
             shift 2
+            ;;
+        --if-missing)
+            if_missing=1
+            shift
             ;;
         --flags)
             db_flags="$2"
@@ -100,6 +106,18 @@ fi
 if ! [[ "$threads" =~ ^[0-9]+$ ]] || [ "$threads" -lt 1 ]; then
     echo "Error: --threads must be a positive integer (got ${threads})"
     exit 1
+fi
+
+if [[ "$if_missing" == 1 ]]; then
+    if [[ -z "$index_name" ]]; then
+        echo "Error: --if-missing requires --index" >&2
+        exit 1
+    fi
+    catalog_type="$type"
+    if [[ "$type" == kraken ]]; then catalog_type=krakenunique; fi
+    if "$PYTHON_PATH" -m samovar.tools_import --ensure --type database --tool "$catalog_type" --name "$index_name" --no-download; then
+        exit 0
+    fi
 fi
 
 if [ "$type" != "sylph" ] && [ "$type" != "bracken" ] && [ "$type" != "kmcp" ]; then

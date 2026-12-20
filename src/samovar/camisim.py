@@ -20,6 +20,8 @@ mode works without Nextflow.
 from __future__ import annotations
 
 import argparse
+import functools
+import hashlib
 import json
 import logging
 import os
@@ -146,7 +148,8 @@ def tag_read_id(header_or_id: str, read_type: str, taxid: str = "") -> str:
         if not str(taxid).isdigit() or int(taxid) <= 0:
             raise ValueError(f"Expected a positive numeric taxid, got {taxid!r}")
         if re.search(r"taxid:[^|\s]*", rid, re.IGNORECASE):
-            rid = re.sub(r"taxid:[^|\s]*", f"taxid:{taxid}", rid, flags=re.IGNORECASE)
+            # ISS appends a unique read index directly after the numeric taxid.
+            rid = re.sub(r"taxid:(?:[0-9]+|[^|\s]*)", f"taxid:{taxid}", rid, flags=re.IGNORECASE)
         else:
             rid = f"{rid}|taxid:{taxid}"
     token = str(read_type or "").strip().lower()
@@ -1011,7 +1014,7 @@ params {{
   gsa = {str(bool(cfg.get('gsa'))).lower()}
   pooled_gsa = {str(bool(cfg.get('pooled_gsa'))).lower()}
   anonymization = {str(bool(cfg.get('anonymization'))).lower()}
-  seed = {int(cfg.get('seed') or 42)}
+  seed = {int(42 if cfg.get('seed') is None else cfg['seed'])}
   biom_profile = ""
   genome_locations_file = "{Path(cfg['genome_locations_file']).as_posix()}"
   metadata_file = "{Path(cfg['metadata_file']).as_posix()}"
@@ -1096,7 +1099,7 @@ def write_legacy_ini(
     cam_type = types[0] if types else "art"
     taxdump = str(cfg.get("ncbi_taxdump_file") or camisim_taxdump(cfg.get("camisim_root")) or "")
     ini = f"""[Main]
-seed={int(cfg.get('seed') or 42)}
+seed={int(42 if cfg.get('seed') is None else cfg['seed'])}
 phase=0
 max_processors={int(cfg.get('cores') or 1)}
 dataset_id=samovar
@@ -1167,6 +1170,7 @@ mkdir -p "$out_dir"
 
 # CAMISIM community / reads (table mode continues with ISS)
 "$PYTHON_PATH" -m samovar.camisim --config "{yaml_path}"
+"$PYTHON_PATH" -c "import sys; from samovar.config import write_generated_reads_manifest; write_generated_reads_manifest(sys.argv[1], type('A', (), {{'generation': {str(cfg.get('generation') or 'default')!r}, 'reads_generator': {str(cfg.get('reads_generator') or cfg.get('mode') or 'camisim')!r}, 'seed': {cfg.get('seed', 42)!r}, 'model': {str(cfg.get('iss_model') or 'hiseq')!r}}})())" "$out_dir"
 """,
         encoding="utf-8",
     )
@@ -1197,6 +1201,7 @@ def setup_camisim_generate(args: argparse.Namespace) -> Dict[str, str]:
     )
     # CLI/defaults win for scalars; nested dicts from --camisim-config overlay.
     merged = _deep_overlay(base, cfg if isinstance(cfg, dict) else {})
+    merged["seed"] = base["seed"]
     locked = getattr(args, "genomes", None)
     if locked:
         from samovar.iss_config import parse_genome_tokens, select_generate_genome_paths
@@ -1219,6 +1224,7 @@ def setup_camisim_generate(args: argparse.Namespace) -> Dict[str, str]:
             cam_type: float(args.size_gbp)
             for cam_type in (merged.get("camisim_types") or [])
         }
+    merged["generation"] = str(getattr(args, "generation", None) or "").strip() or "default"
     paths = write_camisim_configs(merged, args.output_dir)
     pipeline = write_generate_pipeline(args.output_dir, merged)
     return {"config": paths["yaml"], "pipeline": pipeline, **paths}
@@ -1258,7 +1264,7 @@ def run_from_config(config_path: str) -> Dict[str, Any]:
         samples = design_communities(
             [r["genome_ID"] for r in design_rows],
             int(cfg.get("n_samples") or 1),
-            seed=int(cfg.get("seed") or 42),
+            seed=int(42 if cfg.get("seed") is None else cfg["seed"]),
             mode=str((cfg.get("distribution") or {}).get("mode") or "differential"),
             log_mu=float((cfg.get("distribution") or {}).get("log_mu", 1)),
             log_sigma=float((cfg.get("distribution") or {}).get("log_sigma", 2)),
@@ -1270,7 +1276,7 @@ def run_from_config(config_path: str) -> Dict[str, Any]:
             samples,
             rows,
             cfg.get("host_fraction", "RANDOM"),
-            seed=int(cfg.get("seed") or 42),
+            seed=int(42 if cfg.get("seed") is None else cfg["seed"]),
         )
     if mode == "wgsim":
         wgsim_cfg = cfg.get("wgsim") or {}
@@ -1599,11 +1605,11 @@ def _iter_fastq_files(directory: Path) -> List[Path]:
 
 
 _POOLED_PAIRED = re.compile(
-    r"^sample_(\d+)_0([12])\.(?:fq|fastq)(?:\.gz|\.bz2|\.xz)?$",
+    r"^sample_(\d+)(?:_[A-Za-z][A-Za-z0-9]*)?_0([12])\.(?:fq|fastq)(?:\.gz|\.bz2|\.xz)?$",
     re.IGNORECASE,
 )
 _POOLED_SINGLE = re.compile(
-    r"^sample_(\d+)\.(?:fq|fastq)(?:\.gz|\.bz2|\.xz)?$",
+    r"^sample_(\d+)(?:_[A-Za-z][A-Za-z0-9]*)?\.(?:fq|fastq)(?:\.gz|\.bz2|\.xz)?$",
     re.IGNORECASE,
 )
 _ANON = re.compile(r"anonymous_reads", re.IGNORECASE)
@@ -1657,6 +1663,8 @@ def _mate_kind(path: Path, rows: Optional[Sequence[Dict[str, str]]] = None) -> s
     pooled = _POOLED_PAIRED.match(name)
     if pooled:
         return "R2" if pooled.group(2) == "2" else "R1"
+    if _POOLED_SINGLE.match(name):
+        return "R1"  # sample_2.fq is sample index 2, not the second mate.
     lower = name.lower()
     if re.search(r"(?:_r2|r2|_02)(?:\.(?:fq|fastq))", lower):
         return "R2"
@@ -1688,11 +1696,31 @@ def _taxid_for_filename(path: Path, rows: Sequence[Dict[str, str]]) -> str:
     return tax if tax and tax.isdigit() else ""
 
 
+@functools.lru_cache(maxsize=8)
+def _nanosim_reference_taxids(genomes: Tuple[Tuple[str, str], ...]) -> Dict[str, str]:
+    """Recover CAMISIM's collision-free NanoSim names from staged FASTA IDs."""
+    taxids: Dict[str, str] = {}
+    for path, taxid in genomes:
+        with open_text(path) as handle:
+            for line in handle:
+                if line.startswith(">"):
+                    seq_id = line[1:].split()[0]
+                    name = "NS" + hashlib.blake2b(seq_id.encode("utf-8"), digest_size=8).hexdigest()
+                    if name in taxids and taxids[name] != taxid:
+                        raise ValueError(f"Ambiguous NanoSim reference: {name}")
+                    taxids[name] = taxid
+    return taxids
+
+
 def _taxid_for_read_id(header_or_id: str, rows: Sequence[Dict[str, str]]) -> str:
     """CAMISIM pooled FASTQs omit genome_ID in the filename; wgsim IDs start with it."""
     raw = str(header_or_id or "")
     body = raw[1:] if raw.startswith("@") else raw
     rid = body.split(None, 1)[0] if body else ""
+    safe = re.match(r"NS[0-9a-f]{16}(?=_|$)", rid)
+    if safe:
+        genomes = tuple((str(row["path"]), str(row["NCBI_ID"])) for row in rows)
+        return _nanosim_reference_taxids(genomes).get(safe.group(0), "")
     for row in sorted(rows, key=lambda r: len(_camisim_sequence_prefix(r["genome_ID"])), reverse=True):
         gid = str(row["genome_ID"])
         normalized = _camisim_sequence_prefix(gid)
@@ -1846,13 +1874,27 @@ def _merge_hybrid_reads(
         if has_single_end:
             r1_parts = []
             for paths in by_type.values():
+                paired = all(path.is_file() and path.stat().st_size > 0 for path in paths.values())
                 for mate in ("R1", "R2"):
                     path = paths[mate]
                     if path.is_file() and path.stat().st_size > 0:
-                        r1_parts.append(path)
+                        r1_parts.append((path, paired))
             r1_dest = find_fastq_mate(out_dir, f"{i}_full") or out_dir / f"{i}_full_R1.fastq"
             r2_dest = out_dir / f"{i}_full_R2.fastq"
-            concat_fastq_files(r1_parts, r1_dest)
+            def flattened_records():
+                for path, paired in r1_parts:
+                    for header, seq, plus, qual in iter_fastq_records(path):
+                        if paired:
+                            # These ends are now SE records. Keep them distinct
+                            # when downstream fragment normalization strips /1/2.
+                            header = re.sub(r"^(@[^|\s]+)([^\s]*?)/([12])(?=\s|$)",
+                                            r"\1__mate\3\2", header)
+                        yield header
+                        yield seq
+                        yield plus
+                        yield qual
+
+            write_text_lines(r1_dest, flattened_records())
             if r2_dest.exists():
                 r2_dest.unlink()
             outputs.append(str(r1_dest))
@@ -1908,7 +1950,7 @@ def _iss_from_distributions(
     out_dir.mkdir(parents=True, exist_ok=True)
     total_reads = int(cfg.get("total_reads") or 2000)
     host_fraction = cfg.get("host_fraction", "RANDOM")
-    seed = int(cfg.get("seed") or 42)
+    seed = int(42 if cfg.get("seed") is None else cfg["seed"])
     model = str(cfg.get("iss_model") or "hiseq")
     cpus = int(cfg.get("cores") or 1)
     extra = extra_flags_argv(cfg.get("extra_flags") or cfg.get("reads_generator_flags"))

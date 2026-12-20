@@ -88,6 +88,28 @@ def test_cli_help_lists_prepare_build_exec():
     assert f"SAMOVAR {get_version()}" in out
 
 
+@pytest.mark.parametrize("kind, catalog, files", [
+    ("kraken2", "kraken2", ("hash.k2d", "taxo.k2d", "opts.k2d")),
+    ("kraken", "krakenunique", ("database.kdb",)),
+])
+def test_cli_build_if_missing_reuses_catalog_without_running_builder(tmp_path, kind, catalog, files):
+    from samovar.paths import update_config
+
+    db = tmp_path / "ready database"
+    db.mkdir()
+    for name in files:
+        (db / name).write_text("index")
+    update_config({"databases": {catalog: {"ready": {"path": str(db)}}}}, also_repo_build=False)
+    result = subprocess.run([
+        "bash", str(REPO / "bin/samovar"), "build", "--type", kind,
+        "--config_path", str(tmp_path / "not-needed.yaml"), "--db_path", str(tmp_path / "unused"),
+        "--index", "ready", "--if-missing",
+    ], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert str(db) in result.stdout
+    assert not (tmp_path / "unused").exists()
+
+
 @pytest.mark.parametrize("flag", ["-h", "--help", "help"])
 def test_cli_help_flags_print_version(flag):
     result = subprocess.run(

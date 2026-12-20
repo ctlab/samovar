@@ -6,6 +6,7 @@ Default run uses the built-in baseline for each group. Pass ``--tool PATH --tool
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 
@@ -80,6 +81,38 @@ def _annotator_db(request) -> Path | None:
     return Path(text).expanduser()
 
 
+def test_python_plugin_loader_supports_dataclasses(tmp_path):
+    from samovar.tool_contracts import load_python_module
+    plugin = tmp_path / "plugin.py"
+    plugin.write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "@dataclass\n"
+        "class Result:\n"
+        "    value: int\n"
+        "def run(): return Result(7)\n"
+    )
+    module = load_python_module(plugin, "dataclass_probe")
+    result = module.run()
+    assert result.value == 7
+    assert type(result).__module__ in __import__("sys").modules
+
+    from samovar.reprofilers import _try_python_callable as load_reprofiler
+    from samovar.table_regenerators import _try_python_callable as load_regenerator
+    plugin.write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "@dataclass\n"
+        "class Result:\n"
+        "    value: int\n"
+        "def reprofile(*args): return Result(7)\n"
+        "def regenerate(*args): return {\"value\": Result(7)}\n"
+    )
+    repro = load_reprofiler(plugin, "dataclass_probe")
+    regen = load_regenerator(plugin, "dataclass_probe")
+    assert repro() .value == 7
+    assert regen()["value"].value == 7
+
 def test_annotator_contract(request, tmp_path, tiny_fastq):
     _skip_if_other_type(request, "annotator")
     path = _tool_path(request, "annotator")
@@ -88,21 +121,26 @@ def test_annotator_contract(request, tmp_path, tiny_fastq):
     out = tmp_path / "clf.out"
     if path.suffix.lower() == ".py":
         module = load_python_module(path, "contract_annotator")
-        if hasattr(module, "main"):
-            rc = module.main(["-i", str(r1), "-I", str(r2), "-d", str(tmp_path), "-o", str(out), "-t", "1"])
-            assert rc in (None, 0)
+        if path.name == "kmer_cluster.py":
+            model = tmp_path / "cluster.joblib"
+            module.train([(str(r1), str(r2))], model, k=2, max_clusters=2)
+            db_argument = model
         else:
-            out.write_text("r0\t562\n")
+            db_argument = tmp_path
+        main = getattr(module, "main", None)
+        assert callable(main), f"{path} must define main(argv) for the annotator CLI contract"
+        rc = main(["-i", str(r1), "-I", str(r2), "-d", str(db_argument), "-o", str(out), "-t", "1"])
+        assert rc in (None, 0)
         parse = getattr(module, "parse_output", None)
         if callable(parse):
             frame = parse(str(out))
         else:
-            frame = pd.read_table(out, header=None)
-            frame.columns = ["seq", "taxID"]
+            from samovar.parse_annotators import read_custom_raw
+            frame = read_custom_raw(str(out))
     else:
-        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        if not os.access(path, os.X_OK):
+            pytest.fail(f"{path} must be executable; SAMOVAR will not change user file permissions")
         import subprocess
-
         db = _annotator_db(request)
         if db is None:
             pytest.skip("contract needs a DB (pass --db-path or SAMOVAR_CONTRACT_DB)")
@@ -111,25 +149,17 @@ def test_annotator_contract(request, tmp_path, tiny_fastq):
             native = KMCPAnnotator(dict(run_name="clf", type="kmcp", cmd=str(path), db_path=str(db), threads=1), {})
             subprocess.run(["bash", "-e", "-c", native.get_snakemake_shell_cmd(str(r1), str(r2), [str(out)])], check=True)
         else:
-            subprocess.check_call(
-                [str(path), "-i", str(r1), "-I", str(r2), "-d", str(db), "-o", str(out), "-t", "1"]
-            )
+            subprocess.check_call([str(path), "-i", str(r1), "-I", str(r2), "-d", str(db), "-o", str(out), "-t", "1"])
         from samovar.annotators_wrapper import CustomAnnotator
-
-        inst = CustomAnnotator(
-            {"run_name": "clf", "type": "clf", "cmd": str(path), "db_path": str(db), "threads": 1},
-            {},
-            "clf",
-        )
+        inst = CustomAnnotator({"run_name": "clf", "type": "clf", "cmd": str(path), "db_path": str(db), "threads": 1}, {}, "clf")
         frame = inst.parse_output(str(out))
     assert "seq" in frame.columns
+    from samovar.annotation_columns import confidence_columns
+    confidence_columns(frame.columns)
     cols_l = {c.lower() for c in frame.columns}
     has_tax = "taxid" in cols_l or any(str(c).lower().startswith("taxid") for c in frame.columns)
-    has_feat = any(
-        str(c).lower().startswith("feat") or str(c) not in {"seq", "taxID", "taxid"}
-        for c in frame.columns
-        if str(c).lower() not in {"seq", "taxid"}
-    )
+    has_feat = any(str(c).lower().startswith("feat") or str(c) not in {"seq", "taxID", "taxid"}
+                   for c in frame.columns if str(c).lower() not in {"seq", "taxid"})
     assert has_tax or has_feat, f"annotator/feature contract needs taxID and/or features: {list(frame.columns)}"
     assert not frame.empty
 
@@ -160,7 +190,7 @@ def test_profiler_contract(request, tmp_path, tiny_fastq):
     assert Path(str(out) + ".profile.json").is_file()
     table, meta = load_profile(out)
     assert "seq" not in table and n_sample_columns(table)
-    assert meta["kind"] == "abundance"
+    assert meta["kind"] in {"abundance", "presence"}
     from samovar.parse_annotators import Annotation
     from samovar.profiles import report_profiles, read_profiles
     report = tmp_path / "report_profiles"
@@ -490,7 +520,8 @@ def test_qc_contract(request, tmp_path, tiny_fastq):
     else:
         from samovar.qc import apply_qc_executable, qc_native_kind
 
-        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        if not os.access(path, os.X_OK):
+            pytest.fail(f"{path} must be executable; SAMOVAR will not change user file permissions")
         kind = qc_native_kind(path, path.name)
         if kind == "cutadapt":
             extra = ["-m", "1"]
@@ -526,7 +557,8 @@ def _run_py_main(path: Path, argv: list) -> None:
         rc = module.main(argv)
         assert rc in (None, 0)
         return
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    if not os.access(path, os.X_OK):
+        pytest.fail(f"{path} must be executable; SAMOVAR will not change user file permissions")
     import subprocess
 
     subprocess.check_call([str(path), *argv])
@@ -541,6 +573,32 @@ def test_assembler_contract(request, tmp_path, tiny_fastq):
     assert dest.is_file()
     text = dest.read_text()
     assert text == "" or text.lstrip().startswith(">")
+
+
+def test_native_hybrid_dictionary_rejects_mixed_flye_and_two_shorts():
+    from samovar.tool_contracts import (
+        filter_hybrid_rows,
+        parse_hybrid_dictionary,
+        validate_native_hybrid,
+    )
+
+    rows = [
+        {"hybrid": ""},
+        {"hybrid": "NA"},
+        {"hybrid": "illumina"},
+    ]
+    assert filter_hybrid_rows(rows) == [{"hybrid": "illumina"}]
+    assert validate_native_hybrid("flye", [])["native"] is False
+    assert validate_native_hybrid("flye", ["ont"])["slots"] == {"ont": "long:ont"}
+    assert validate_native_hybrid("spades", ["1", "ont"])["slots"]["1"] == "short:pe"
+    with pytest.raises(ValueError, match="one long-read type"):
+        validate_native_hybrid("flye", ["ont", "pacbio"])
+    with pytest.raises(ValueError, match="short library"):
+        validate_native_hybrid("spades", ["illumina", "bgi"])
+    with pytest.raises(ValueError, match="not a shell"):
+        parse_hybrid_dictionary(["illumina=short:pe; rm -rf /"])
+    spec = parse_hybrid_dictionary(["illumina=short:pe", "9=illumina"])
+    assert spec["roles"]["9"] == "short:pe"
 
 
 def test_gene_caller_contract(request, tmp_path):
@@ -831,3 +889,46 @@ def test_annotator_shell_contract_needs_a_real_db(tmp_path):
     assert "passed" in passed_text.lower()
 
 
+def test_resampling_contract(request):
+    _skip_if_other_type(request, "resampling")
+    path = _tool_path(request, "resampling")
+    module = load_python_module(path, "contract_resample")
+    fn = getattr(module, "resample", None)
+    assert callable(fn), f"{path} must define resample(initial, regenerated, groups, config)"
+    initial = pd.DataFrame(
+        {"sample": ["s1", "s2"], "taxid": [562, 9606], "feat": [1, 2], "true": [562, 9606]}
+    )
+    regenerated = initial.iloc[[0]].copy()
+    groups = [
+        {"name": "A", "samples": ["s1"], "dataset": "regen", "size": 2},
+        {"name": "B", "samples": ["s2"], "dataset": "regen", "size": 1},
+    ]
+    block = fn(
+        initial,
+        {"regen": regenerated},
+        groups,
+        {"seed": 0, "columns": ["taxid", "feat"]},
+    )
+    assert block["native_profiler_resampled"] is False
+    assert block["schema_version"] >= 1
+    assert block["solver"] and block["seed"] == 0
+    assert block["columns"] == ["taxid", "feat"]
+    assert len(block["table"]) == 3
+    assert block["table"]["draw_id"].is_unique
+    assert set(block["table"]["source_row"]) == {"regen:0"}
+    assert list(block["table"]["true"]) == [562, 562, 562]
+    assert block["groups"][0]["support_gaps"] == []
+    assert block["groups"][1]["support_gaps"]
+def test_all_python_plugin_loaders_register_modules(tmp_path):
+    root = Path(__file__).resolve().parents[1] / "src" / "samovar"
+    names = (
+        "abundance_correctors.py", "annotation_convert.py", "concordance.py",
+        "feature_importance.py", "qc.py", "reads_generators.py", "reprofilers.py",
+        "sample_filters.py", "sample_scorers.py", "scorers.py",
+        "table_regenerators.py", "table_scorers.py", "tool_contracts.py",
+    )
+    for name in names:
+        source = (root / name).read_text(encoding="utf-8")
+        if "spec_from_file_location" not in source:
+            continue
+        assert "sys.modules[spec.name] = module" in source or "sys.modules[loaded.name] = module" in source, name

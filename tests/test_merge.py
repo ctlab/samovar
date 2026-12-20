@@ -307,3 +307,69 @@ def test_merge_sample_mapping_requires_artifacts(tmp_path):
 
     with pytest.raises(MergeError, match='no sample artifacts'):
         _sample_maps([tmp_path], 'initial', False)
+
+
+def test_merge_retains_typed_profiles_and_rejects_incompatible_units(tmp_path):
+    from samovar.profiles import write_profiles, read_profiles
+    a = _seed_run(tmp_path / 'a', 'same')
+    b = _seed_run(tmp_path / 'b', 'same')
+    for run in (a,b):
+        write_profiles(run / 'initial_profiles',
+                       {'native': pd.DataFrame({'taxid':['562'], 'N_same':[1.]})},
+                       {'native': {'unit':'fraction', 'basis':'organisms', 'rank':'species'}})
+        cfg = run / '.log/configs/config_scoring.yaml'
+        cfg.write_text(yaml.safe_dump({'profile_inputs': {'native': {'path': str(run / 'initial_profiles/native.csv')}}}))
+    out = tmp_path / 'merged'
+    merge_runs([a,b], out, 'initial')
+    tables, metas = read_profiles(out / 'initial_profiles')
+    assert set(tables['native']) == {'taxid','N_run1__same','N_run2__same'}
+    assert metas['native']['basis'] == 'organisms'
+    scoring = yaml.safe_load((out / '.log/configs/config_scoring.yaml').read_text())
+    assert scoring['profile_inputs']['native']['path'] == str(out / 'initial_profiles/native.csv')
+    from samovar.profiles import validate_profile_settings
+    validate_profile_settings(scoring)
+    assert not (out / 'reprofiled_profiles').exists()
+    write_profiles(b / 'initial_profiles',
+                   {'native': pd.DataFrame({'taxid':['562'], 'N_same':[1.]})},
+                   {'native': {'unit':'counts', 'basis':'reads', 'rank':'species'}})
+    protected = tmp_path / 'protected'
+    protected.mkdir()
+    (protected / 'keep').write_text('existing destination')
+    with pytest.raises(MergeError, match='profile metadata'):
+        merge_runs([a,b], protected, 'initial', force=True)
+    assert (protected / 'keep').read_text() == 'existing destination'
+
+
+def test_merge_localizes_pooled_manifests_and_keeps_biological_samples(tmp_path):
+    from samovar.config import write_reads_manifest, load_reads_manifest
+    a = _seed_run(tmp_path / 'a', 'same')
+    b = _seed_run(tmp_path / 'b', 'same')
+    for run in (a,b):
+        from samovar.seqio import _library_scope
+        for path in (run/'initial_annotations').glob('*.csv'):
+            frame = pd.read_csv(path)
+            frame['library_id'] = 'illumina'
+            frame['read_id'] = frame.seq
+            frame['seq'] = [_library_scope('same','illumina')+'__'+str(value) for value in frame.read_id]
+            frame.to_csv(path,index=False)
+        rows = [{'sample_id':'same', 'library_id':'illumina', 'technology':'illumina',
+                 'layout':'pe', 'mate':mate, 'path':str(run/'initial'/f'same_{mate}.fastq'),
+                 'pool':'p'} for mate in ('R1','R2')]
+        manifest = write_reads_manifest(str(run/'reads_manifest.tsv'),rows)
+        config = run/'.log/configs/config_init.yaml'
+        cfg = yaml.safe_load(config.read_text())
+        cfg.update(reads_manifest=manifest, routing={'annotator':{'pool':'pool'}})
+        config.write_text(yaml.safe_dump(cfg))
+    out = tmp_path/'merged'
+    merge_runs([a,b],out,'initial')
+    cfg=yaml.safe_load((out/'.log/configs/config_init.yaml').read_text())
+    rows=load_reads_manifest(cfg['reads_manifest'])
+    assert {row['sample_id'] for row in rows}=={'run1__same','run2__same'}
+    assert len({row['pool'] for row in rows})==2
+    assert all(Path(row['path']).is_relative_to(out) and Path(row['path']).is_file() for row in rows)
+    merged = pd.read_csv(out/'initial_annotations/combined_annotation_table.csv')
+    assert merged.seq.is_unique
+    assert list(merged.seq) == [_library_scope(sample,lib)+'__'+str(read)
+                               for sample,lib,read in zip(merged['sample'],merged.library_id,merged.read_id)]
+    inputs=yaml.safe_load((out/'.log/branch_input.yaml').read_text())
+    assert len(load_reads_manifest(inputs['reads_manifest']))==4

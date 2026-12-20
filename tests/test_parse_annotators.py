@@ -77,6 +77,29 @@ def test_extract_true_taxid_from_headers():
     assert extract_true_taxid("random_read", pattern) == ""
 
 
+@pytest.mark.parametrize('empty', [False, True])
+def test_output_confidence_binding_and_serialization(tmp_path, empty):
+    from samovar.annotation_columns import confidence_columns, prefix_tool_columns
+    from samovar.parse_annotators import read_custom_raw
+
+    source = tmp_path / 'demo.tsv'
+    source.write_text('seq\ttaxID_A\tfeat_gc\ttaxID_A_confidence\tfeat_gc_confidence\n'
+                      + ('' if empty else 'r1\t562\t.4\t.9\t\nr2\t0\t.5\t\t.8\n'))
+    raw = read_custom_raw(str(source))
+    prefixed = prefix_tool_columns(raw, 'demo', 0)
+    bindings = {'taxID_demo_0_A_confidence': 'taxID_demo_0_A',
+                'feat_demo_0_gc_confidence': 'feat_demo_0_gc'}
+    assert confidence_columns(prefixed.columns) == bindings
+    if not empty:
+        annotation = Annotation.from_long_table(prefixed)
+        assert pd.isna(annotation.DataFrame.iloc[1]['taxID_demo_0_A_confidence'])
+        exported = annotation.export()
+        assert confidence_columns(exported.columns) == bindings
+        assert pd.isna(exported.iloc[0]['feat_demo_0_gc_confidence'])
+    with pytest.raises(ValueError, match='has no tax/feature output'):
+        prefix_tool_columns(pd.DataFrame({'seq': ['r1'], 'taxID_A_confidence': [.9]}), 'bad', 0)
+
+
 def test_read_kaiju_raw(kaiju_file):
     """Test reading Kaiju output file."""
     df = read_kaiju_raw(kaiju_file)

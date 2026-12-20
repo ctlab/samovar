@@ -7,6 +7,8 @@ The dispatch aligns sample ids and checks the matrices before the scorer runs.
 
 from __future__ import annotations
 
+import sys
+
 import importlib.util
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -182,6 +184,7 @@ def _load_module(path: Path, name: str):
     if loaded is None or loaded.loader is None:
         raise MissingConcordanceScorerError(f"Cannot load concordance scorer {path}")
     module = importlib.util.module_from_spec(loaded)
+    sys.modules[loaded.name] = module
     loaded.loader.exec_module(module)
     if not callable(getattr(module, "score", None)):
         raise MissingConcordanceScorerError(f"{path} must define score(left, right, config)")

@@ -193,3 +193,19 @@ def test_public_prepare_exec_provenance_uses_configured_python(runtime, tmp_path
         assert Path(rows[0].exec.path).resolve() == python.resolve()
     assert (output / ".log/checkpoints/setup_reads.done").is_file()
     assert (output / "initial/sample.fastq").read_text() == (reads / "sample.fastq").read_text()
+
+
+def test_score_cli_preserves_explicit_taxdump_over_install_env(tmp_path, runtime):
+    config, python, snake, capture, called = runtime
+    (config.parent / 'env').write_text('export SAMOVAR_TAXDUMP=/missing/install/taxdump\n')
+    ann = tmp_path / 'ann'
+    ann.mkdir()
+    import pandas as pd
+    pd.DataFrame({'seq':['r1'], 'taxID_test_0':[562], 'true':[562]}).to_csv(ann / 'sample.csv', index=False)
+    out = tmp_path / 'plots'
+    env = os.environ.copy()
+    env['SAMOVAR_CONFIG'] = str(config)
+    env['SAMOVAR_TAXDUMP'] = str(REPO / 'tests' / 'data' / 'taxdump')
+    result = subprocess.run([str(REPO / 'bin/samovar'), 'score', 'annotators', '--annotation-dir', str(ann), '--output-dir', str(out)], env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert (out / 'binning_scores.csv').is_file()

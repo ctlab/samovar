@@ -248,6 +248,14 @@ def _run_iss(cmd: Sequence[str]) -> None:
         prefix = str(Path(tmp) / dest.name)
         argv[output_index] = prefix
         result = subprocess.run(argv, check=False)
+        from samovar.tool_spec import seed_from_argv
+        # Keep provenance outside disposable ISS/library work directories.
+        scope = next((parent.parent for parent in reversed(dest.parents) if parent.name == ".tmp"), dest.parent)
+        log = scope / ".log"
+        log.mkdir(parents=True, exist_ok=True)
+        with (log / "iss_commands.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"tool": "iss", "argv": argv, "seed": seed_from_argv(argv),
+                                     "output_prefix": str(dest), "returncode": result.returncode}) + "\n")
         if result.returncode != 0:
             raise RuntimeError(
                 f"ISS command failed (exit {result.returncode}): {' '.join(argv)}"
@@ -865,7 +873,9 @@ def _resolve_genomes_for_taxids(
     from samovar.genome_resolve import resolve_genome_file
 
     available = {}
-    pins_path = Path(genome_dir) / ".profile_references.json"
+    from samovar.profiles import profile_reference_manifest
+
+    pins_path = profile_reference_manifest(genome_dir)
     pins = json.loads(pins_path.read_text()) if pins_path.is_file() else {}
     from samovar.regenerate import finite_max_genomes
     from samovar.taxonomy import require_regeneration_taxids
@@ -1061,8 +1071,7 @@ def _sample_tables_from_abundance_dir(
     if not by_annotator:
         return {}
 
-    ref = next(iter(by_annotator.values()))
-    n_cols = _n_columns(ref)
+    n_cols = list(dict.fromkeys(col for table in by_annotator.values() for col in _n_columns(table)))
     if not n_cols:
         return {}
 
@@ -1206,10 +1215,31 @@ def process_annotation_tables(
         return
 
     annotator_cols: Dict[str, str] = {}
+    from samovar.regenerate import library_templates, community_libraries
+    modes = regen_cfg.get('table_reads_generators') or []
+    if len(modes) > 1:
+        import json
+        selection_path = Path(abund) / 'table_selection.json'
+        if not selection_path.is_file():
+            raise ValueError(f'Missing regeneration table selection: {selection_path}')
+        selection = json.loads(selection_path.read_text())
+        selected = selection.get('winner_by_annotator') or {}
+        if not selected and selection.get('winner') in modes:
+            selected = {path.stem: selection['winner'] for path in Path(abund).glob('*.csv')}
+        if not selected or any(mode not in modes for mode in selected.values()):
+            raise ValueError(f'Invalid regeneration table selection: {selection_path}')
+        regen_cfg['_selected_regeneration_modes'] = selected
+    templates = library_templates(regen_cfg)
+    regen_cfg['_library_templates'] = templates
+    for community, table in sample_tables.items() if templates else []:
+        for col in _n_columns(table):
+            libraries, _ = community_libraries(regen_cfg, templates, community, str(col)[2:])
+            if len(libraries) > 1 and any(tool.get('output_level') == 'profile' for tool in regen_cfg.get('source_tools') or []):
+                raise ValueError('Native profilers require an explicit single-library regeneration.template')
     taxid_totals: Dict[str, int] = {}
     for table in sample_tables.values():
         for col in _n_columns(table):
-            annotator_cols[_annotator_from_n_col(col)] = col
+            annotator_cols[str(col)[2:] if templates else _annotator_from_n_col(col)] = col
             if not table.empty and "taxid" in table.columns:
                 for taxid, n_reads in zip(table["taxid"].astype(str), table[col]):
                     taxid_totals[taxid] = taxid_totals.get(taxid, 0) + int(n_reads)
@@ -1235,12 +1265,12 @@ def process_annotation_tables(
                 "Abundance tables request reads but no genome files were resolved; "
                 f"refusing to write empty FASTQ under {output_dir}."
             )
-        _emit_empty_for_annotators(output_dir, sample_names, annotators, gzip_reads=gzip_reads)
-        warnings.warn("No genome files available for any taxid; emitted empty FASTQ files")
-        from samovar.seqio import drop_r2_if_source_single_end
-
-        drop_r2_if_source_single_end(output_dir)
-        return
+        if not templates:
+            _emit_empty_for_annotators(output_dir, sample_names, annotators, gzip_reads=gzip_reads)
+            warnings.warn("No genome files available for any taxid; emitted empty FASTQ files")
+            from samovar.seqio import drop_r2_if_source_single_end
+            drop_r2_if_source_single_end(output_dir)
+            return
 
     from samovar.reads_generators import simulate_from_sample_tables
 
@@ -1254,13 +1284,15 @@ def process_annotation_tables(
         model=model,
         read_length=read_length,
         cpus=cpus,
-        seed=int(seed or 42),
+        seed=int(42 if seed is None else seed),
         gzip_reads=gzip_reads,
         reads_generator=regen_cfg.get("reads_generator") or regen_cfg.get("reads-generator"),
         extra_flags=None,
         config=regen_cfg,
         genome_dir=genome_dir,
     )
+    if templates and (Path(output_dir) / 'reads_manifest.tsv').is_file():
+        return  # Per-library generation validated depth and realized truth.
     require_positive_abundance_reads(output_dir, sample_tables, annotators)
     from samovar.seqio import drop_r2_if_source_single_end
 

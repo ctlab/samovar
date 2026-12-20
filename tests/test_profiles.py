@@ -80,6 +80,11 @@ def test_external_profiler_import_and_production_launch(external_kraken_profiler
         type="external_profile", cmd="external_profile", run_name="named_profile", db_path=str(db))]}))
     cfg = PipelineConfig.from_args(Namespace(input_config=str(settings), input_dir=None,
                                             output_dir=str(wrapper.parent / "run"), kraken2=None, kaiju=None))
+    if paired:
+        import shlex
+        cfg = PipelineConfig.from_args(Namespace(input_config=None, input_dir=None,
+            output_dir=str(wrapper.parent / 'cli_run'), kraken2=None, kaiju=None,
+            cmd_named_profile=[[shlex.join(['external_profile', str(db)])]]))
     ann = cfg.annotators[0]
     assert ann.output_level == "profile"
     assert "not on PATH" not in capsys.readouterr().err
@@ -320,6 +325,19 @@ def test_prepare_reuses_generate_genomes_as_profile_references(tmp_path, monkeyp
     assert "562" not in (skipped.profile_references or {})
 
 
+def test_profile_pin_does_not_create_a_genome_directory(tmp_path):
+    from samovar.profiles import reference_lengths
+
+    source = tmp_path / "reference.fa"
+    _write_fasta(source, 8)
+    (tmp_path / ".log").mkdir()
+    assert reference_lengths({"562"}, tmp_path / "genomes", {"profile_references": {"562": str(source)}}) == {"562": 8}
+    pin = json.loads((tmp_path / ".log" / "profile_references.json").read_text())
+    assert pin["562"]["length"] == 8
+    assert not (tmp_path / "genomes").exists()
+    assert not (tmp_path / ".genomes").exists()
+
+
 def test_length_conversion_and_exact_fragment_allocation():
     frame = table([50, 50])
     info = metadata(dict(unit="percent", basis="organisms"))
@@ -381,17 +399,44 @@ def test_explicit_genome_choice_sets_basis_conversion(tmp_path):
 
     assert bc("X") == pytest.approx(0.0)
     assert bc("Y") == pytest.approx(0.2666666666666666)
-    pin = json.loads((tmp_path / "genomes_Y" / "genomes" / ".profile_references.json").read_text())
+    pin = json.loads((tmp_path / "genomes_Y" / ".genomes" / ".profile_references.json").read_text())
+    assert not (tmp_path / "genomes_Y" / "genomes").exists()
     assert pin["562"]["length"] == 6_000_000
     assert pin["562"]["path"].endswith("562_Y.fna")
     ambiguous = tmp_path / "both"
     ambiguous.mkdir()
     _write_fasta(ambiguous / "562_X.fna", 20)
     _write_fasta(ambiguous / "562_Y.fna", 60)
-    with pytest.raises(ValueError, match="Ambiguous reference genomes"):
-        reference_lengths({"562"}, ambiguous)
+    assert reference_lengths({"562"}, ambiguous)["562"] == 20
     with pytest.raises(ValueError, match="profile_references"):
         reference_lengths({"562"}, tmp_path / "empty")
+
+
+def test_profile_score_keeps_taxa_without_a_selected_genome(tmp_path):
+    from samovar.profile_pipeline import align_truth
+
+    genome = tmp_path / "562.fna"
+    _write_fasta(genome, 1000)
+    pred = pd.DataFrame({"taxid": ["562", "561"], "N_A": [80.0, 20.0]})
+    truth = pd.DataFrame({"taxid": ["562", "561", "564"], "N_A": [0.7, 0.2, 0.1]})
+    pred_meta = metadata(dict(unit="percent", basis="organisms", taxonomy="ncbi", rank="species", normalization="classified"))
+    truth_meta = metadata(dict(unit="fraction", basis="reads", taxonomy="ncbi", rank="species", normalization="classified"))
+    converted_pred, pm, converted_truth, tm = align_truth(
+        pred,
+        pred_meta,
+        truth,
+        truth_meta,
+        tmp_path / "run",
+        {"profile_references": {"562": str(genome)}},
+    )
+    assert set(converted_truth.taxid.astype(str)) == {"562", "561", "564"}
+    kept = converted_truth.set_index("taxid")
+    assert kept.loc["561", "N_A"] == pytest.approx(0.2)
+    assert kept.loc["564", "N_A"] == pytest.approx(0.1)
+    assert set(tm["unweighted_taxids"]) == {"561", "564"}
+    scored = profile_scores(converted_pred, converted_truth, pm, tm)
+    assert int(scored.tp.iloc[0]) == 2
+    assert int(scored.fn.iloc[0]) == 1
 
 
 def test_incompatible_taxonomy_and_unassigned_length_are_explicit_errors():
@@ -458,7 +503,9 @@ def test_camisim_boundary_does_not_apply_genome_length_twice(tmp_path, monkeypat
 
 def test_ratio_correction_saved_apply_and_held_out_bias(tmp_path):
     from samovar.abundance_correctors import run_export
-    train = annotation(table([80, 20, 10], ids=("562", "4932", "9606")))
+    training_table = table([80, 20, 10], ids=("562", "4932", "9606"))
+    training_table["N_empty"] = 0
+    train = annotation(training_table)
     truth = table([40, 60])
     held_out = annotation(table([40, 10, 5], ids=("562", "4932", "9606")))
     target = table([20, 30])
@@ -473,13 +520,36 @@ def test_ratio_correction_saved_apply_and_held_out_bias(tmp_path):
     assert result.loc[result.taxid == "9606", "N_s"].item() == 0
     payload = json.loads(model.read_text())
     assert payload["profiles"]["mpa"]["factors"]["9606"] == 0
+    assert payload["profiles"]["mpa"]["factors"]["562"] == pytest.approx(0.55)
+    assert payload["profiles"]["mpa"]["factors"]["4932"] == pytest.approx(3.3)
+    assert "N_empty" in train.abundance_tables["mpa"]
+    nonempty = training_table.copy()
+    nonempty.loc[0, "N_empty"] = 1
+    with pytest.raises(ValueError, match="profile/truth samples differ"):
+        run_export("profile_ratio", held_out, tmp_path / "mismatch", {
+            "reference": annotation(nonempty), "reference_truth": (truth, metadata())})
+    before_mtime = model.stat().st_mtime_ns
     run_export("profile_ratio", held_out, tmp_path / "loaded", {"profile_model": str(model)})
+    assert model.stat().st_mtime_ns == before_mtime
     pd.testing.assert_frame_equal(read_profiles(tmp_path / "loaded")[0]["mpa_profile_ratio"], result)
     unseen = annotation(table([40, 10, 5, 2], ids=("562", "4932", "9606", "2886930")))
     run_export("profile_ratio", unseen, tmp_path / "unseen", {"profile_model": str(model)})
     assert read_profiles(tmp_path / "unseen")[0]["mpa_profile_ratio"].query("taxid == '2886930'").N_s.item() > 0
     with pytest.raises(ValueError, match="basis"):
         run_export("profile_ratio", annotation(table([50, 50]), basis="organisms"), tmp_path / "bad", {"profile_model": str(model)})
+
+
+def test_ratio_rejects_corrupt_saved_coefficients(tmp_path):
+    from samovar.abundance_correctors import run_export
+    target = annotation(table([1, 2]))
+    path = tmp_path / "model.json"
+    run_export("profile_ratio", target, tmp_path / "trained", {
+        "reference": target, "reference_truth": (table([1, 2]), metadata()), "profile_model": str(path)})
+    payload = json.loads(path.read_text())
+    payload["profiles"]["mpa"]["factors"]["562"] = -1
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="coefficient"):
+        run_export("profile_ratio", target, tmp_path / "bad", {"profile_model": str(path)})
 
 
 def test_profile_input_prepare_does_not_create_per_read_model(tmp_path):
@@ -885,7 +955,8 @@ def test_empty_fastq_sample_scores_as_empty_abundance(tmp_path, monkeypatch):
     scores = pd.read_csv(tmp_path / "initial_annotations_plots" / "profile_quality_scores.csv")
     assert set(scores["sample"]) == {"A", "E"}
     empty = scores.loc[scores["sample"] == "E"].iloc[0]
-    assert empty["reason"] == "empty abundance has no quantitative composition"
+    assert "empty abundance has no quantitative composition" in empty["reason"]
+    assert "presence metric undefined" in empty["reason"]
     assert float(empty["l1_norm"]) != float(empty["l1_norm"])
 
     omitted = tmp_path / "omitted"
@@ -986,6 +1057,92 @@ def test_three_ground_truths_score_independently(tmp_path):
     assert present["bray_curtis"].isna().all()
 
 
+def test_requested_and_realized_regenerated_truth_remain_distinct(tmp_path):
+    from samovar.profile_pipeline import score
+    from samovar.profiles import metadata, write_profiles
+
+    reads = tmp_path / "regenerated_trimmed"
+    reads.mkdir()
+    (reads / "A_tool.fastq").write_text(
+        "@r1|taxid:562\nACGT\n+\nIIII\n@r2|taxid:9606\nACGT\n+\nIIII\n"
+    )
+    requested = tmp_path / "regenerated/.regenerated_abundance"
+    requested.mkdir(parents=True)
+    (requested / "tool.csv").write_text("taxid,N_A\n562,3\n9606,1\n")
+    fields = metadata({"rank": "taxid", "normalization": "all"})
+    write_profiles(tmp_path / "regenerated_profiles", {
+        "tool": pd.DataFrame({"taxid": ["562", "9606"], "N_A_tool": [1, 1]})
+    }, {"tool": fields})
+    assert score(tmp_path, "regenerated", {})
+    result = pd.read_csv(tmp_path / "regenerated_annotations_plots/profile_quality_scores.csv")
+    assert set(result.ground_truth) == {"reads", "requested"}
+    assert result.set_index("ground_truth").loc["reads", "l1_norm"] == pytest.approx(0)
+    assert result.set_index("ground_truth").loc["requested", "l1_norm"] == pytest.approx(0.5)
+
+
+def test_regenerated_profile_scoring_requires_realized_truth(tmp_path):
+    from samovar.profile_pipeline import score
+    from samovar.profiles import metadata, write_profiles
+
+    write_profiles(
+        tmp_path / "regenerated_profiles",
+        {"tool": pd.DataFrame({"taxid": ["562"], "N_A": [1]})},
+        {"tool": metadata({"rank": "taxid", "normalization": "all"})},
+    )
+    with pytest.raises(ValueError, match="no realized read-level ground truth"):
+        score(tmp_path, "regenerated", {})
+
+
+def test_profile_r2_uses_aligned_fractions_and_rejects_zero_variance():
+    from samovar.profiles import metadata
+    from samovar.scores import profile_scores
+
+    info = metadata({"rank": "taxid", "normalization": "all"})
+    truth = pd.DataFrame({"taxid": ["562", "9606"], "N_s": [3, 1]})
+    prediction = pd.DataFrame({"taxid": ["562", "9606"], "N_s": [2, 2]})
+    row = profile_scores(prediction, truth, info, info).iloc[0]
+    assert row.r2 == pytest.approx(0)
+    assert row.l1_norm == pytest.approx(0.5)
+    assert row.bray_curtis == pytest.approx(0.25)
+    flat = profile_scores(prediction, prediction, info, info).iloc[0]
+    assert pd.isna(flat.r2) and "zero variance" in flat.reason
+    binary = prediction.assign(N_s=[1, 1])
+    presence = profile_scores(prediction, binary, info, {**info, "kind": "presence"})
+    assert pd.isna(presence.iloc[0].r2)
+
+
+def test_profile_scoring_keeps_false_taxa_and_unclassified_mass():
+    from samovar.profiles import metadata
+    from samovar.scores import profile_scores
+
+    info = metadata({"rank": "taxid", "normalization": "all"})
+    truth = pd.DataFrame({"taxid": ["0", "562", "9606"], "N_s": [0, 3, 1]})
+    prediction = pd.DataFrame({"taxid": ["0", "562", "999"], "N_s": [1, 2, 1]})
+    row = profile_scores(prediction, truth, info, info).iloc[0]
+    assert row.fp == 1
+    assert row.fn == 1
+    assert row.jaccard == pytest.approx(1 / 3)
+    assert row.l1_norm == pytest.approx(1)
+    assert row.bray_curtis == pytest.approx(0.5)
+
+
+def test_profile_scoring_preserves_missing_truth_as_unavailable(tmp_path):
+    from samovar.profile_pipeline import score
+    from samovar.profiles import metadata, write_profiles
+
+    fields = metadata({"rank": "taxid", "normalization": "all"})
+    write_profiles(tmp_path / "initial_profiles", {
+        "tool": pd.DataFrame({"taxid": ["562"], "N_A": [1], "N_B": [1]})
+    }, {"tool": fields})
+    truth = tmp_path / "truth.csv"
+    truth.write_text("taxid,N_A\n562,1\n")
+    assert score(tmp_path, "initial", {"profile_truth": {**fields, "path": str(truth)}})
+    result = pd.read_csv(tmp_path / "initial_annotations_plots/profile_quality_scores.csv").set_index("sample")
+    assert result.loc["A", "f1"] == 1
+    assert pd.isna(result.loc["B", "f1"])
+    assert result.loc["B", "reason"] == "no ground truth for this sample"
+
+
 def test_profile_comparison_includes_annotators_on_each_stage(tmp_path, monkeypatch):
     import samovar.profile_pipeline as pipe
     from samovar.profiles import metadata, write_profiles
@@ -1041,3 +1198,50 @@ def test_profile_comparison_includes_annotators_on_each_stage(tmp_path, monkeypa
     figures = pkg / "summary" / "figures"
     assert (figures / "annotators.png").is_file()
     assert (figures / "profilers.png").is_file()
+
+
+def test_materialize_keeps_selected_genome_taxid(tmp_path):
+    from samovar.profile_pipeline import materialize
+    from samovar.profiles import write_profiles
+
+    genome = tmp_path / "genomes" / "2886930.fna"
+    genome.parent.mkdir()
+    genome.write_text(">phix\nACGTACGTAC\n")
+    table = pd.DataFrame({"taxid": ["2886930"], "N_A": [100.0]})
+    info = {
+        "kind": "abundance",
+        "unit": "percent",
+        "basis": "organisms",
+        "taxonomy": "ncbi",
+        "rank": "taxid",
+        "normalization": "classified",
+    }
+    write_profiles(tmp_path / "initial_profiles", {"sylph": table}, {"sylph": info})
+    materialize(
+        tmp_path,
+        {"profile_references": {"2886930": str(genome)}, "N_reads": 20},
+    )
+    written = pd.read_csv(tmp_path / "initial_abundance" / "sylph.csv")
+    assert set(written["taxid"].astype(str)) == {"2886930"}
+    assert int(written["N_A"].sum()) == 20
+
+
+def test_ratio_mixed_read_and_native_profiles_keep_distinct_identities(tmp_path):
+    from samovar.abundance_correctors import run_export
+    read_data = pd.DataFrame({'seq': ['r1', 'r2', 'r3', 'r4'], 'sample': ['s'] * 4,
+                              'taxID_kaiju_0': [562, 562, 4932, 4932]})
+    mixed = Annotation.from_long_table(read_data)
+    mixed.add_profiles({'mpa': table([3, 1])}, {'mpa': metadata()})
+    truth = table([1, 3])
+    path = tmp_path / 'profile_ratio.json'
+    run_export('profile_ratio', mixed, tmp_path / 'train', {
+        'reference': mixed, 'reference_truth': (truth, metadata()),
+        'profile_rank': 'taxid', 'profile_model': str(path)})
+    run_export('profile_ratio', mixed, tmp_path / 'applied', {'profile_model': str(path)})
+    result, metas = read_profiles(tmp_path / 'applied')
+    assert set(result) == {'kaiju_profile_ratio', 'mpa_profile_ratio'}
+    assert metas['kaiju_profile_ratio']['source_identity'] == 'kaiju'
+    assert metas['mpa_profile_ratio']['source_identity'] == 'mpa'
+    assert not any('SAMOVAR' in name for name in result)
+    for values in result.values():
+        assert values.set_index('taxid').loc['562', 'N_s'] == pytest.approx(.25)
