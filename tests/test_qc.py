@@ -318,3 +318,66 @@ def test_toy_reads_gc_filter(tmp_path, monkeypatch):
     for _h, seq, _p, _q in iter_fastq_records(dest / TOY_R1.name):
         assert 0.35 <= gc_fraction(seq) <= 0.65
     assert require_known_qc("gc_filter") == "gc_filter"
+
+
+def test_fastp_diagnostic_with_zero_exit_does_not_publish_partial_pair(tmp_path, capsys):
+    import pytest
+    from samovar.qc import run_fastp
+
+    exe = tmp_path / "fastp"
+    exe.write_text("""#!/usr/bin/env python3
+import shutil, sys
+for flag in ('-o', '-O'):
+    shutil.copyfile(sys.argv[sys.argv.index('-i') + 1], sys.argv[sys.argv.index(flag) + 1])
+print('ERROR: sequence and quality have different length:', file=sys.stderr)
+""")
+    exe.chmod(0o755)
+    r1, r2 = tmp_path / 'r1.fastq', tmp_path / 'r2.fastq'
+    r1.write_text('previous result')
+    with pytest.raises(RuntimeError, match='sequence and quality'):
+        run_fastp(exe, TOY_R1, TOY_R2, r1, r2)
+    assert 'ERROR:' in capsys.readouterr().err
+    assert r1.read_text() == 'previous result'
+    assert not r2.exists()
+
+
+def test_fastp_extra_flags_cannot_write_through_staging(tmp_path):
+    import pytest
+    from samovar.qc import run_fastp
+
+    r1, r2 = tmp_path / 'r1.fastq', tmp_path / 'r2.fastq'
+    for flags in (['--out1', str(r1)], ['-O' + str(r2)], ['--out2=' + str(r2)],
+                  ['--failed_out', str(r1)], ['--unpaired1=' + str(r2)], ['-j' + str(r1)]):
+        with pytest.raises(ValueError, match='fastp:'):
+            run_fastp(tmp_path / 'not-launched', TOY_R1, TOY_R2, r1, r2, {'extra_argv': flags})
+
+
+def test_fastp_side_output_cannot_seed_another_samples_resume(tmp_path, monkeypatch):
+    import pytest
+    from samovar import qc
+
+    src, dest = tmp_path / 'raw', tmp_path / 'trimmed'
+    src.mkdir()
+    _fastq(src / 'a_R1.fastq', ['ACGT' * 20])
+    _fastq(src / 'b_R1.fastq', ['TGCA' * 20])
+    exe = tmp_path / 'fastp'
+    exe.write_text("""#!/usr/bin/env python3
+import shutil, sys
+shutil.copyfile(sys.argv[sys.argv.index('-i') + 1], sys.argv[sys.argv.index('-o') + 1])
+""")
+    exe.chmod(0o755)
+    monkeypatch.setattr(qc, 'lookup_qc', lambda token: [str(exe)])
+    monkeypatch.setattr(qc, 'tool_path', lambda spec, token: spec[0])
+    side = dest / 'b_R1.fastq'
+    external = tmp_path / 'external'
+    for linked in (False, True):
+        if linked:
+            side.symlink_to(external)
+        with pytest.raises(ValueError, match='managed FASTQ'):
+            trim_directory(src, dest, stage_qc='fastp',
+                           config={'qc_flags': f'--failed_out {side}'})
+        assert not side.exists() and not external.exists()
+    trim_directory(src, dest, stage_qc='fastp')
+    for path in src.iterdir():
+        assert (dest / path.name).read_bytes() == path.read_bytes()
+    assert not external.exists()

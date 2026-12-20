@@ -117,6 +117,11 @@ samovar exec --output_dir samovar_out
 # -> interactive multiqc report
 ```
 
+With `--qc fastp`, SAMOVAR supplies the read outputs. Do not pass `-o`/`--out1`,
+`-O`/`--out2`, or write side FASTQs in the trimmed reads directory. An `ERROR:` diagnostic
+fails QC even if fastp exits with status zero. For a suspect older run, use a
+fresh output directory: existing FASTQs are not revalidated by this check.
+
 ### Saved run summary
 
 ```bash

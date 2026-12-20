@@ -12,6 +12,7 @@ import importlib.util
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from samovar.main_config import (
@@ -413,9 +414,27 @@ def run_fastp(
     cfg = dict(config or {})
     dest_r1.parent.mkdir(parents=True, exist_ok=True)
     argv = list(cfg.get("extra_argv") or extra_flags_argv(cfg.get("extra_flags")))
-    cmd = [str(exe), "-i", str(r1), "-o", str(dest_r1)]
+    outputs = [("-o", dest_r1)]
+    cmd = [str(exe), "-i", str(r1)]
     if r2 is not None and r2.exists() and dest_r2 is not None:
-        cmd.extend(["-I", str(r2), "-O", str(dest_r2)])
+        cmd.extend(["-I", str(r2)])
+        outputs.append(("-O", dest_r2))
+    if _flag_in_argv(argv, "--out1", "--out2") or any(str(arg).startswith(("-o", "-O")) for arg in argv):
+        raise ValueError("fastp: SAMOVAR manages --out1 and --out2")
+    # Reject side outputs (including reports) that would bypass staging.
+    managed = {dest.resolve() for _, dest in outputs}
+    read_dirs = {dest.parent.resolve() for _, dest in outputs}
+    for arg in map(str, argv):
+        value = arg.split("=", 1)[-1] if arg.startswith("--") else arg
+        if arg.startswith(("-h", "-j")):
+            value = arg[2:].lstrip("=")
+        path = Path(value)
+        resolved = path.resolve()
+        if resolved in managed or any(
+            is_fastq_name(candidate.name) and candidate.parent.resolve() in read_dirs
+            for candidate in (path, resolved)
+        ):
+            raise ValueError("fastp: extra flags must not target a managed FASTQ")
     if not _flag_in_argv(argv, "-h", "--html"):
         cmd.extend(["-h", str(dest_r1.with_name(dest_r1.stem + ".fastp.html"))])
     if not _flag_in_argv(argv, "-j", "--json"):
@@ -424,12 +443,31 @@ def run_fastp(
         threads = cfg.get("threads") or cfg.get("cores")
         if threads:
             cmd.extend(["--thread", str(int(threads))])
-    cmd.extend(str(t) for t in argv)
-    subprocess.check_call(cmd)
-    out = [str(dest_r1)]
-    if dest_r2 is not None and dest_r2.exists():
-        out.append(str(dest_r2))
-    return out
+    # fastp can emit ERROR: on malformed FASTQ and still exit 0. Never let
+    # trim_directory mistake a valid-looking prefix for a completed sample.
+    with TemporaryDirectory(dir=dest_r1.parent) as tmp:
+        staged = []
+        for flag, dest in outputs:
+            path = Path(tmp) / (flag + dest.name)
+            staged.append((path, dest))
+            cmd.extend([flag, str(path)])
+        cmd.extend(str(t) for t in argv)
+        error = None
+        with subprocess.Popen(cmd, stderr=subprocess.PIPE, text=True, errors="replace") as proc:
+            for line in proc.stderr:
+                sys.stderr.write(line)
+                if line.startswith("ERROR:") and error is None:
+                    error = line.strip()
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, cmd)
+        if error:
+            raise RuntimeError(f"fastp: {error}")
+        for path, dest in staged:
+            if not path.is_file():
+                raise FileNotFoundError(f"fastp did not produce {dest.name}")
+        for path, dest in staged:
+            path.replace(dest)
+    return [str(dest) for _, dest in outputs]
 
 
 def _trimmomatic_prefix(exe: Path, paired: bool) -> List[str]:
