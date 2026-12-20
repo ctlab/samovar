@@ -460,8 +460,14 @@ def import_database(
         raise ValueError("--tool is required for --type database (or pass -n kraken2:dbname)")
     if not db_name:
         raise ValueError("--name is required")
-    path = resolve_database_path(exec_path)
     lazy = load_lazy_install_text(str(lazy_download or ""))
+    if lazy or str(url or "").strip():
+        raw = str(exec_path or "").strip()
+        if not raw:
+            raise FileNotFoundError("--exec-path is required for --type database")
+        path = str(Path(raw).expanduser().resolve())
+    else:
+        path = resolve_database_path(exec_path)
     cfg = load_config()
     rec = set_database(
         cfg,
