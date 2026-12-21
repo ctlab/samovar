@@ -905,7 +905,16 @@ def main(argv: Optional[list] = None) -> int:
             if not db and group in {"annotator", "profiler"}:
                 db = _imported_database_path(args.name)
             try:
-                options = {"tool_name": args.name}
+                candidate = load_config()
+                set_tool(
+                    candidate, args.name, path=dest, env=args.env,
+                    workflow=args.env or "bash", group=group,
+                    flags=_flags_with_import_mem(args.name, args.flags, args.mem_mb, args.flags_translate),
+                    flags_translate=args.flags_translate or None,
+                    version=args.version or None,
+                    hybrid=hybrid_from_cli(args.hybrid),
+                )
+                options = {"tool_name": args.name, "config": candidate}
                 if group == "annotator" and args.flags:
                     options["annotator_flags"] = args.flags
                 code, output = run_contract_pytest(test_dest, group, db_path=db, **options)

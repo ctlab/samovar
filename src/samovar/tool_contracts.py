@@ -9,9 +9,11 @@ Each group has a documented input and output. Pytest in
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Sequence, Tuple
 
@@ -405,6 +407,7 @@ def run_contract_pytest(
     annotator_flags: str = "",
     tool_name: str = "",
     db_path: str = "",
+    config: Optional[dict] = None,
 ) -> Tuple[int, str]:
     """Run the matching contract test. Return (returncode, combined output)."""
     group = normalize_tool_group(tool_type)
@@ -451,12 +454,19 @@ def run_contract_pytest(
         cmd.extend(["--db-path", db])
     if extra_args:
         cmd.extend(extra_args)
-    proc = subprocess.run(
-        cmd,
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    with tempfile.TemporaryDirectory(prefix="samovar-contract-") as temporary:
+        if config is not None:
+            from samovar.main_config import disk_payload
+
+            candidate = Path(temporary) / "config.json"
+            candidate.write_text(json.dumps(disk_payload(config)), encoding="utf-8")
+            env["SAMOVAR_CONFIG"] = str(candidate)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
     text = (proc.stdout or "") + (proc.stderr or "")
     return proc.returncode, text
