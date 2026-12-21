@@ -881,6 +881,8 @@ def test_import_status_lists_tools_and_databases(tmp_path, monkeypatch, capsys):
     binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
     db = tmp_path / "kraken2_db"
     db.mkdir()
+    for marker in ("hash.k2d", "taxo.k2d", "opts.k2d"):
+        (db / marker).write_text("index")
     cfg_path = tmp_path / "config.json"
     monkeypatch.setenv("SAMOVAR_CONFIG", str(cfg_path))
     write_config({"root": str(tmp_path), "tools": {}, "databases": {}}, also_repo_build=False)

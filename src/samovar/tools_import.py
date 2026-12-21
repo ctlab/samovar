@@ -451,7 +451,7 @@ def import_database(
     also_repo_build: bool = True,
 ) -> dict:
     """Write ``databases.<tool>.<name:version>``; return the object record."""
-    from samovar.db_spec import lookup_database_record, parse_tool_and_name
+    from samovar.db_spec import lookup_database_record, parse_tool_and_name, ready_catalog_database
     from samovar.main_config import set_database
     from samovar.repro import load_lazy_install_text
 
@@ -479,6 +479,13 @@ def import_database(
         version=str(version or "").strip() or None,
         url=str(url or "").strip() or None,
     )
+    candidate = {"databases": {annotator: {db_name: rec}}}
+    if Path(path).is_dir() and not ready_catalog_database(annotator, rec.get("name") or db_name, candidate):
+        if not lazy and not str(url or "").strip():
+            raise ValueError(
+                f"Database {annotator}/{db_name} is incomplete at {path}. "
+                "Build the index first, or pass --lazy-download/--url for a future download."
+            )
     update_config({"databases": cfg.get("databases") or {}}, also_repo_build=also_repo_build)
     stored = lookup_database_record(load_config(), annotator, rec.get("name") or db_name) or rec
     return stored
@@ -546,7 +553,7 @@ def format_import_status(cfg: Optional[dict] = None) -> str:
                 (
                     tool,
                     key or str(rec.get("name") or ""),
-                    _path_status(path),
+                    _path_status(path, tool=tool, name=key, cfg=cfg),
                     path,
                     str(rec.get("flags") or ""),
                     str(rec.get("url") or ""),
@@ -596,9 +603,13 @@ def _file_status(path: str) -> str:
         return "missing"
 
 
-def _path_status(path: str) -> str:
+def _path_status(path: str, *, tool: str, name: str, cfg: dict) -> str:
+    from samovar.db_spec import ready_catalog_database
+
     if not str(path or "").strip():
         return "missing"
+    if Path(path).expanduser().is_dir():
+        return "ok" if ready_catalog_database(tool, name, cfg) else "incomplete"
     return "ok" if Path(path).expanduser().exists() else "missing"
 
 

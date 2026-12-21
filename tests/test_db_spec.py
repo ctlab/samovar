@@ -108,7 +108,8 @@ def test_import_database_cli(tmp_path, monkeypatch):
     write_config({"root": str(tmp_path), "tools": {}, "databases": {}}, also_repo_build=False)
     db = tmp_path / "k2"
     db.mkdir()
-    (db / "hash.k2d").write_text("x")
+    for marker in ("hash.k2d", "taxo.k2d", "opts.k2d"):
+        (db / marker).write_text("index")
     rec = import_database(
         name="standard_8GB",
         tool="kraken2",
