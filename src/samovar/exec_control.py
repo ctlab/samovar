@@ -920,8 +920,26 @@ def run_checkup(
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    gaps = check_startpoint(output_dir, start_s, end_s, input_dir=input_dir)
     root = as_path(output_dir)
+    from samovar.repeats import load_manifest
+
+    try:
+        manifest = load_manifest(root)
+        if manifest is not None:
+            rows = manifest.get("repeats")
+            if not isinstance(rows, list) or not rows:
+                raise ValueError(f"invalid repeat rows: {root}")
+            children = []
+            for row in rows:
+                child = root / row["out_dir"]
+                if child.resolve().parent != root.resolve():
+                    raise ValueError(f"invalid repeat directory: {child}")
+                children.append(child)
+            return max(run_checkup(child, start_s, end_s, input_dir) for child in children)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    gaps = check_startpoint(output_dir, start_s, end_s, input_dir=input_dir)
     print(f"outdir: {root}")
     print(f"window: {start_s} .. {end_s}")
     if gaps:
