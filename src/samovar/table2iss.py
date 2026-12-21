@@ -718,10 +718,14 @@ def generate_reads_metagenome(
     output_file_R1 = f"{output_prefix}_R1.fastq"
     output_file_R2 = f"{output_prefix}_R2.fastq"
 
+    missing = [str(gid) for path, gid, n in zip(genome_files, genome_ids, amount)
+               if int(n) > 0 and (path is None or not os.path.isfile(path))]
+    if missing:
+        raise RuntimeError(f"Selected genome files disappeared before ISS: {', '.join(missing)}")
     pairs = [
         (path, gid, n)
         for path, gid, n in zip(genome_files, genome_ids, amount)
-        if path is not None and os.path.exists(path) and int(n) > 0
+        if int(n) > 0
     ]
     requested = sum(max(0, int(n)) for n in amount)
     if not pairs:
