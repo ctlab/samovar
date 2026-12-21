@@ -9,7 +9,7 @@ from samovar.regenerate import argparse_max_genomes
 
 def main():
     # Get the base parser
-    parser = argparse.ArgumentParser(description='SamovaR Pipeline Configuration')
+    parser = argparse.ArgumentParser(description='SamovaR Pipeline Configuration', allow_abbrev=False)
     
     # Input source (mutually exclusive)
     input_group = parser.add_mutually_exclusive_group(required=False)
@@ -705,6 +705,32 @@ def main():
                 sys.exit(1)
             if i + 1 < len(remaining):
                 cmd_value = remaining[i + 1]
+                import shlex
+                from samovar.main_config import lookup_tool_record, tool_group_for
+                from samovar.paths import command_argv, load_config, resolve_executable
+                from samovar.annotators_wrapper import CustomAnnotator, CUSTOM_SH_ROUTER_TOOLS, get_annotator_instance
+
+                try:
+                    parts = shlex.split(cmd_value)
+                    if not parts or parts[0].startswith("-"):
+                        parser.error(f"Missing annotator command for {remaining[i]}")
+                    tool = parts[0]
+                    if "/" in tool and not Path(tool).expanduser().is_file():
+                        parser.error(f"Unrecognized argument {remaining[i]}: annotator path {tool!r} is not a file.")
+                    installed = load_config()
+                    resolved = command_argv(resolve_executable(shlex.quote(tool), tool_key=tool, cfg=installed))[0]
+                    known = (lookup_tool_record(installed, tool) is not None
+                             or tool_group_for(tool) in {"annotator", "profiler"}
+                             or Path(resolved).expanduser().is_file())
+                    if not known:
+                        native = get_annotator_instance(Path(tool).name.split('.')[0],
+                                                       {"cmd": shlex.quote(tool)}, {})
+                        known = type(native) is not CustomAnnotator or tool in CUSTOM_SH_ROUTER_TOOLS
+                    if not known:
+                        parser.error(f"Unrecognized argument {remaining[i]}: unknown annotator {tool!r}. "
+                                     "Check the option spelling or import the tool with samovar tools import.")
+                except (ValueError, OSError) as exc:
+                    parser.error(f"{remaining[i]}: {exc}")
                 cmd_args[cmd_name] = cmd_value
                 i += 2
             else:
