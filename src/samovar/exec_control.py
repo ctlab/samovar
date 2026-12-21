@@ -679,6 +679,18 @@ def startpoint_gaps(
     from samovar.seqio import has_r1_reads
 
     src = input_dir if input_dir not in (None, "") else os.environ.get("SAMOVAR_INPUT_DIR")
+    if not src:
+        prepared = _load_yaml(root / ".hydra" / "config.yaml").get("prepare") or {}
+        src = (prepared.get("args") or prepared).get("input_dir")
+        script = root / ".log" / "samovar.sh"
+        if (not src or not Path(src).is_absolute()) and script.is_file():
+            import shlex
+
+            for line in script.read_text(encoding="utf-8").splitlines():
+                if line.strip().startswith("SAMOVAR_INPUT_DIR="):
+                    values = shlex.split(line.partition("=")[2])
+                    src = values[0] if values else src
+                    break
     gaps: List[str] = []
     initial_config = root / ".log" / "configs" / "config_init.yaml"
     if start_s in {"setup_reads", "qc_initial", "annotate_initial", "combine_initial"} and initial_config.is_file():
