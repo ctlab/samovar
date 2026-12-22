@@ -20,3 +20,5 @@ The full run tree stays in `examples_outdir/benchmark/`. Databases stay in `exam
 Its `--reindex 1` generation step keeps the selected processed phage assemblies
 in the shared SAMOVAR Database and records their canonical paths; it does not
 copy them into each repeat run.
+
+For a separate CPU-only sizing experiment, see [Prediction memory budget](memory_budget.md).
