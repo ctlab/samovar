@@ -7,6 +7,7 @@ import errno
 import fcntl
 import gzip
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -47,31 +48,37 @@ def _cxx() -> str:
 
 
 def ensure_combine_binary() -> Path:
-    """Build the C++ combiner if the binary is missing or older than the source."""
-    from samovar.paths import cpp_binary_loadable
+    """Verify the helper on this node; build if needed and a compiler is available."""
+    from samovar.paths import cpp_binary_loadable, cxx_compiler
 
     binary = combine_binary()
     source = repo_root() / "src" / "cpp" / "combine_annotations.cpp"
-    makefile = repo_root() / "src" / "cpp" / "Makefile"
-    if not source.exists():
-        raise FileNotFoundError(f"C++ combiner source not found: {source}")
-    if binary.exists() and not cpp_binary_loadable(binary):
-        binary.unlink()
-    needs_build = (not binary.exists()) or (
-        source.stat().st_mtime > binary.stat().st_mtime
-    )
+    usable = cpp_binary_loadable(binary)
+    stale = source.is_file() and binary.is_file() and source.stat().st_mtime > binary.stat().st_mtime
+    # Copied source mtimes do not require a compiler on a worker with a usable helper.
+    needs_build = not usable or (stale and cxx_compiler() is not None)
     if needs_build:
-        if makefile.exists():
-            env = os.environ.copy()
-            env["CXX"] = _cxx()
-            subprocess.check_call(["make", "-C", str(makefile.parent)], env=env)
-        else:
-            binary.parent.mkdir(parents=True, exist_ok=True)
+        if not source.is_file():
+            raise RuntimeError(f"SAMOVAR annotation combiner {binary} is unavailable; source missing: {source}. Run ./install.sh in this checkout.")
+        try:
+            compiler = _cxx()
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                f"SAMOVAR annotation combiner {binary} is missing or cannot load on this node. "
+                "Build it with ./install.sh using a C++17 compiler (g++, c++, or clang++), "
+                "or supply a compatible built helper and its shared libraries before annotation."
+            ) from exc
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        # Publish only a loadable helper; other workers may still use the old one.
+        with tempfile.TemporaryDirectory(prefix="combine-build-", dir=binary.parent) as folder:
+            built = Path(folder) / binary.name
+            flags = shlex.split(os.environ.get("CXXFLAGS", "-O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter"))
             subprocess.check_call(
-                [_cxx(), "-O3", "-std=c++17", "-o", str(binary), str(source)]
+                [compiler, *flags, "-o", str(built), str(source)]
             )
-    if not os.access(binary, os.X_OK):
-        raise RuntimeError(f"C++ combiner is not executable: {binary}")
+            if not cpp_binary_loadable(built):
+                raise RuntimeError(f"SAMOVAR annotation combiner {binary} cannot load on this node after compilation; check its shared libraries.")
+            os.replace(built, binary)
     return binary
 
 
@@ -643,6 +650,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     parser = argparse.ArgumentParser(prog="python -m samovar.combine_tables")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("preflight", help="Verify/build the native annotation combiner before classification")
 
     ingest = sub.add_parser("ingest")
     ingest.add_argument("--out", required=True)
@@ -659,6 +667,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     final.add_argument("--keep-parts", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.cmd == "preflight":
+        try:
+            print(f"SAMOVAR annotation combiner ready: {ensure_combine_binary()}")
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            parser.exit(1, f"SAMOVAR annotation combiner preflight failed: {exc}\n")
+        return 0
     if args.cmd == "ingest" and not str(args.annotations).strip():
         parser.error("--annotations must be a directory")
     if args.cmd == "ingest":

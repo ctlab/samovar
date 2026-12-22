@@ -31,6 +31,7 @@ from samovar.main_config import (
     compiler_python_libs,
     compiler_r,
     compiler_r_libs,
+    compilers_of,
     disk_payload,
     iter_tools,
     ncbi_email_from_cfg,
@@ -1003,7 +1004,8 @@ def annotation_regenerate_r() -> Optional[Path]:
 
 def cxx_compiler() -> Optional[str]:
     env = os.environ.get("CXX", "").strip()
-    for name in (env, "g++", "c++", "clang++"):
+    configured = str(compilers_of(load_config()).get("cpp") or "").strip()
+    for name in (env, configured, "g++", "c++", "clang++"):
         if not name:
             continue
         found = shutil.which(name)
@@ -1030,7 +1032,7 @@ def cpp_binary_loadable(path: Path) -> bool:
         return False
     if "error while loading shared libraries" in text or "Exec format error" in text:
         return False
-    return True
+    return proc.returncode == 0
 
 
 def smoke_test() -> List[str]:

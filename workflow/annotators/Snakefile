@@ -2,10 +2,10 @@ import os
 import shlex
 import re
 
-from samovar.annotators_wrapper import get_annotator_instance, kaiju_batch_groups, use_kaiju_multi
+from samovar.annotators_wrapper import get_annotator_instance, kaiju_batch_groups, use_kaiju_multi, resumable_annotation_command
 from samovar.memory import annotator_job_threads, annotator_mem_mb, index_reserve_mb
 from samovar.tool_spec import annotator_priority, memory_tool_name
-from samovar.combine_tables import ambiguous_sample_run_stems
+from samovar.combine_tables import ambiguous_sample_run_stems, ensure_combine_binary
 from samovar.seqio import find_fastq_mate, list_fastq_samples, annotation_pool_rows, manifest_working_read
 
 try:
@@ -179,6 +179,17 @@ if not ANN_DIR:
 SPLIT = int(config.get("split_sample_name") or 1)
 TRUTH = str(config.get("truth_table") or "")
 
+if any(type(ann).__name__ != "ProfileAnnotator" for ann in ANNOTATORS.values()):
+    # Also runs when resuming an old pipeline script on a different worker.
+    ensure_combine_binary()
+    from samovar.paths import python_path
+    shell.prefix(f"{shlex.quote(python_path())} -m samovar.combine_tables preflight; ")
+
+
+def annotation_command(run_name, r1, r2, outputs):
+    command = ANNOTATORS[run_name].get_snakemake_shell_cmd(r1, r2, outputs)
+    return resumable_annotation_command(command, [r1, r2], outputs) if INCREMENTAL else command
+
 
 def marker_output(suffix):
     raw = config["output_dir"] + "/{sample}_{run_name}." + suffix
@@ -276,7 +287,7 @@ rule profile_tool:
     benchmark:
         config["output_dir"] + "/runtime/samples/{run_name}/profile/{sample}.tsv"
     params:
-        cmd = lambda wildcards, input, output: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input, output: annotation_command(wildcards.run_name,
             input.r1, shell_r2(wildcards, input), [output.profile, output.metadata])
     shell:
         """
@@ -308,7 +319,7 @@ rule custom_tool:
     params:
         written = lambda wildcards: disk_out(wildcards, f"custom_{wildcards.tool_name}.out"),
         ingest = lambda wildcards: ingest_shell(wildcards, f"custom_{wildcards.tool_name}.out"),
-        cmd = lambda wildcards, input: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input: annotation_command(wildcards.run_name,
             input.r1, shell_r2(wildcards, input), [disk_out(wildcards, f"custom_{wildcards.tool_name}.out")]
         )
     shell:
@@ -434,6 +445,7 @@ if MAG_PHASE == "initial" and MAP_RUNS:
             import subprocess
             import shutil
             from samovar.MAG.homology import finalize_mapping_catalog
+            ensure_combine_binary()
             ann = ANNOTATORS[wildcards.run_name]
             root = Path(MAG_ROOT) / wildcards.run_name
             if root.resolve() == Path(MAG_ROOT).resolve() or not root.resolve().is_relative_to(Path(MAG_ROOT).resolve()):
@@ -488,7 +500,7 @@ rule assembly:
         environment = mapping_environment,
         written = lambda wildcards: disk_out(wildcards, "assembly.out"),
         ingest = lambda wildcards: ingest_shell(wildcards, "assembly.out"),
-        cmd = lambda wildcards, input: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input: annotation_command(wildcards.run_name,
             input.r1, shell_r2(wildcards, input), [disk_out(wildcards, "assembly.out")]
         )
     shell:
@@ -518,7 +530,7 @@ rule kraken2:
     params:
         written = lambda wildcards: disk_out(wildcards, "kraken2.out"),
         ingest = lambda wildcards: ingest_shell(wildcards, "kraken2.out"),
-        cmd = lambda wildcards, input, output: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input, output: annotation_command(wildcards.run_name,
             input.r1, shell_r2(wildcards, input), [output.report, disk_out(wildcards, "kraken2.out")]
         )
     shell:
@@ -548,7 +560,7 @@ if not BATCH_KAIJU:
         params:
             written = lambda wildcards: disk_out(wildcards, "kaiju.out"),
             ingest = lambda wildcards: ingest_shell(wildcards, "kaiju.out"),
-            cmd = lambda wildcards, input: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+            cmd = lambda wildcards, input: annotation_command(wildcards.run_name,
                 input.r1, shell_r2(wildcards, input), [disk_out(wildcards, "kaiju.out")]
             )
         shell:
@@ -688,7 +700,7 @@ rule metaphlan4:
     params:
         written = lambda wildcards: disk_out(wildcards, "metaphlan4.out"),
         ingest = lambda wildcards: ingest_shell(wildcards, "metaphlan4.out"),
-        cmd = lambda wildcards, input, output: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input, output: annotation_command(wildcards.run_name,
             input.r1,
             shell_r2(wildcards, input),
             [disk_out(wildcards, "metaphlan4.out"), output.raw, output.bowtie],
@@ -719,7 +731,7 @@ rule kmer2:
     params:
         written = lambda wildcards: disk_out(wildcards, "kmer2.out"),
         ingest = lambda wildcards: ingest_shell(wildcards, "kmer2.out"),
-        cmd = lambda wildcards, input: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input: annotation_command(wildcards.run_name,
             input.r1, shell_r2(wildcards, input), [disk_out(wildcards, "kmer2.out")]
         )
     shell:
@@ -748,7 +760,7 @@ rule gc:
     params:
         written = lambda wildcards: disk_out(wildcards, "gc.out"),
         ingest = lambda wildcards: ingest_shell(wildcards, "gc.out"),
-        cmd = lambda wildcards, input: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input: annotation_command(wildcards.run_name,
             input.r1, shell_r2(wildcards, input), [disk_out(wildcards, "gc.out")]
         )
     shell:
@@ -775,7 +787,7 @@ rule kmer_cluster:
     params:
         written = lambda wildcards: disk_out(wildcards, "kmer_cluster.out"),
         ingest = lambda wildcards: ingest_shell(wildcards, "kmer_cluster.out"),
-        cmd = lambda wildcards, input: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input: annotation_command(wildcards.run_name,
             input.r1, shell_r2(wildcards, input), [disk_out(wildcards, "kmer_cluster.out")])
     shell:
         """
@@ -802,7 +814,7 @@ rule kmer_encoder:
     params:
         written = lambda wildcards: disk_out(wildcards, "kmer_encoder.out"),
         ingest = lambda wildcards: ingest_shell(wildcards, "kmer_encoder.out"),
-        cmd = lambda wildcards, input: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input: annotation_command(wildcards.run_name,
             input.r1, shell_r2(wildcards, input), [disk_out(wildcards, "kmer_encoder.out")]
         )
     shell:
@@ -831,7 +843,7 @@ rule kraken:
     params:
         written = lambda wildcards: disk_out(wildcards, "kraken.out"),
         ingest = lambda wildcards: ingest_shell(wildcards, "kraken.out"),
-        cmd = lambda wildcards, input: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input: annotation_command(wildcards.run_name,
             input.r1, shell_r2(wildcards, input), [disk_out(wildcards, "kraken.out")]
         )
     shell:
@@ -860,7 +872,7 @@ rule krakenuniq:
     params:
         written = lambda wildcards: disk_out(wildcards, "krakenuniq.out"),
         ingest = lambda wildcards: ingest_shell(wildcards, "krakenuniq.out"),
-        cmd = lambda wildcards, input: ANNOTATORS[wildcards.run_name].get_snakemake_shell_cmd(
+        cmd = lambda wildcards, input: annotation_command(wildcards.run_name,
             input.r1, shell_r2(wildcards, input), [disk_out(wildcards, "krakenuniq.out")]
         )
     shell:

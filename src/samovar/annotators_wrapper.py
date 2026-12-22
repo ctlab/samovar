@@ -1,4 +1,5 @@
 import glob
+import hashlib
 import os
 import re
 import shlex
@@ -16,6 +17,24 @@ from samovar.paths import command_argv, python_path
 DUMMY_TAXID = "9606"
 DUMMY_TOOL_NAMES = CONSTANT_TAXID_NAMES
 CONSTANT_TAXID_TOOL_NAMES = CONSTANT_TAXID_NAMES
+
+
+def resumable_annotation_command(command: str, inputs: Sequence[str], outputs: Sequence[str]) -> str:
+    """Keep successful per-read output reusable when the following ingestion fails."""
+    raw = [Path(path) for path in outputs if str(path).endswith(".out")]
+    if not raw:
+        return command
+    key = hashlib.sha256(command.encode()).hexdigest()
+    marker = raw[0].parent / ".tmp" / "classified" / key
+    quoted = shlex.quote(str(marker))
+    checks = ['[ "${SAMOVAR_REDO:-0}" = "0" ]', f"[ -f {quoted} ]"]
+    checks += [f"[ -f {shlex.quote(str(path))} ] && [ ! {shlex.quote(str(path))} -nt {quoted} ]"
+               for path in outputs]
+    checks += [f"[ ! {shlex.quote(str(path))} -nt {quoted} ]" for path in inputs if path]
+    return (f"if {' && '.join(checks)}; then\n"
+            f"  echo {shlex.quote('[annotation] reusing completed output ' + str(raw[0]))}\n"
+            f"else\n  rm -f {quoted}\n  ( set -e\n{command}\n  )\n"
+            f"  mkdir -p {shlex.quote(str(marker.parent))}\n  touch {quoted}\nfi")
 
 # Thin CLI wrappers that already append ``-p <tool>`` and forward custom.sh flags.
 CUSTOM_WRAPPER_SCRIPTS = {
@@ -1208,8 +1227,9 @@ def run_pooled_annotation(run_config, config, groups, sentinel, log_path, *, env
     from itertools import zip_longest
     from samovar.seqio import _pooled_fastq, iter_fastq_records, fastq_record_id
     from samovar.annotation_io import pool_membership
-    from samovar.combine_tables import ingest_pooled_annotators
+    from samovar.combine_tables import ensure_combine_binary, ingest_pooled_annotators
 
+    ensure_combine_binary()
     ann = get_annotator_instance(run_config["type"], run_config, config)
     annotation_dir = Path(config["annotation_dir"])
     scratch = Path(config["output_dir"]) / ".tmp"
@@ -1251,10 +1271,9 @@ def run_pooled_annotation(run_config, config, groups, sentinel, log_path, *, env
             with pool_membership(members, workspace):
                 pass  # Validate identities before spending time in the external tool.
             report_folder = Path(config["output_dir"]) / "pools" / run_config["run_name"] / str(index)
-            if isinstance(ann, AssemblyAnnotator):
-                report_folder.mkdir(parents=True, exist_ok=True)
+            report_folder.mkdir(parents=True, exist_ok=True)
             expected = ann.get_expected_outputs(rows[0]["sample_id"] if isinstance(ann, AssemblyAnnotator) else "pool",
-                                                str(report_folder if isinstance(ann, AssemblyAnnotator) else folder))
+                                                str(report_folder))
             if isinstance(ann, AssemblyAnnotator):
                 from samovar.seqio import _library_scope
 
@@ -1286,7 +1305,8 @@ def run_pooled_annotation(run_config, config, groups, sentinel, log_path, *, env
                     import shutil
                     report = report_folder / path.name
                     report.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(path, report)
+                    if path != report:
+                        shutil.copyfile(path, report)
             outputs.append((raw[0], members))
         ingest_pooled_annotators(outputs, annotation_dir, sentinel, truth_table=config.get("truth_table") or None,
                                  require_complete=not isinstance(ann, AssemblyAnnotator),
