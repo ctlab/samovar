@@ -17,3 +17,5 @@ The package MultiQC report uses the same idea for its own score sections: one ba
 [multiqc/multiqc_report.html](multiqc/multiqc_report.html)
 
 The full run tree stays in `examples_outdir/benchmark/`. Databases stay in `examples_outdir/benchmark_db/`.
+
+For a separate CPU-only sizing experiment, see [Prediction memory budget](memory_budget.md).
