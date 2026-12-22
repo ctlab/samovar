@@ -434,19 +434,15 @@ def score(root, stage, config):
     result = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
     result.to_csv(dest / "profile_quality_scores.csv", index=False)
     if "f1" in result.columns:
-        from samovar.scores import render_scores
-        from samovar.viz_style import resolve_styles
+        from samovar.scores import save_scores_barplot
 
-        plot = result.copy()  # Undefined F1 does not invalidate the other metrics.
-        # Both backends use annotator as a category. Keep separate bars when
-        # a method has a score for more than one sample or gold standard.
-        plot["annotator"] = (
-            plot["annotator"].astype(str) + " / " + plot["sample"].astype(str)
-            + " / " + plot["ground_truth"].astype(str)
-        )
-        render_scores(
-            plot, dest / "profile_scores", resolve_styles(config.get("viz", {}).get("style")),
-            title=f"Profile comparison — {stage}",
+        plot = result.loc[result["f1"].notna()].copy()
+        if not plot.empty and plot["sample"].nunique() > 1:
+            plot["annotator"] = plot["annotator"].astype(str) + " " + plot["sample"].astype(str)
+        save_scores_barplot(
+            plot,
+            dest / "profile_scores.png",
+            title="Profile comparison",
             display={
                 "precision": "Precision",
                 "recall": "Recall",

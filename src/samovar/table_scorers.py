@@ -956,17 +956,17 @@ CANDIDATE_KEYS = (
 )
 
 
-def _table_plot_styles(config):
-    from samovar.viz_style import resolve_styles
-
-    style = config.get("viz", {}).get("style")
-    if style is None:
-        # Older configs selected table renderers via scoring_tools.
-        tools = config.get("scoring_tools") or []
-        tokens = [str(tool).strip().lower() for tool in tools]
-        style = ["opal" if t == "matplotlib" else t for t in tokens
-                 if t in {"altair", "cnsplots", "matplotlib"}] or None
-    return resolve_styles(style)
+def _viz_backend_wanted(name: str, config: Optional[Dict[str, Any]] = None) -> bool:
+    selected = (config or {}).get("scoring_tools")
+    if selected is None:
+        return True
+    tokens = {str(x).strip().lower().replace("-", "_") for x in selected if str(x).strip()}
+    if not tokens:
+        return True
+    viz = {"altair", "cnsplots", "matplotlib"}
+    if tokens & viz:
+        return name.lower().replace("-", "_") in tokens
+    return True
 
 
 def _grid_to_frame(grid: Dict[str, Dict[str, Any]], modes: Sequence[str]) -> pd.DataFrame:
@@ -1061,10 +1061,8 @@ def write_table_score_plots(
     dest: PathLike,
     config: Optional[Dict[str, Any]] = None,
 ) -> List[Path]:
-    """MultiQC JSON and selected plots for table scoring."""
-    from samovar.scores import SCORE_DISPLAY, render_scores
-    from samovar.viz_annotation import _altair_heatmap, _save_altair
-    from samovar.viz_style import render_plot
+    """MultiQC JSON plus optional cnsplots PNG / Altair HTML for table scoring."""
+    from samovar.scores import SCORE_DISPLAY, save_scores_altair, save_scores_barplot
     from samovar.stage_report import write_bargraph_mqc, write_heatmap_mqc, write_table_mqc
 
     out = Path(dest)
@@ -1073,7 +1071,12 @@ def write_table_score_plots(
     by_annotator = payload.get("by_annotator") or {}
     if not by_annotator and payload.get("candidates"):
         by_annotator = {"all": {"candidates": payload["candidates"], "score_matrix": {}}}
-    styles = _table_plot_styles(config or {})
+    want_png = _viz_backend_wanted("cnsplots", config) or _viz_backend_wanted("matplotlib", config)
+    want_html = _viz_backend_wanted("altair", config)
+    try:
+        import altair  # noqa: F401
+    except ImportError:
+        want_html = False
 
     all_rows: List[Dict[str, Any]] = []
     fallback_notes: List[str] = [
@@ -1081,8 +1084,6 @@ def write_table_score_plots(
         for mode, reason in (payload.get("unsupported") or {}).items()
     ]
     for annotator, block in by_annotator.items():
-        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(annotator)).strip("_") or "annotator"
-        title = f"Table score — {annotator}"
         if block.get("fallback_reason"):
             fallback_notes.append(
                 f"{annotator}: requested {block['requested_scorer']}, "
@@ -1099,6 +1100,7 @@ def write_table_score_plots(
         modes = list(grid.keys()) if grid else [str(r.get("mode")) for r in rows if r.get("mode")]
         if grid and modes:
             matrix = _grid_to_frame(grid, modes)
+            slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(annotator)).strip("_") or "annotator"
             mqc = out / f"TableScore_{slug}_mqc.json"
             finite = [v for v in matrix.to_numpy(dtype=float).ravel() if math.isfinite(v)]
             min_value = 0.0 if metric_name == "ks_statistic" else None
@@ -1118,11 +1120,34 @@ def write_table_score_plots(
                 min_value=min_value,
             )
             written.append(mqc)
-            written.extend(render_plot(
-                out / f"TableScore_{slug}", styles,
-                html=lambda path: _save_altair(_altair_heatmap(matrix, title, "Method", "Method"), path),
-                png=lambda path: _save_table_score_heatmap_png(matrix, path, title, "Method", "Method"),
-            ))
+            if want_png:
+                png = out / f"TableScore_{slug}.png"
+                try:
+                    _save_table_score_heatmap_png(
+                        matrix,
+                        png,
+                        f"Table score — {annotator}",
+                        "Method",
+                        "Method",
+                    )
+                    if png.is_file():
+                        written.append(png)
+                except Exception:
+                    pass
+            if want_html:
+                try:
+                    from samovar.viz_annotation import _altair_heatmap, _save_altair
+
+                    html = out / f"TableScore_{slug}.html"
+                    _save_altair(
+                        _altair_heatmap(matrix, f"Table score — {annotator}", "Method", "Method"),
+                        html,
+                        n_cells=int(matrix.size),
+                    )
+                    if html.is_file() or html.with_suffix(".json").is_file():
+                        written.append(html if html.is_file() else html.with_suffix(".json"))
+                except Exception:
+                    pass
         if rows:
             series: Dict[str, Dict[str, float]] = {metric_label: {}}
             for row in rows:
@@ -1134,7 +1159,7 @@ def write_table_score_plots(
                     continue
                 series[metric_label][mode] = float(val)
             if series[metric_label]:
-                bars = out / f"TableScore_{slug}_bars_mqc.json"
+                bars = out / f"TableScore_{re.sub(r'[^A-Za-z0-9._-]+', '_', str(annotator)).strip('_')}_bars_mqc.json"
                 write_bargraph_mqc(
                     series,
                     bars,
@@ -1143,12 +1168,29 @@ def write_table_score_plots(
                     xlab=metric_label,
                 )
                 written.append(bars)
-                values = series[metric_label]
-                plot_frame = pd.DataFrame({"annotator": list(values), metric_name: list(values.values())})
-                written.extend(render_scores(
-                    plot_frame, out / f"TableScore_{slug}_bars", styles,
-                    title=title, display={metric_name: metric_label},
-                ))
+            frame = pd.DataFrame(rows)
+            if not frame.empty and "mode" in frame.columns:
+                plot_frame = frame.rename(columns={"mode": "annotator"})
+                display = {metric_name: metric_label}
+                if want_png:
+                    try:
+                        save_scores_barplot(
+                            plot_frame,
+                            out / f"TableScore_{re.sub(r'[^A-Za-z0-9._-]+', '_', str(annotator)).strip('_')}_bars.png",
+                            title=f"Table score — {annotator}",
+                            display=display,
+                        )
+                    except Exception:
+                        pass
+                if want_html:
+                    try:
+                        save_scores_altair(
+                            plot_frame,
+                            out / f"TableScore_{re.sub(r'[^A-Za-z0-9._-]+', '_', str(annotator)).strip('_')}_bars.html",
+                            display=display,
+                        )
+                    except Exception:
+                        pass
 
     if all_rows:
         table_path = out / "TableScore_quality_scores_mqc.json"

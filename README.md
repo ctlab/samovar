@@ -117,26 +117,6 @@ samovar exec --output_dir samovar_out
 # -> interactive multiqc report
 ```
 
-### Plot styles
-
-`samovar prepare`, `samovar score annotators` and `samovar score profiles` use
-one style by default: Altair (HTML), then OPAL-style Matplotlib (`.opal.png`),
-then cnsplots (`.png`), in order of availability. Use `--viz-style cnsplots`
-for static figures with the original PNG filenames. See the [three example outputs](examples/scoring/README.md#one-score-table-three-styles).
-To render multiple styles from the same scores:
-
-```bash
-samovar score annotators --annotation-dir data/test_annotations --output-dir plots \
-    --rank none --full --viz-style altair opal
-# plots/quality_scores.csv, plots/scores.html, plots/scores.opal.png, ...
-```
-
-The equivalent YAML is `viz: {style: [altair, opal]}`. CLI styles override YAML;
-repeated styles are rendered once. Style selection does not enable the external
-OPAL scorer (`--viz-opal` on prepare, `--opal` on score), change CSV or MultiQC
-results, or combine per-read and profile scores. Use a fresh output directory to
-compare styles: existing files from earlier runs are not deleted.
-
 ### Saved run summary
 
 ```bash

@@ -52,33 +52,3 @@ def test_score_profiles_writes_the_profile_table(tmp_path):
     scores = pd.read_csv(tmp_path / "initial_annotations_plots" / "profile_quality_scores.csv")
     assert "kraken2" in set(scores["annotator"].astype(str))
     assert "A" in set(scores["sample"].astype(str))
-
-
-def test_score_styles_reuse_one_table_and_do_not_enable_opal(tmp_path, monkeypatch):
-    import samovar.scores as scores
-
-    ann = tmp_path / "annotations"
-    ann.mkdir()
-    (ann / "A.csv").write_text("seq,taxID_tool_0,true\nr1,562,562\nr2,9606,562\n")
-    args = ["annotators", "--annotation-dir", str(ann), "--rank", "none", "--output-dir"]
-    default = tmp_path / "default"
-    assert score_main([*args, str(default)]) == 0
-    assert (default / "scores.html").is_file()
-    assert not list(default.glob("*.png"))
-
-    calls = []
-    original = scores.score_annotators
-
-    def counted(*args, **kwargs):
-        calls.append(kwargs["opal"])
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(scores, "score_annotators", counted)
-    config = tmp_path / "config.yaml"
-    config.write_text("viz:\n  style: cnsplots\n")
-    multi = tmp_path / "multi"
-    assert score_main([*args, str(multi), "--config", str(config),
-                       "--viz-style", "altair", "opal", "opal"]) == 0
-    assert calls == [False]
-    assert {p.name for p in multi.glob("scores.*")} == {"scores.html", "scores.opal.png"}
-    assert (multi / "quality_scores.csv").read_bytes() == (default / "quality_scores.csv").read_bytes()

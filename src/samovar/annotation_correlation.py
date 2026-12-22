@@ -489,59 +489,76 @@ def spearman_annotation_correlation(
     return _fisher_mean(ordered, selected)
 
 
-def _save_heatmap_png(matrix: pd.DataFrame, path: Path, title: str) -> None:
-    import matplotlib.pyplot as plt
-    from matplotlib.colors import TwoSlopeNorm
+def _save_cns_heatmap(matrix: pd.DataFrame, path: Path, title: str) -> None:
+    try:
+        import cnsplots as cns
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import TwoSlopeNorm
 
-    fig, ax = plt.subplots(
-        figsize=(max(4.0, 0.38 * matrix.shape[1] + 2.2), max(4.0, 0.38 * matrix.shape[0] + 2.2))
-    )
-    values = matrix.to_numpy(dtype=float)
-    norm = TwoSlopeNorm(vmin=-1.0, vcenter=0.0, vmax=1.0)
-    im = ax.imshow(values, cmap="RdBu_r", norm=norm, origin="upper", aspect="auto")
-    ax.set_xticks(range(len(matrix.columns)))
-    ax.set_yticks(range(len(matrix.index)))
-    ax.set_xticklabels([str(c) for c in matrix.columns], rotation=90, fontsize=7)
-    ax.set_yticklabels([str(c) for c in matrix.index], fontsize=7)
-    ax.set_title(title)
-    plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Spearman ρ")
-    n = min(matrix.shape[0], 40)
-    if matrix.size <= 1600:
-        for i in range(n):
-            for j in range(min(matrix.shape[1], 40)):
-                val = values[i, j]
-                if val == val:
-                    ax.text(j, i, f"{val:.2f}", ha="center", va="center", fontsize=5)
-    fig.tight_layout()
-    fig.savefig(path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
+        fig, ax = plt.subplots(
+            figsize=(max(4.0, 0.38 * matrix.shape[1] + 2.2), max(4.0, 0.38 * matrix.shape[0] + 2.2))
+        )
+        values = matrix.to_numpy(dtype=float)
+        norm = TwoSlopeNorm(vmin=-1.0, vcenter=0.0, vmax=1.0)
+        im = ax.imshow(values, cmap="RdBu_r", norm=norm, origin="upper", aspect="auto")
+        ax.set_xticks(range(len(matrix.columns)))
+        ax.set_yticks(range(len(matrix.index)))
+        ax.set_xticklabels([str(c) for c in matrix.columns], rotation=90, fontsize=7)
+        ax.set_yticklabels([str(c) for c in matrix.index], fontsize=7)
+        ax.set_title(title)
+        plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Spearman ρ")
+        n = min(matrix.shape[0], 40)
+        if matrix.size <= 1600:
+            for i in range(n):
+                for j in range(min(matrix.shape[1], 40)):
+                    val = values[i, j]
+                    if val == val:
+                        ax.text(j, i, f"{val:.2f}", ha="center", va="center", fontsize=5)
+        fig.tight_layout()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        save = getattr(cns, "savefig", None)
+        if callable(save):
+            save(str(path))
+            try:
+                save(str(path.with_suffix(".svg")))
+            except Exception:
+                fig.savefig(path.with_suffix(".svg"), bbox_inches="tight")
+        else:
+            fig.savefig(path, dpi=150, bbox_inches="tight")
+            fig.savefig(path.with_suffix(".svg"), bbox_inches="tight")
+        plt.close(fig)
+    except Exception:
+        pass
 
 
 def _save_altair_heatmap(matrix: pd.DataFrame, path: Path, title: str) -> None:
-    from samovar.viz_annotation import _save_altair
-    import altair as alt
+    try:
+        import altair as alt
 
-    long = (
-        matrix.rename_axis("y")
-        .reset_index()
-        .melt(id_vars="y", var_name="x", value_name="rho")
-    )
-    chart = (
-        alt.Chart(long)
-        .mark_rect()
-        .encode(
-            x=alt.X("x:N", title="Column", sort=list(matrix.columns.astype(str))),
-            y=alt.Y("y:N", title="Column", sort=list(matrix.index.astype(str))),
-            color=alt.Color(
-                "rho:Q",
-                scale=alt.Scale(domain=[-1, 0, 1], scheme="redblue", reverse=True),
-                title="Spearman ρ",
-            ),
-            tooltip=["x", "y", "rho"],
+        long = (
+            matrix.rename_axis("y")
+            .reset_index()
+            .melt(id_vars="y", var_name="x", value_name="rho")
         )
-        .properties(title=title, width=max(180, 18 * matrix.shape[1]), height=max(180, 18 * matrix.shape[0]))
-    )
-    _save_altair(chart, path)
+        chart = (
+            alt.Chart(long)
+            .mark_rect()
+            .encode(
+                x=alt.X("x:N", title="Column", sort=list(matrix.columns.astype(str))),
+                y=alt.Y("y:N", title="Column", sort=list(matrix.index.astype(str))),
+                color=alt.Color(
+                    "rho:Q",
+                    scale=alt.Scale(domain=[-1, 0, 1], scheme="redblue", reverse=True),
+                    title="Spearman ρ",
+                ),
+                tooltip=["x", "y", "rho"],
+            )
+            .properties(title=title, width=max(180, 18 * matrix.shape[1]), height=max(180, 18 * matrix.shape[0]))
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        chart.save(str(path))
+    except Exception:
+        pass
 
 
 def write_spearman_correlation(
@@ -551,10 +568,8 @@ def write_spearman_correlation(
     stem: str = "spearman_correlation",
     section_name: str = "Spearman correlation",
     description: str = "",
-    styles=None,
 ) -> Dict[str, Any]:
-    """Write MultiQC heatmap JSON plus the selected figures."""
-    from samovar.viz_style import render_plot, resolve_styles
+    """Write MultiQC heatmap JSON plus optional altair / cnsplots figures."""
     from samovar.stage_report import write_heatmap_mqc
 
     folder = Path(dest)
@@ -578,11 +593,8 @@ def write_spearman_correlation(
         max_value=1,
         colstops=DIVERGING_COLSTOPS,
     )
-    render_plot(
-        folder / stem, resolve_styles(styles),
-        html=lambda path: _save_altair_heatmap(matrix, path, section_name),
-        png=lambda path: _save_heatmap_png(matrix, path, section_name),
-    )
+    _save_altair_heatmap(matrix, folder / f"{stem}.html", section_name)
+    _save_cns_heatmap(matrix, folder / f"{stem}.png", section_name)
     return {"matrix": matrix, "path": str(folder / f"{stem}_mqc.json")}
 
 
@@ -591,7 +603,6 @@ def plot_spearman_annotation_correlation(
     output_dir: PathLike,
     *,
     read_type: Optional[str] = None,
-    styles=None,
     max_feat: int = MAX_FEAT_COLUMNS,
     importance: Optional[pd.Series] = None,
     importance_dir: Optional[PathLike] = None,
@@ -628,7 +639,7 @@ def plot_spearman_annotation_correlation(
             "Columns are tax annotators, the top 20 feat_ columns, and true taxid when present."
         )
     write_spearman_correlation(
-        matrix, output_dir, stem=stem, section_name=title, description=description, styles=styles
+        matrix, output_dir, stem=stem, section_name=title, description=description
     )
     if len(per_sample) > 1:
         folder = Path(output_dir)
@@ -638,7 +649,7 @@ def plot_spearman_annotation_correlation(
     return matrix
 
 
-def refresh_spearman_heatmaps(run_dir: PathLike, *, styles=None) -> None:
+def refresh_spearman_heatmaps(run_dir: PathLike) -> None:
     """Rewrite Regenerated/Reprofiled Spearman heatmaps using saved feature importance."""
     from samovar.annotation_io import read_annotation_dir
     from samovar.viz_annotation import _strip_annotator_prefixes
@@ -661,4 +672,4 @@ def refresh_spearman_heatmaps(run_dir: PathLike, *, styles=None) -> None:
         if data.empty:
             continue
         work = _strip_annotator_prefixes(data)
-        plot_spearman_annotation_correlation(work, dest, importance=scores, styles=styles)
+        plot_spearman_annotation_correlation(work, dest, importance=scores)

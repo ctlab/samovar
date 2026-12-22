@@ -14,7 +14,6 @@ exec: {}
 effective_seeds: {}
 stage_configs: {}
 viz:
-  style: null
   full: false
   opal: false
   metrics_sample: 0

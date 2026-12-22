@@ -3123,7 +3123,6 @@ def bundle_multiqc(output_dir: PathLike, settings: Optional[Dict[str, Any]] = No
                 write_table_score_plots(
                     json.loads(candidate.read_text(encoding="utf-8")),
                     plots,
-                    config=_load_yaml(root / ".log" / "configs" / "config_scoring.yaml"),
                 )
                 break
 

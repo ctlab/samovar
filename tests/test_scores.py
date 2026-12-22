@@ -471,7 +471,6 @@ def test_viz_annotation_writes_scores_barplot(tmp_path, monkeypatch, opal):
         plot=False,
         rank="none",
         use_names=False,
-        styles=["cnsplots"],
         opal=opal,
     )
     assert "scores" in results

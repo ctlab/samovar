@@ -142,7 +142,6 @@ def test_viz_writes_opal_scores_plot(tmp_path):
         plot=False,
         rank="none",
         use_names=False,
-        styles=["cnsplots"],
         opal=True,
     )
     csv = pd.read_csv(out / "quality_scores.csv")

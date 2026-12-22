@@ -683,24 +683,19 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
     source = tmp_path / "viz.yaml"
     source.write_text(yaml.safe_dump({"input_dir": "/path/to/reads", "viz": {
         "full": True, "opal": True, "metrics_sample": 50000, "metrics": ["accuracy", "tnr"],
-        "style": "cnsplots",
     }}))
     args = argparse.Namespace(input_config=str(source), input_dir=None, output_dir=str(tmp_path / "run with spaces"),
                               cores=2, viz_full=False if override else None,
                               viz_opal=False if override else None,
-                              viz_style=["altair", "opal", "altair"] if override else None,
                               viz_metrics_sample=0 if override else None,
                               viz_metrics=["accuracy,f1"] if override else None)
     config = PipelineConfig.from_args(args)
     assert config.viz == {"full": not override, "opal": not override,
-                          "style": ["altair", "opal"] if override else ["cnsplots"],
                           "metrics_sample": 0 if override else 50000,
                           "metrics": ["accuracy", "f1"] if override else ["accuracy", "tnr"]}
     configs = config.generate_configs(config.output_dir)
     saved = yaml.safe_load(Path(configs["scoring"]).read_text())
     assert saved["viz"] == config.viz
-    for stage in ("annotation2iss", "reprofiling"):
-        assert yaml.safe_load(Path(configs[stage]).read_text())["viz"] == config.viz
     assert saved['consensus'] == config.consensus == {'strategy': 'abstain'}
     assert saved["cores"] == 2 and saved["seed"] == 42
     script = Path(config.generate_pipeline(config.output_dir)).read_text()
@@ -709,14 +704,12 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
     assert all(shlex.split(line)[-1] == configs["scoring"] for line in calls if configs["scoring"] in line)
     if override:
         argv = _argv_from_args("prepare", vars(args))
-        assert [argv[i+1] for i, flag in enumerate(argv) if flag == "--viz-style"] == args.viz_style
         assert "--no-viz-full" in argv and "--no-viz-opal" in argv
         assert argv[argv.index("--viz-metrics-sample") + 1] == "0"
         assert argv[argv.index("--viz-metrics") + 1] == "accuracy,f1"
 
 
 @pytest.mark.parametrize("viz", [{"metrics_sample": -1}, {"metrics_sample": 1.5},
-                                 {"style": []}, {"style": ["unknown"]}, {"style": False},
                                  {"opal": "false"}, {"metrics": "typo"}, {"typo": True}])
 def test_viz_settings_reject_invalid_values(viz):
     with pytest.raises(ValueError):
