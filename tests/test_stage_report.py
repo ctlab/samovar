@@ -344,6 +344,10 @@ def test_bundle_multiqc_includes_table_score(tmp_path):
     (dest / "table_selection.json").write_text(json.dumps(selection), encoding="utf-8")
     staged = bundle_multiqc(tmp_path)
     names = [p.name for p in staged.glob("*TableScore*_mqc.json")]
+    plots = tmp_path / "regenerated_annotations_plots"
+    assert (plots / "TableScore_kaiju.html").is_file()
+    assert (plots / "TableScore_kaiju_bars.html").is_file()
+    assert not list(plots.glob("TableScore_*.png"))
     assert any("TableScore_kaiju_mqc.json" in n for n in names)
     assert any("quality_scores" in n for n in names)
     heat = json.loads(next(p for p in staged.glob("*TableScore_kaiju_mqc.json")).read_text())

@@ -732,8 +732,8 @@ def _argv_from_args(stage: str, args: Mapping[str, Any]) -> List[str]:
         if value in (None, "", False, [], {}) or key in {"custom_cli_flags", "tool_flags"}:
             continue
         flag = f"--{key}" if not str(key).startswith("-") else str(key)
-        if stage == "prepare" and key == "viz_metrics":
-            flag = "--viz-metrics"
+        if stage == "prepare" and key in {"viz_metrics", "viz_style"}:
+            flag = "--" + key.replace("_", "-")
         if value is True:
             out.append(flag)
             continue

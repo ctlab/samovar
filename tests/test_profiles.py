@@ -973,7 +973,13 @@ def test_three_ground_truths_score_independently(tmp_path):
     })
     scores = pd.read_csv(tmp_path / "initial_annotations_plots" / "profile_quality_scores.csv")
     assert set(scores["ground_truth"]) == {"reads", "per-read-table", "profile_truth"}
+    assert scores["f1"].isna().sum() == 2
+    assert scores["bray_curtis"].notna().all()
     assert set(scores["annotator"]) == {"ext"}
+    chart = (tmp_path / "initial_annotations_plots" / "profile_scores.html").read_text()
+    assert "Profile comparison" in chart and "initial" in chart
+    for source in ("reads", "per-read-table", "profile_truth"):
+        assert f"ext / A / {source}" in chart
     presence = truth.with_name("presence.csv")
     presence.write_text("taxid,N_A\n562,1\n", encoding="utf-8")
     assert score(tmp_path, "initial", {
@@ -1025,7 +1031,8 @@ def test_profile_comparison_includes_annotators_on_each_stage(tmp_path, monkeypa
         assert set(scores["annotator"]) == {"kraken2", "ext"}
         assert set(scores.loc[scores["annotator"] == "kraken2", "rank"]) == {"taxid"}
         assert set(scores.loc[scores["annotator"] == "ext", "rank"]) == {"species"}
-        assert (child / f"{stage}_annotations_plots" / "profile_scores.png").is_file()
+        assert (child / f"{stage}_annotations_plots" / "profile_scores.html").is_file()
+        assert not (child / f"{stage}_annotations_plots" / "profile_scores.png").exists()
         assert not (child / f"{stage}_profiles" / "kraken2.csv").exists()
         read = score_annotators(table, ["taxID_kraken2_0"], include_consensus=False)
         assert "ext" not in set(read["annotator"].astype(str))

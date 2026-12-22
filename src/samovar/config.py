@@ -1504,7 +1504,7 @@ class PipelineConfig:
         if not isinstance(viz, dict):
             raise ValueError("viz must be a mapping")
         viz = dict(viz)
-        for key in ("full", "opal", "metrics_sample", "metrics"):
+        for key in ("full", "opal", "metrics_sample", "metrics", "style"):
             value = getattr(args, f"viz_{key}", None)
             if value is not None:
                 viz[key] = value
@@ -1717,6 +1717,7 @@ class PipelineConfig:
 
         # Generate annotation2iss config
         annotation2iss_config = {
+            'viz': self.viz,
             'annotation_dir': str(base_path / 'initial_annotations'),
             'observed_abundance_dir': str(base_path / 'initial_abundance'),
             'abundance_dir': str(base_path / 'regenerated' / '.regenerated_abundance'),
@@ -1820,6 +1821,7 @@ class PipelineConfig:
         configs["qc"] = str(qc_path)
 
         reprofiling_config = {
+            'viz': self.viz,
             'output_dir': str(base_path / 'reprofiled_annotations'),
             'initial_dir': str(base_path / 'initial_annotations'),
             'regenerated_path': str(

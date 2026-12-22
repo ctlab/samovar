@@ -678,6 +678,23 @@ def _panel_ylim(vals: np.ndarray) -> tuple:
     return (min(0.0, data_min) - pad, max(data_max, 0.0) + pad)
 
 
+def render_scores(table, stem, styles, *, title, display=None):
+    """Render the same score table in each requested style."""
+    from samovar.viz_style import render_plot
+
+    if table.empty:
+        return []
+    if "read_type" in table.columns:
+        main = table[table["read_type"].astype(str).str.strip().str.lower() == "all"]
+        if not main.empty:
+            table = main
+    return render_plot(
+        stem, styles,
+        html=lambda path: save_scores_altair(table, path, display=display, title=title),
+        png=lambda path: save_scores_barplot(table, path, display=display, title=title),
+    )
+
+
 def save_scores_barplot(
     table: pd.DataFrame,
     path,
@@ -694,19 +711,11 @@ def save_scores_barplot(
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    from samovar.viz_annotation import _setup_cns
-
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if table is None or table.empty:
         return
-    if "read_type" in table.columns:
-        main = table[table["read_type"].astype(str).str.strip().str.lower() == "all"]
-        if not main.empty:
-            table = main
-
     labels = display or SCORE_DISPLAY
-    _setup_cns()
     metrics = [m for m in labels if m in table.columns]
     if not metrics:
         return
@@ -901,16 +910,10 @@ def format_r2_caption(r2: float, rank: Optional[str] = None) -> str:
     )
 
 
-def save_scores_altair(table: pd.DataFrame, path, display: Optional[Dict[str, str]] = None) -> None:
-    from pathlib import Path
+def save_scores_altair(table: pd.DataFrame, path, display=None, title="Annotation quality") -> None:
+    import altair as alt
+    from samovar.viz_annotation import _save_altair
 
-    path = Path(path)
-    if table is None or table.empty:
-        return
-    try:
-        import altair as alt
-    except ImportError:
-        return
     long = scores_long(table, display=display)
     chart = (
         alt.Chart(long)
@@ -922,16 +925,9 @@ def save_scores_altair(table: pd.DataFrame, path, display: Optional[Dict[str, st
             xOffset="label:N",
             tooltip=["annotator", "label", "score"],
         )
-        .properties(title="Annotation quality")
+        .properties(title=title)
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        chart.save(str(path))
-    except Exception:
-        try:
-            path.with_suffix(".json").write_text(chart.to_json())
-        except Exception:
-            pass
+    _save_altair(chart, path)
 
 
 RANK_SCHEMA = "kraken2-rank-v1"

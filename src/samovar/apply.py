@@ -369,6 +369,7 @@ def _viz_and_score(
             show_top=0,
             rank="none",
             types=("f1", "R2", "cv", "scores") if viz["full"] else ("scores",),
+            styles=viz["style"],
             opal=viz["opal"],
             metrics_sample=viz["metrics_sample"],
             metrics=viz["metrics"],

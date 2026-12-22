@@ -1,6 +1,6 @@
 """Python analog of ``R/viz_annotation.R``.
 
-Publication PNGs use cnsplots (+ matplotlib). Interactive HTML uses Altair.
+Interactive HTML uses Altair. Static PNGs use Matplotlib with OPAL or cnsplots styling.
 Rank remapping is in-memory only; combined CSVs on disk stay at exact taxIDs.
 """
 
@@ -15,6 +15,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from samovar.viz_style import add_viz_style_argument, normalize_styles, render_plot, resolve_styles
 from samovar.annotation_io import annotator_columns, read_annotation_dir
 from samovar.annotation_columns import is_feat_column, is_tax_column
 from samovar.parse_annotators import (
@@ -41,7 +42,7 @@ def normalize_viz_config(settings=None) -> dict:
     """Validate the shared prepare/workflow visualization settings."""
     from samovar.scores import LEGACY_CLOSED_SET_F1, SCORE_COLUMNS, _PURITY_COLUMNS, _RATE_COLUMNS
 
-    out = dict(full=False, opal=False, metrics_sample=0, metrics=None)
+    out = dict(full=False, opal=False, metrics_sample=0, metrics=None, style=None)
     if settings is not None:
         if not isinstance(settings, dict):
             raise ValueError("viz must be a mapping")
@@ -49,6 +50,7 @@ def normalize_viz_config(settings=None) -> dict:
         if unknown:
             raise ValueError(f"Unknown viz setting(s): {', '.join(sorted(unknown))}")
         out.update(settings)
+    out["style"] = normalize_styles(out["style"])
     for key in ("full", "opal"):
         if not isinstance(out[key], bool):
             raise ValueError(f"viz.{key} must be true or false")
@@ -88,27 +90,7 @@ def _use_agg_backend() -> None:
 
 
 def require_viz_backend() -> str:
-    """Return ``cnsplots`` (preferred) or ``altair``.
-
-    Pipeline plots need at least one of these. ``./install.sh`` installs both
-    via pyproject; a compute node without either must fail rather than skip.
-    """
-    try:
-        import cnsplots  # noqa: F401
-
-        return "cnsplots"
-    except ImportError:
-        pass
-    try:
-        import altair  # noqa: F401
-
-        return "altair"
-    except ImportError:
-        pass
-    raise RuntimeError(
-        "Visualization requires cnsplots (preferred) or altair. "
-        "Reinstall with ./install.sh or: pip install 'cnsplots>=0.6.0' altair"
-    )
+    return resolve_styles()[0]
 
 
 def _setup_cns():
@@ -439,7 +421,6 @@ def _save_heatmap_png(
     name_map: Dict[str, str],
     italic: bool,
 ) -> None:
-    cns = _setup_cns()
     import matplotlib.pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap
 
@@ -520,14 +501,9 @@ def _save_heatmap_png(
 
 
 def _save_scatter_png(table: pd.DataFrame, path: Path, title: str, caption: str) -> None:
-    cns = _setup_cns()
     import matplotlib.pyplot as plt
 
-    if cns is not None and hasattr(cns, "figure"):
-        cns.figure(220, 220)
-        ax = plt.gca()
-    else:
-        _, ax = plt.subplots(figsize=(8, 8))
+    _, ax = plt.subplots(figsize=(8, 8))
     x = table["pred_n"].to_numpy(dtype=float)
     y = table["true_n"].to_numpy(dtype=float)
     ratio = np.log10((y + 1e-9) / (x + 1e-9))
@@ -572,14 +548,9 @@ def _save_scatter_png(table: pd.DataFrame, path: Path, title: str, caption: str)
 
 
 def _save_confidence_png(df: pd.DataFrame, path: Path, title: str) -> None:
-    cns = _setup_cns()
     import matplotlib.pyplot as plt
 
-    if cns is not None and hasattr(cns, "figure"):
-        cns.figure(240, 180)
-        ax = plt.gca()
-    else:
-        _, ax = plt.subplots(figsize=(8, 6))
+    _, ax = plt.subplots(figsize=(8, 6))
     taxa = list(df["y"].astype(str).unique())
     data = [df.loc[df["y"].astype(str) == t, "x"].dropna().to_numpy() for t in taxa]
     try:
@@ -594,12 +565,17 @@ def _save_confidence_png(df: pd.DataFrame, path: Path, title: str) -> None:
     ax.set_ylabel("taxID")
     ax.set_title(title)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if cns is not None and hasattr(cns, "savefig"):
-        cns.savefig(str(path))
-    else:
-        plt.tight_layout()
-        plt.savefig(path, dpi=150, bbox_inches="tight")
-    plt.close("all")
+    plt.tight_layout()
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(ax.figure)
+
+
+def _altair_confidence(df, title):
+    import altair as alt
+
+    return alt.Chart(df).mark_boxplot(outliers=False).encode(
+        x=alt.X("x:Q", title="confidence"), y=alt.Y("y:N", title="taxID")
+    ).properties(title=title)
 
 
 def _altair_heatmap(matrix: pd.DataFrame, title: str, xlabel: str, ylabel: str):
@@ -636,17 +612,12 @@ def _altair_scatter(table: pd.DataFrame, title: str):
     )
 
 
-def _save_altair(chart, path: Path, n_cells: int = 0) -> None:
-    if n_cells > 2500:
-        return
+def _save_altair(chart, path: Path) -> None:
+    import altair as alt
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
+    with alt.data_transformers.disable_max_rows():
         chart.save(str(path))
-    except Exception:
-        try:
-            path.with_suffix(".json").write_text(chart.to_json())
-        except Exception:
-            pass
 
 
 def _pivot_matrix(counts: pd.DataFrame, x_col: str, y_col: str, x_levels: List[str], y_levels: List[str]) -> pd.DataFrame:
@@ -674,6 +645,7 @@ def viz_annotation(
     metrics: Optional[Sequence[str]] = None,
     seed: int = 42,
     threads: Optional[int] = None,
+    styles: Optional[Sequence[str]] = None,
 ) -> dict:
     """Mirror ``viz_annotation()`` in R: F1 / R2 / CV / confidence / scores plots."""
     results: dict = {}
@@ -681,6 +653,7 @@ def viz_annotation(
         return results
     out_dir = Path(output_dir) if output_dir else None
     if out_dir:
+        styles = resolve_styles(styles)
         out_dir.mkdir(parents=True, exist_ok=True)
 
     rank_key = "" if rank is None else str(rank).lower()
@@ -762,8 +735,7 @@ def viz_annotation(
     if types & {"scores", "score", "purity"}:
         from samovar.scores import (
             purity_by_taxon,
-            save_scores_altair,
-            save_scores_barplot,
+            render_scores,
             score_annotators,
         )
 
@@ -774,12 +746,10 @@ def viz_annotation(
         if out_dir and not scores_table.empty:
             scores_table.to_csv(out_dir / "quality_scores.csv", index=False)
             caption_rank = f" ({rank_used})" if rank_used else ""
-            save_scores_barplot(
-                scores_table,
-                out_dir / "scores.png",
-                title=f"Annotation quality{caption_rank}",
-            )
-            save_scores_altair(scores_table, out_dir / "scores.html")
+            title = f"Annotation quality{caption_rank}"
+            if out_dir.name.endswith("_annotations_plots"):
+                title += " — " + out_dir.name.removesuffix("_annotations_plots")
+            render_scores(scores_table, out_dir / "scores", styles, title=title)
             if truth_frame is not None and metrics is not None and set(metrics) & {"accuracy_purity", "f1_purity"}:
                 taxon_frames = []
                 tools = tool_annotators(annotators)
@@ -849,12 +819,10 @@ def viz_annotation(
             matrix = _trim_matrix(_pivot_matrix(counts, "true", "pred", true_levels, pred_levels))
             gglist[name] = {"f1": f1, "metrics": std, "matrix": matrix}
             if out_dir:
-                png = out_dir / f"F1_{name}.png"
-                _save_heatmap_png(matrix, png, name, taxid_xlab, taxid_ylab, caption, name_map, italic)
-                _save_altair(
-                    _altair_heatmap(matrix, name, taxid_xlab, taxid_ylab),
-                    out_dir / f"F1_{name}.html",
-                    n_cells=int(matrix.size),
+                render_plot(
+                    out_dir / f"F1_{name}", styles,
+                    html=lambda path: _save_altair(_altair_heatmap(matrix, name, taxid_xlab, taxid_ylab), path),
+                    png=lambda path: _save_heatmap_png(matrix, path, name, taxid_xlab, taxid_ylab, caption, name_map, italic),
                 )
                 from samovar.stage_report import write_heatmap_mqc
 
@@ -917,8 +885,11 @@ def viz_annotation(
                 continue
             gglist[name] = {"r2": r2, "table": table}
             if out_dir:
-                _save_scatter_png(table, out_dir / f"R2_{name}.png", name, format_r2_caption(r2, rank_used))
-                _save_altair(_altair_scatter(table, name), out_dir / f"R2_{name}.html")
+                render_plot(
+                    out_dir / f"R2_{name}", styles,
+                    html=lambda path: _save_altair(_altair_scatter(table, name), path),
+                    png=lambda path: _save_scatter_png(table, path, name, format_r2_caption(r2, rank_used)),
+                )
                 from samovar.stage_report import write_scatter_mqc
 
                 write_scatter_mqc(
@@ -957,7 +928,7 @@ def viz_annotation(
 
         if out_dir:
             matrix = plot_spearman_annotation_correlation(
-                work, out_dir, importance_dir=out_dir, full_table=spearman_full, threads=threads
+                work, out_dir, importance_dir=out_dir, full_table=spearman_full, threads=threads, styles=styles
             )
         else:
             from samovar.annotation_correlation import spearman_annotation_correlation
@@ -974,6 +945,7 @@ def viz_annotation(
                         sub,
                         out_dir,
                         read_type=rt,
+                        styles=styles,
                         importance_dir=out_dir,
                         full_table=spearman_full,
                         threads=threads,
@@ -992,7 +964,12 @@ def viz_annotation(
                 tmp = tmp[tmp["y"].isin(top)]
             gglist[match] = tmp
             if out_dir:
-                _save_confidence_png(tmp, out_dir / f"confidence_{match}.png", f"{match} confidence")
+                title = f"{match} confidence"
+                render_plot(
+                    out_dir / f"confidence_{match}", styles,
+                    html=lambda path: _save_altair(_altair_confidence(tmp, title), path),
+                    png=lambda path: _save_confidence_png(tmp, path, title),
+                )
         results["confidence"] = gglist
 
     return results
@@ -1012,6 +989,7 @@ def compare_annotations(
     metrics: Optional[Sequence[str]] = None,
     seed: int = 42,
     threads: Optional[int] = None,
+    styles: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """CLI analog of ``workflow/compare_annotations.R``."""
     from samovar.annotation_correlation import (
@@ -1034,7 +1012,6 @@ def compare_annotations(
             Path(csv_file).parent.mkdir(parents=True, exist_ok=True)
             data.to_csv(csv_file, index=False)
         return data
-    require_viz_backend()
     tax_cols = [c for c in data.columns if is_tax_column(c)]
     if not tax_cols:
         print(
@@ -1057,6 +1034,7 @@ def compare_annotations(
         split=split,
         rank=rank,
         spearman_full=spearman_full,
+        styles=styles,
         opal=opal,
         metrics_sample=metrics_sample,
         metrics=metrics,
@@ -1079,6 +1057,7 @@ def _viz_from_args(args):
             config = yaml.safe_load(handle) or {}
     settings = normalize_viz_config(config.get("viz"))
     for key, value in (
+        ("style", args.viz_style),
         ("full", args.full),
         ("opal", args.opal),
         ("metrics_sample", args.viz_metrics_sample),
@@ -1101,6 +1080,7 @@ def _run_annotator_compare(args, config, viz) -> None:
         rank=args.rank,
         split=args.split,
         spearman_full=True if args.spearman_full else None,
+        styles=viz["style"],
         opal=viz["opal"],
         metrics_sample=viz["metrics_sample"],
         metrics=viz["metrics"],
@@ -1122,6 +1102,7 @@ def _add_annotator_score_flags(parser) -> None:
     parser.add_argument("--threads", "--cores", type=int, default=None,
                         help="Native Spearman threads; scalar metrics use vectorized counts")
     parser.add_argument("--seed", type=int, default=None)
+    add_viz_style_argument(parser)
     parser.add_argument("--viz-metrics", action="append", default=None,
                         help="Comma-separated score column names; all or none")
     parser.add_argument(
@@ -1176,6 +1157,7 @@ def score_profiles_main(argv=None) -> int:
     parser.add_argument("--config", help="Stage YAML containing a viz mapping")
     parser.add_argument("--full", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--opal", action=argparse.BooleanOptionalAction, default=None)
+    add_viz_style_argument(parser)
     parser.add_argument("--viz-metrics", action="append", default=None)
     parser.add_argument("--viz-metrics-sample", type=int, default=None)
     args = parser.parse_args(argv)

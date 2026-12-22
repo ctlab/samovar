@@ -584,15 +584,15 @@ def _plot_dir_from_config(config: Dict[str, Any]) -> Path:
     return output / "feature_importance_plots"
 
 
-def _write_optional_plots(table: pd.DataFrame, dest: Path, model_name: str) -> List[str]:
-    written: List[str] = []
+def _write_optional_plots(table: pd.DataFrame, dest: Path, model_name: str, styles) -> List[str]:
+    from samovar.viz_style import render_plot, resolve_styles
+
     if table.empty:
-        return written
-    plot_df = table.head(40).copy()
-    html_path = dest / f"feature_importance_{_slug(model_name)}.html"
-    png_path = dest / f"feature_importance_{_slug(model_name)}.png"
-    svg_path = dest / f"feature_importance_{_slug(model_name)}.svg"
-    try:
+        return []
+    plot_df = table.head(40)
+    title = f"Feature importance ({model_name})"
+
+    def html(path):
         import altair as alt
 
         chart = (
@@ -603,38 +603,21 @@ def _write_optional_plots(table: pd.DataFrame, dest: Path, model_name: str) -> L
                 y=alt.Y("feature:N", sort="-x", title="Feature"),
                 tooltip=["feature", "importance", "native", "permutation", "source"],
             )
-            .properties(title=f"Feature importance ({model_name})", height=max(120, 16 * len(plot_df)))
+            .properties(title=title, height=max(120, 16 * len(plot_df)))
         )
-        chart.save(str(html_path))
-        written.append(str(html_path))
-    except Exception:
-        pass
-    try:
-        import cnsplots as cns
+        chart.save(str(path))
 
-        cns.figure(width=420, height=max(180, 18 * len(plot_df)))
-        bar = getattr(cns, "barplot", None) or getattr(cns, "bar", None)
-        if callable(bar):
-            try:
-                bar(data=plot_df, x="importance", y="feature")
-            except TypeError:
-                bar(plot_df["importance"], plot_df["feature"])
-        else:
-            import matplotlib.pyplot as plt
+    def png(path):
+        import matplotlib.pyplot as plt
 
-            plt.barh(plot_df["feature"][::-1], plot_df["importance"][::-1])
-        save = getattr(cns, "savefig", None)
-        if callable(save):
-            save(str(png_path))
-            try:
-                save(str(svg_path))
-                written.append(str(svg_path))
-            except Exception:
-                pass
-        written.append(str(png_path))
-    except Exception:
-        pass
-    return written
+        fig, ax = plt.subplots(figsize=(7, max(3, 0.3 * len(plot_df))))
+        ax.barh(plot_df["feature"][::-1], plot_df["importance"][::-1])
+        ax.set_title(title)
+        fig.savefig(path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+
+    stem = dest / f"feature_importance_{_slug(model_name)}"
+    return [str(path) for path in render_plot(stem, resolve_styles(styles), html=html, png=png)]
 
 
 def _slug(text: str) -> str:
@@ -653,6 +636,7 @@ def write_feature_importance_outputs(
     *,
     model_name: str = "best",
     description: str = "",
+    styles=None,
 ) -> Dict[str, Any]:
     from samovar.stage_report import write_bargraph_mqc, write_table_mqc
 
@@ -687,7 +671,7 @@ def write_feature_importance_outputs(
         parent_name="Feature importance",
         ymin=0,
     )
-    extras = _write_optional_plots(table, folder, model_name)
+    extras = _write_optional_plots(table, folder, model_name, styles)
     payload = {
         "model": model_name,
         "n_features": int(len(table)),
@@ -725,6 +709,7 @@ def score_feature_importance(
         dest,
         model_name=model_name,
         description=str(cfg.get("description") or ""),
+        styles=cfg.get("viz", {}).get("style"),
     )
     artifact = Path(cfg.get("output_dir") or dest)
     if artifact.name == "reprofiled_annotations" or cfg.get("copy_next_to_model"):
@@ -846,7 +831,7 @@ def maybe_score_reprofiler(
         root = out.parent if out.name == "reprofiled_annotations" else out
         from samovar.annotation_correlation import refresh_spearman_heatmaps
 
-        refresh_spearman_heatmaps(root)
+        refresh_spearman_heatmaps(root, styles=cfg.get("viz", {}).get("style"))
     except Exception as exc:
         print(f"[spearman] refresh skipped: {exc}", file=sys.stderr)
     return payloads

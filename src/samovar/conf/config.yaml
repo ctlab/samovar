@@ -11,6 +11,7 @@ generate: {}
 prepare: {}
 exec: {}
 viz:
+  style: null
   full: false
   opal: false
   metrics_sample: 0

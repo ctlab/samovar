@@ -104,6 +104,8 @@ def test_score_writes_multiqc_json(tmp_path):
     text = bars.read_text()
     assert '"plot_type": "bargraph"' in text
     assert "samovar_feature_importance" in text
+    assert len(payload["plots"]) == 1
+    assert payload["plots"][0].endswith(".html")
     assert payload["n_features"] >= 1
     table = importance_table(
         model=model,

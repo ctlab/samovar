@@ -1332,7 +1332,7 @@ def install_status_rows() -> List[Dict[str, Any]]:
         row(
             "viz backend",
             required=True,
-            role="Pipeline plots (cnsplots or altair)",
+            role="Pipeline plots (altair, matplotlib or cnsplots)",
             path=viz or None,
             config_key="",
             install="pip install 'cnsplots>=0.6.0' altair",

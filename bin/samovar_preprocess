@@ -215,6 +215,9 @@ def main():
             '`none` disables them. Import with `samovar tools import --type scoring`.'
         ),
     )
+    from samovar.viz_style import add_viz_style_argument
+
+    add_viz_style_argument(parser)
     parser.add_argument('--viz-full', action=argparse.BooleanOptionalAction, default=None,
                         help='Add F1/R2/correlation plots (default: scores only)')
     parser.add_argument('--viz-opal', action=argparse.BooleanOptionalAction, default=None,
@@ -661,7 +664,7 @@ def main():
         "initial_ground_truth_table", "regenerated-metagenomes", "regenerated_metagenomes",
         "to", "to-mpa", "to-cami", "to-kraken2", "to-kreport", "to-abundance",
         "taxdump", "taxonomy",
-        "viz-full", "no-viz-full", "viz-opal", "no-viz-opal", "viz-metrics", "viz-metrics-sample",
+        "viz-style", "viz-full", "no-viz-full", "viz-opal", "no-viz-opal", "viz-metrics", "viz-metrics-sample",
     }
     from samovar.tool_spec import load_custom_flags, _norm_flag
 
