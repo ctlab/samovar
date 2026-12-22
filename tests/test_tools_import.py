@@ -26,6 +26,115 @@ def _tool_row(tools: dict, name: str):
     raise KeyError(name)
 
 
+def test_ensure_database_download_reuse_and_no_download(tmp_path, monkeypatch, capsys):
+    from samovar.paths import load_config
+
+    config = tmp_path / "install.json"
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(config))
+    dest = tmp_path / "database with spaces"
+    write_config({"databases": {"kraken2": {"tiny": {
+        "path": str(dest), "lazy-download": 'mkdir -p "$PREFIX/index"; for f in hash taxo opts; do printf index > "$PREFIX/index/$f.k2d"; done',
+    }}}}, also_repo_build=False)
+    monkeypatch.setattr("samovar.tools_import.update_config",
+                        lambda updates, **kwargs: update_config(updates, also_repo_build=False))
+    argv = ["--ensure", "--type", "database", "--tool", "kraken2", "--name", "tiny"]
+    assert import_main([*argv, "--no-download"]) == 1
+    assert not dest.exists()
+    assert import_main(argv) == 0
+    first = (dest / "index/hash.k2d").stat().st_mtime_ns
+    assert import_main([*argv, "--no-download"]) == 0
+    assert (dest / "index/hash.k2d").stat().st_mtime_ns == first
+    from samovar.db_spec import lookup_database_record
+    assert lookup_database_record(load_config(), "kraken2", "tiny")["path"] == str(dest / "index")
+    assert str(dest / "index") in capsys.readouterr().out
+    assert import_main(["--ensure", "--no-download", "--type", "database", "--tool", "kraken2",
+                        "--name", "existing", "--exec-path", str(dest / "index")]) == 0
+    assert lookup_database_record(load_config(), "kraken2", "existing")["path"] == str(dest / "index")
+
+
+@pytest.mark.parametrize("recipe", ["exit 7", 'printf partial > "$PREFIX/hash.k2d"'])
+def test_ensure_database_rejects_failed_or_incomplete_download(tmp_path, monkeypatch, recipe):
+    config = tmp_path / "install.json"
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(config))
+    write_config({"databases": {"kraken2": {"tiny": {
+        "path": str(tmp_path / "db"), "lazy-download": recipe,
+    }}}}, also_repo_build=False)
+    before = config.read_bytes()
+    assert import_main(["--ensure", "--type", "database", "--tool", "kraken2", "-n", "tiny"]) == 1
+    assert config.read_bytes() == before
+
+
+def test_import_metaphlan_records_bowtie_dependencies(tmp_path, monkeypatch):
+    metaphlan = tmp_path / "metaphlan"
+    metaphlan.write_text("#!/bin/sh\nexit 0\n")
+    metaphlan.chmod(metaphlan.stat().st_mode | stat.S_IEXEC)
+    bowtie = tmp_path / "bowtie2"
+    build = tmp_path / "bowtie2-build"
+    for binary in (bowtie, build):
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    found = {"bowtie2": str(bowtie), "bowtie2-build": str(build)}
+    monkeypatch.setattr(
+        "samovar.install_ask.companion_executable",
+        lambda primary, name: found.get(name, ""),
+    )
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(cfg))
+    write_config({"root": str(tmp_path), "tools": {}}, also_repo_build=False)
+    monkeypatch.setattr(
+        "samovar.tools_import.update_config",
+        lambda updates, also_repo_build=True: update_config(updates, also_repo_build=False),
+    )
+    assert import_main(["-n", "metaphlan", "-t", "annotator", "--exec-path", str(metaphlan)]) == 0
+    tools = json.loads(cfg.read_text())["tools"]
+    bowtie_row = parse_tool_entry(_tool_row(tools, "bowtie2"), "bowtie2")
+    build_row = parse_tool_entry(_tool_row(tools, "bowtie2-build"), "bowtie2-build")
+    assert bowtie_row[2] == str(bowtie.resolve())
+    assert bowtie_row[3] == "aligner"
+    assert build_row[2] == str(build.resolve())
+    assert build_row[3] == "aligner"
+
+
+def test_import_megahit_records_plain_core(tmp_path, monkeypatch):
+    megahit = tmp_path / "megahit"
+    core = tmp_path / "megahit_core_no_hw_accel"
+    for binary in (megahit, core):
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(cfg))
+    write_config({"root": str(tmp_path), "tools": {}}, also_repo_build=False)
+    monkeypatch.setattr(
+        "samovar.tools_import.update_config",
+        lambda updates, also_repo_build=True: update_config(updates, also_repo_build=False),
+    )
+    assert import_main(["-n", "megahit", "-t", "assembler", "--exec-path", str(megahit)]) == 0
+    tools = json.loads(cfg.read_text())["tools"]
+    row = parse_tool_entry(_tool_row(tools, "megahit_core_no_hw_accel"), "megahit_core_no_hw_accel")
+    assert row[2] == str(core.resolve())
+    assert row[3] == "assembler"
+
+
+def test_import_hybrid_dictionary_is_stored(tmp_path, monkeypatch):
+    binary = tmp_path / "myasm"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(cfg))
+    write_config({"root": str(tmp_path), "tools": {}}, also_repo_build=False)
+    assert import_main([
+        "-n", "customasm", "-t", "assembler", "--exec-path", str(binary),
+        "--hybrid", "illumina=short:pe,ont=long:ont",
+    ]) == 0
+    tools = json.loads(cfg.read_text())["tools"]
+    row = _tool_row(tools, "customasm")
+    assert row["hybrid"]["roles"] == {"illumina": "short:pe", "ont": "long:ont"}
+    assert import_main([
+        "-n", "customasm", "-t", "assembler", "--exec-path", str(binary),
+        "--hybrid", "illumina=short:pe; echo hi",
+    ]) == 1
+
+
 def test_import_tool_writes_config(tmp_path, monkeypatch):
     binary = tmp_path / "mykaiju"
     binary.write_text("#!/bin/sh\nexit 0\n")
@@ -502,6 +611,23 @@ def test_import_pytest_accepts_identity_table(tmp_path, monkeypatch):
     assert rc == 0
     spec = parse_tool_entry(_tool_row(json.loads(cfg.read_text())["tools"], "echo_tab"), "echo_tab")
     assert spec[3] == "table_reads_generator"
+
+
+def test_contract_pytest_uses_configured_python(tmp_path, monkeypatch):
+    from samovar import tool_contracts
+    monkeypatch.setattr("samovar.paths.python_path", lambda: "/configured/python")
+    monkeypatch.setattr(tool_contracts, "_contract_repo_root", lambda: tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_tool_contracts.py").write_text("def test_dummy(): pass\n")
+    captured = {}
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return __import__("subprocess").CompletedProcess(command, 0, stdout="passed", stderr="")
+    monkeypatch.setattr(tool_contracts.subprocess, "run", fake_run)
+    monkeypatch.setitem(tool_contracts.GROUP_TO_TESTNODE, "annotator", "tests/test_tool_contracts.py::test_dummy")
+    tool_contracts.run_contract_pytest(str(tmp_path / "tool.py"), "annotator")
+    assert captured["command"][:3] == ["/configured/python", "-m", "pytest"]
 
 
 def test_import_pytest_maps_every_importable_group_to_one_contract_test():
@@ -982,3 +1108,21 @@ def test_reserved_builtin_names_are_rejected_and_remove_deletes_them(tmp_path, m
     )
     merged_bare = {bare_tool_name(key) for key in merged["tools"]}
     assert "linear" not in merged_bare and "keep" in merged_bare
+def test_import_pytest_does_not_change_non_executable_tool_permissions(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(cfg))
+    write_config({"root": str(tmp_path), "tools": {}}, also_repo_build=False)
+    monkeypatch.setattr(
+        "samovar.tools_import.update_config",
+        lambda updates, also_repo_build=True: update_config(updates, also_repo_build=False),
+    )
+    binary = tmp_path / "native-tool"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    before = binary.stat().st_mode
+    rc = import_main([
+        "-n", "native_assembler", "--type", "assembler",
+        "--exec-path", str(binary), "--pytest",
+    ])
+    assert rc != 0
+    assert binary.stat().st_mode == before
+    assert "native_assembler" not in (json.loads(cfg.read_text()).get("tools") or {})

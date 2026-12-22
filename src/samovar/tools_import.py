@@ -312,6 +312,25 @@ def remove_imported_tool(name: str, *, also_repo_build: bool = True) -> str:
     return name
 
 
+def hybrid_from_cli(items: Optional[Sequence[str]]) -> Optional[dict]:
+    """Parse --hybrid. A bare flag asks on a terminal and errors otherwise."""
+    if not items:
+        return None
+    from samovar.tool_contracts import parse_hybrid_dictionary
+
+    given = [str(item) for item in items if str(item or "").strip()]
+    if len(given) != len(items):
+        if not sys.stdin.isatty():
+            raise ValueError("noninteractive --hybrid needs role=slot pairs")
+        print("hybrid role=slot, one pair per line; empty line ends", file=sys.stderr)
+        while True:
+            line = input().strip()
+            if not line:
+                break
+            given.append(line)
+    return parse_hybrid_dictionary(given)
+
+
 def import_tool(
     *,
     name: str,
@@ -325,6 +344,7 @@ def import_tool(
     flags_translate: str = "",
     mem_mb: Optional[int] = None,
     version: str = "",
+    hybrid: Optional[dict] = None,
     also_repo_build: bool = True,
     bibtex: Optional[list] = None,
     bibtex_file: Optional[list] = None,
@@ -370,6 +390,7 @@ def import_tool(
         flags_translate=flags_translate or None,
         version=str(version or "").strip() or None,
         citation=citation_refs or None,
+        hybrid=hybrid,
     )
     if glob:
         kwargs["inputs"] = glob
@@ -455,6 +476,38 @@ def import_database(
     update_config({"databases": cfg.get("databases") or {}}, also_repo_build=also_repo_build)
     stored = lookup_database_record(load_config(), annotator, rec.get("name") or db_name) or rec
     return stored
+
+
+def ensure_database(*, tool: str, name: str, path: str = "", url: str = "", download: bool = True) -> str:
+    """Reuse this catalog index, or run its stored download recipe and register it."""
+    from samovar.db_spec import lazy_download_for, lookup_database_record, ready_catalog_database
+    from samovar.paths import user_config_dir
+
+    cfg = load_config()
+    rec = lookup_database_record(cfg, tool, name) or {}
+    dest = Path(path or rec.get("path") or (user_config_dir() / "databases" / tool / name)).expanduser().absolute()
+    candidate = {"databases": {tool: {name: {"path": str(dest)}}}}
+    ready = ready_catalog_database(tool, name, cfg) or ready_catalog_database(tool, name, candidate)
+    if ready:
+        if str(rec.get("path") or "") != ready:
+            import_database(name=name, tool=tool, exec_path=ready, flags=str(rec.get("flags") or ""),
+                            lazy_download=str(rec.get("lazy-download") or ""), url=url or str(rec.get("url") or ""))
+        return ready
+    if not download:
+        raise FileNotFoundError(f"Database {tool}/{name} is not installed; download is disabled")
+    recipe = rec.get("lazy-download") or lazy_download_for(tool, name, str(rec.get("_version") or ""), url or rec.get("url") or "")
+    if not recipe:
+        raise ValueError(f"Database {tool}/{name} has no download recipe; build or import it first")
+    dest.mkdir(parents=True, exist_ok=True)
+    # Recipes use PREFIX, as in reproduction bundles; their logs are not CLI data.
+    subprocess.run(["/bin/bash", "-e", "-c", recipe], env={**os.environ, "PREFIX": str(dest)},
+                   stdout=2, check=True)
+    ready = ready_catalog_database(tool, name, candidate)
+    if not ready:
+        raise ValueError(f"Download did not produce a usable {tool}/{name} index at {dest}")
+    import_database(name=name, tool=tool, exec_path=ready,
+                    flags=str(rec.get("flags") or ""), lazy_download=recipe, url=url or str(rec.get("url") or ""))
+    return ready
 
 
 def format_import_status(cfg: Optional[dict] = None) -> str:
@@ -553,6 +606,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="List imported tools and databases (also: samovar import status).",
     )
+    parser.add_argument("--ensure", action="store_true",
+                        help="Reuse a named database or download and register its stored/official recipe.")
+    parser.add_argument("--no-download", action="store_true",
+                        help="With --ensure, fail if the named database is not already installed.")
     parser.add_argument(
         "--remove",
         action="store_true",
@@ -674,6 +731,18 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--hybrid",
+        action="append",
+        nargs="?",
+        const="",
+        default=None,
+        help=(
+            "Native hybrid role=slot pairs, repeatable. Slots: short:pe, short:se, "
+            "long:ont, long:pacbio. Example: --hybrid illumina=short:pe --hybrid ont=long:ont. "
+            "A bare --hybrid asks on a terminal. Empty and NA filter rows and are not native hybrid."
+        ),
+    )
+    parser.add_argument(
         "--pytest",
         action="store_true",
         help=(
@@ -748,6 +817,18 @@ def main(argv: Optional[list] = None) -> int:
     if args.status:
         print(format_status())
         return 0
+    if args.ensure:
+        if not is_database_type(args.type) or not args.tool or not args.name:
+            parser.error("--ensure requires --type database, --tool and --name")
+        try:
+            print(ensure_database(tool=args.tool, name=args.name, path=args.exec_path,
+                                  url=args.url, download=not args.no_download))
+            return 0
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+    if args.no_download:
+        parser.error("--no-download requires --ensure")
     if args.remove:
         if not str(args.name or "").strip():
             parser.error("-n/--name is required with --remove")
@@ -828,6 +909,11 @@ def main(argv: Optional[list] = None) -> int:
         extra_file = str(getattr(args, "lazy_install_file", "") or "").strip()
         if extra_file:
             lazy = "@" + extra_file
+        try:
+            hybrid = hybrid_from_cli(getattr(args, "hybrid", None))
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         spec = import_tool(
             name=args.name,
             tool_type=args.type,
@@ -842,12 +928,30 @@ def main(argv: Optional[list] = None) -> int:
             version=args.version,
             bibtex=list(getattr(args, "bibtex", None) or []),
             bibtex_file=list(getattr(args, "bibtex_file", None) or []),
+            hybrid=hybrid,
         )
+        from samovar.install_ask import ASK_TOOLS, companion_executable, companion_tool
+
+        parent = next((tool for tool in ASK_TOOLS if tool.name == args.name or args.name in tool.which), None)
+        if parent is not None and parent.name in {"metaphlan", "megahit"}:
+            for companion in parent.companions:
+                if lookup_tool_record(load_config(), companion) is not None:
+                    continue
+                found = companion_executable(dest, companion)
+                if not found:
+                    print(f"  {companion}: not found next to {args.name} or on PATH")
+                    continue
+                import_tool(
+                    name=companion,
+                    tool_type=companion_tool(parent, companion).type,
+                    env=args.env if Path(found).parent == Path(dest).parent else "",
+                    exec_name=companion,
+                    exec_path=found,
+                )
+                print(f"  recorded tools.{companion} -> {found}")
     except (ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    from samovar.main_config import lookup_tool_record
-    from samovar.paths import load_config
 
     rec = lookup_tool_record(load_config(), args.name) or {}
     print(f"Imported tools.{args.name} = {rec}")

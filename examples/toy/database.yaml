@@ -1,0 +1,8 @@
+# Intentional toy-only taxon gaps are selected by --example-omit.
+input_dir:
+  - data/test_genomes/meta
+  - data/test_genomes/host
+output_dir: examples_outdir/toy/.database/database_prep
+mutation_rate: 0.02
+include_percent: 70.0
+fetch_missing: false

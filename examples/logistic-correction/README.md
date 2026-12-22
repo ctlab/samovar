@@ -11,28 +11,21 @@ are divided by 0.98.
 bash examples/logistic-correction/pipeline.sh
 ```
 
-Compared on the completed [realistic](../realistic/) run (NCBI genomes, public
-Kraken2 `standard_8GB` + Kaiju RefSeq, 4 × 8000 reads). Same annotations, two
-exports — not a second ISS pass. L1 is classified taxids only (relative
-abundance vs `true`). R² is SAMOVAR’s count formula
-`1 − Σ(n̂_t − n_t)² / Σ(n_t − n̄)²` (classified taxids, mean over samples).
-Positive `delta_L1` / `delta_R2` means logistic is closer to truth.
+The comparison reuses completed annotations and the existing trained model. It
+fits per-taxon recall on regenerated annotations and evaluates raw and corrected
+profiles against initial per-read truth. Regenerated truth is never substituted
+for missing initial truth.
 
-| annotator | L1 raw | L1 logistic |   Δ L1 | R² raw | R² logistic |  Δ R² |
-| --------- | -----: | ----------: | ------: | ------: | -----------: | ------: |
-| kaiju     |  1.469 |       1.448 |  +0.021 |   0.154 |        0.027 | −0.127 |
-| kraken2   |  0.630 |       0.750 | −0.120 |   0.660 |        0.612 | −0.048 |
-| SAMOVAR   |  0.636 |       0.677 | −0.041 |   0.660 |        0.602 | −0.058 |
-
-Kaiju’s relative profile is slightly closer after correction (L1), but count-scale
-R² falls: logistic inflates taxa on the original samples. Kraken2 and the
-ensemble were already the better profiles; recall fitted on the regenerated mix
-over-inflates some taxa (worse L1 and R²).
+`comparison.csv`, `comparison_L1.png` and `comparison_R2.png` use the canonical
+profile scorer on classified relative abundances, averaged over shared samples.
+Positive `delta_L1` / `delta_R2` means the correction is closer to initial truth;
+a correction is not guaranteed to improve held-out data. Undefined R² stays NaN.
 
 `SAMOVAR_TOY=1` uses the toy Kraken2/Kaiju indexes. If `examples_outdir/realistic`
 already has annotations, the script reuses that run and only rewrites exports.
 
 ```bash
+samovar score correction --output-dir RUN --dest figures
 samovar prepare --output_dir RUN --export logistic   # default
 samovar prepare --output_dir RUN --export none       # raw counts
 samovar prepare --output_dir RUN --no-export         # skip the stage

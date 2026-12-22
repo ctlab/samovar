@@ -5,7 +5,7 @@ change models or sample scores when memory is tight. For a wide probability
 matrix and little headroom, try `SAMOVAR_PREDICT_CHUNK=2048` and measure RSS on
 the target allocation. This is a starting point, not a new global threshold:
 for 32 classes the cap reduced peak RSS by only 18 MiB and cost about 6% in
-prediction time on the current checkout. For 256 classes the same cap reduced
+prediction time on `bc1101b`. For 256 classes the same cap reduced
 peak RSS from 417.5 to 217.0 MiB at the same budget.
 
 `SAMOVAR_MEM_MB` sizes work, **not** a hard limit on process RSS. On `bc1101b`
@@ -46,7 +46,8 @@ both revisions (one output digest per class count). The separate threaded
 regression test permits `1e-14` absolute roundoff for confidence only.
 
 Measured on Linux, Ryzen 5 7530U, Python 3.12.3, NumPy 2.5.5, pandas 2.3.3,
-scikit-learn 1.10.0. `bc1101b` denotes the current prediction and memory code.
+scikit-learn 1.10.0. The measurements predate the 0.17 merge. To reproduce the second revision,
+use the same `git archive` procedure with `bc1101b` instead of `dc68418`.
 Times on a shared machine are indicative, not a throughput guarantee.
 
 | Classes | Budget | Batches × max rows* | dc68418 MiB / s | bc1101b MiB / s |

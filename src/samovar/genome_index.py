@@ -10,6 +10,7 @@ the install config pointed at by ``build/config_path``.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import os
 import re
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 PathLike = Union[str, os.PathLike]
 
 ACCESSION_RE = re.compile(r"^(GC[AF]_\d+(?:\.\d+)?)$", re.IGNORECASE)
+_EMBEDDED_ACCESSION_RE = re.compile(r"GC[AF]_\d+(?:\.\d+)?", re.IGNORECASE)
 FOLDER_ID = "samovar_database"
 TEST_FOLDER_ID = "test"
 TEST_TAXID_SUFFIX = "_test"
@@ -440,20 +442,39 @@ def _write_data_map(data: Dict[str, List[str]]) -> None:
     update_config({"genomes": block})
 
 
+def _gzip_magic(path: Path) -> bool:
+    try:
+        with path.open("rb") as raw:
+            return raw.read(2) == b"\x1f\x8b"
+    except OSError:
+        return False
+
+
 def stage_into_dir(src: PathLike, dest_dir: PathLike) -> Path:
-    """Hardlink (fallback: copy) a processed FASTA into ``dest_dir`` under ``{acc}.fa.gz``."""
+    """Link a genome into ``dest_dir``.
+
+    A real gzip file is named ``{acc}.fa.gz``. A plain FASTA keeps its own
+    suffix so a ``.gz`` name is never a copy of uncompressed text.
+    """
     src_path = ensure_gzip_fasta(_as_path(src))
     dest = _as_path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    target = dest / processed_filename(accession_from_fasta(src_path))
-    try:
-        same = src_path.resolve() == target.resolve()
-    except OSError:
-        same = str(src_path) == str(target)
-    if same:
-        return target
-    publish_genome_file(src_path, target)
-    return target
+    acc = accession_from_fasta(src_path)
+    if _gzip_magic(src_path):
+        from samovar.genome_cache import place_genome
+
+        name = processed_filename(acc)
+        target = dest / name
+        if target.exists() and not os.path.samefile(src_path, target):
+            raise FileExistsError(f"Genome view already contains a different reference: {target}")
+        return place_genome(src_path, dest, acc, dest_name=name)
+    suffixes = list(src_path.suffixes)
+    if suffixes and suffixes[-1].lower() == ".gz":
+        suffixes = suffixes[:-1]
+    name = f"{acc}{''.join(suffixes)}" if suffixes else f"{acc}.fna"
+    from samovar.genome_cache import place_genome
+
+    return place_genome(src_path, dest, acc, dest_name=name)
 
 
 def numeric_taxid_for(ident: str, cfg: Optional[Dict[str, Any]] = None) -> str:
@@ -480,6 +501,63 @@ def numeric_taxid_for(ident: str, cfg: Optional[Dict[str, Any]] = None) -> str:
     return ident
 
 
+def _positive_ncbi_taxid(value: str) -> str:
+    text = str(value or "").strip().split(".")[0]
+    if text.isdigit() and int(text) > 0:
+        return text
+    return ""
+
+
+def _header_taxid(path: Path) -> str:
+    from samovar.seqio import fasta_handle
+
+    with fasta_handle(path) as handle:
+        for line in handle:
+            if line.startswith(">"):
+                match = re.search(r"taxid:([0-9]+)(?=[|\s]|$)", line, re.IGNORECASE)
+                return _positive_ncbi_taxid(match.group(1) if match else "")
+    return ""
+
+
+def resolve_reference_taxid(path: PathLike, accession_lookup=None) -> str:
+    """Positive NCBI taxid for one reference FASTA.
+
+    Digits at the start of a longer filename are not evidence. A header
+    ``taxid:`` tag, an accession in the name, and a filename that is itself a
+    taxid must agree when more than one of them resolves.
+    """
+    src = _as_path(path)
+    stem = sequence_stem(src)
+    if stem.endswith("-processed"):
+        stem = stem[: -len("-processed")]
+    found: Dict[str, str] = {}
+    header = _header_taxid(src)
+    if header:
+        found["header"] = header
+    accession = stem if is_assembly_accession(stem) else ""
+    if not accession:
+        match = _EMBEDDED_ACCESSION_RE.search(stem)
+        if match:
+            accession = match.group(0)
+    if accession:
+        catalog = _positive_ncbi_taxid(numeric_taxid_for(accession))
+        if not catalog and not header and accession_lookup is not None:
+            catalog = _positive_ncbi_taxid(accession_lookup(accession))
+        if catalog:
+            found["accession"] = catalog
+    elif _is_ncbi_taxid(stem) or is_test_taxid(stem):
+        found["filename"] = stem.split(".")[0] if _is_ncbi_taxid(stem) else stem
+    values = set(found.values())
+    if len(values) > 1:
+        detail = ", ".join(f"{key}={found[key]}" for key in sorted(found))
+        raise ValueError(f"Ambiguous NCBI taxid for {src.name}: {detail}")
+    if not values:
+        raise ValueError(
+            f"Unknown NCBI taxid for {src}: a leading number in the filename is not a taxid"
+        )
+    return next(iter(values))
+
+
 def numeric_taxid_from_fasta(path: PathLike) -> str:
     """Resolve a genome through the catalog or its first FASTA header (no NCBI)."""
     from samovar.seqio import fasta_handle
@@ -496,6 +574,48 @@ def numeric_taxid_from_fasta(path: PathLike) -> str:
     return ""
 
 
+def _file_sha256(path: Path, *, decompress: bool = False) -> str:
+    import gzip
+
+    digest = hashlib.sha256()
+    with (gzip.open(path, 'rb') if decompress and is_gzip_path(path) else path.open("rb")) as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _same_catalog_file(src: Path, accession: str, cfg: Dict[str, Any]) -> bool:
+    """True when this file is already the catalog copy for ``accession``."""
+    rec = indexed_record(accession, cfg)
+    if rec is None:
+        return False
+    name = (list(rec[1]) + [""] * 4)[3]
+    catalog = processed_storage_dir(cfg) / (name or processed_filename(accession))
+    if not catalog.is_file():
+        return False
+    try:
+        if src.resolve() == catalog.resolve():
+            return True
+    except OSError:
+        if str(src) == str(catalog):
+            return True
+    try:
+        if src.stat().st_size != catalog.stat().st_size:
+            return False
+    except OSError:
+        return False
+    return _file_sha256(src) == _file_sha256(catalog)
+
+
+def _store_genome_block(cfg: Dict[str, Any], block: Dict[str, Any], *, persist: bool) -> None:
+    if persist:
+        from samovar.paths import update_config
+
+        update_config({"genomes": block})
+    else:
+        cfg["genomes"] = block
+
+
 def index_processed_file(
     path: PathLike,
     *,
@@ -504,12 +624,16 @@ def index_processed_file(
     move_to: Optional[Path] = None,
     taxid: str = "",
     species_taxid: str = "",
+    cfg: Optional[Dict[str, Any]] = None,
+    persist: bool = True,
 ) -> Path:
     """Gzip if needed, optionally move into ``move_to``, and record in config."""
     from samovar.main_config import folder_map, genomes_block
-    from samovar.paths import load_config, update_config
+    from samovar.paths import load_config
 
     src = _as_path(path)
+    if cfg is None:
+        cfg = load_config()
     from samovar.genome_cache import is_bundled_test_genomes_path
 
     if is_bundled_test_genomes_path(src):
@@ -532,7 +656,6 @@ def index_processed_file(
         taxid_key = as_test_taxid(
             str(taxid or species_taxid or accession or accession_from_fasta(src) or src.stem)
         )
-        cfg = load_config()
         block = genomes_block(cfg) or {}
         data = genome_data_map(cfg)
         for stale in [k for k in list(data) if k in {taxid_key, numeric_taxid_stem(taxid_key)}]:
@@ -540,7 +663,7 @@ def index_processed_file(
                 data.pop(stale, None)
         data[taxid_key] = [taxid_key, taxid_key, TEST_FOLDER_ID, rel]
         block["data"] = data
-        update_config({"genomes": block})
+        _store_genome_block(cfg, block, persist=persist)
         logger.info("Recorded test genome %s -> %s (not copied into the library)", taxid_key, src)
         return src
 
@@ -565,7 +688,6 @@ def index_processed_file(
         fid = dest_dir.parent.name or "lib"
         if fid in reserved:
             fid = f"lib_{abs(hash(str(dest_dir.resolve())))}"
-    cfg = load_config()
     block = genomes_block(cfg) or {}
     proc = folder_map(block.get("processed"))
     proc[fid] = str(dest_dir)
@@ -595,7 +717,7 @@ def index_processed_file(
         data.pop(key, None)
     data[taxid_key] = [species or organism, acc, fid, dest.name]
     block["data"] = data
-    update_config({"genomes": block})
+    _store_genome_block(cfg, block, persist=persist)
     logger.info("Indexed %s (%s) -> %s", taxid_key, acc, src)
     return src
 
@@ -619,6 +741,8 @@ def catalog_processed_genome(
     species_taxid: str = "",
     keep_src: bool = True,
     stage_dir: Optional[PathLike] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    persist: bool = True,
 ) -> Path:
     """Copy/hardlink ``path`` into ``samovar_database/processed`` and update config.
 
@@ -655,6 +779,8 @@ def catalog_processed_genome(
         taxid=taxid,
         species_taxid=species_taxid,
         move_to=store,
+        cfg=cfg,
+        persist=persist,
     )
     if stage_dir:
         return stage_into_dir(indexed, stage_dir)
@@ -665,26 +791,33 @@ def harvest_run_genomes(output_dir: PathLike) -> int:
     """Index processed FASTAs under a run dir into the install catalog."""
     if not catalog_enabled():
         return 0
+    from samovar.paths import load_config, update_config
+
+    cfg = load_config()
     counted = 0
-    roots = [
-        _as_path(output_dir) / ".genomes",
-    ]
     seen = set()
-    for root in roots:
-        for path in iter_processed_fastas(root):
-            try:
-                key = str(path.resolve())
-            except OSError:
-                key = str(path)
-            if key in seen:
+    for path in iter_processed_fastas(_as_path(output_dir) / ".genomes"):
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            acc = accession_from_fasta(path)
+            if _same_catalog_file(path, acc, cfg):
                 continue
-            seen.add(key)
-            try:
-                catalog_processed_genome(path, keep_src=True, stage_dir=path.parent)
-                counted += 1
-            except Exception:
-                logger.warning("Could not catalog %s", path, exc_info=True)
+            catalog_processed_genome(
+                path, keep_src=True, stage_dir=path.parent, cfg=cfg, persist=False,
+            )
+            counted += 1
+        except Exception:
+            logger.warning("Could not catalog %s", path, exc_info=True)
     if counted:
+        from samovar.main_config import genomes_block
+
+        update_config({"genomes": genomes_block(cfg)})
         logger.info("Harvested %s processed genome(s) into the install catalog", counted)
     return counted
 

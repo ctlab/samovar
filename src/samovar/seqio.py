@@ -14,7 +14,7 @@ import shutil
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, Iterator, List, Optional, Sequence, TextIO, Tuple, Union
+from typing import Any, Iterable, Iterator, List, Mapping, Optional, Sequence, TextIO, Tuple, Union
 
 PathLike = Union[str, os.PathLike]
 
@@ -434,6 +434,65 @@ def fastq_record_id(header: str) -> str:
     return strip_mate_suffix(token)
 
 
+def normalize_single_end_read_ids(directory: PathLike) -> List[Path]:
+    """Strip one shared trailing ``/1`` or ``/2`` from single-end working copies.
+
+    A file with an R2 mate is a pair and is left unchanged. A file that contains
+    both ``/1`` and ``/2`` holds different reads and is left unchanged. ``r/10``
+    is not a mate mark. A symlink is replaced by a new file; its target is not
+    written. The ``taxid:`` token stays in the id.
+    """
+    directory = as_path(directory)
+    if not directory.is_dir():
+        return []
+    written: List[Path] = []
+    for path in list_r1_files(directory):
+        sample = sample_name_from_r1(path)
+        if find_fastq_mate(directory, sample, "R2") is not None:
+            continue
+        if _rewrite_uniform_mate_suffix(path):
+            written.append(path)
+    return written
+
+
+def _record_id(header: str) -> str:
+    token = header[1:] if header.startswith("@") else header
+    return token.split()[0].strip()
+
+
+def _header_without_mate_suffix(header: str) -> str:
+    newline = "\n" if header.endswith("\n") else ""
+    raw = header[:-1] if newline else header
+    prefix = "@" if raw.startswith("@") else ""
+    body = raw[1:] if prefix else raw
+    token, sep, rest = body.partition(" ")
+    return f"{prefix}{strip_mate_suffix(token)}{sep}{rest}{newline}"
+
+
+def _rewrite_uniform_mate_suffix(path: Path) -> bool:
+    suffix = ""
+    stripped = []
+    for header, _, _, _ in iter_fastq_records(path):
+        token = _record_id(header)
+        mark = token[-2:] if len(token) >= 2 and token[-2] == "/" and token[-1] in "12" else ""
+        if mark and suffix and mark != suffix:
+            return False
+        if mark:
+            suffix = mark
+        stripped.append(strip_mate_suffix(token))
+    if not suffix or len(set(stripped)) != len(stripped):
+        return False
+    temp = path.with_name(path.name + ".se-id")
+    with open_text(temp, "wt") as handle:
+        for header, seq, plus, qual in iter_fastq_records(path):
+            handle.write(_header_without_mate_suffix(header))
+            handle.write(seq)
+            handle.write(plus)
+            handle.write(qual)
+    temp.replace(path)
+    return True
+
+
 def iter_fastq_records(path: PathLike) -> Iterator[Tuple[str, str, str, str]]:
     """Yield ``(header, seq, plus, qual)`` lines, including their newlines.
 
@@ -460,6 +519,354 @@ def iter_fastq_records(path: PathLike) -> Iterator[Tuple[str, str, str, str]]:
             if not plus.startswith("+"):
                 raise ValueError(f"FASTQ record at {target}:{line_no} is missing the + line")
             yield header, seq, plus, qual
+
+
+INTERLEAVED_GROUPS = ("illumina", "bgi", "mgi", "ont", "wgsim", "nanosim3", "art")
+
+
+def normalize_interleaved_groups(raw: Any) -> List[str]:
+    """Group tokens marked paired-in-one-file. Empty input is no groups."""
+    if raw in (None, "", False):
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw)
+    parts = [part for item in items for part in str(item).replace(",", " ").split()]
+    groups: List[str] = []
+    known = set(INTERLEAVED_GROUPS)
+    for item in parts:
+        name = str(item).strip().lower()
+        if not name or name in groups:
+            continue
+        if name not in known:
+            raise ValueError(
+                f"Unknown interleaved group {name!r}. "
+                f"Use one of: {', '.join(INTERLEAVED_GROUPS)}"
+            )
+        groups.append(name)
+    return groups
+
+
+def _interleaved_mate(header: str) -> Optional[int]:
+    """Read mate from /1 or /2 and CASAVA's whitespace-delimited field."""
+    fields = header.strip().split()
+    token = fields[0] if fields else ""
+    suffix = int(token[-1]) if len(token) >= 2 and token[-2:] in ("/1", "/2") else None
+    field = int(fields[1][0]) if len(fields) > 1 and re.match(r"^[12]:", fields[1]) else None
+    if suffix is not None and field is not None and suffix != field:
+        raise ValueError(f"Conflicting FASTQ mate markers in {header.strip()!r}")
+    return suffix if suffix is not None else field
+
+
+def _publish_interleaved_pairs(path: Path, directory: Path, sample: str) -> Tuple[Path, Path]:
+    """Write R1/R2 beside ``path`` only after every record pair validates."""
+    ext = ".fastq.gz" if path.name.endswith(".gz") else ".fastq"
+    r1 = directory / f"{sample}_R1{ext}"
+    r2 = directory / f"{sample}_R2{ext}"
+    if r1.exists() or r2.exists():
+        raise ValueError(f"Partial deinterleave for {path}: {r1.name} / {r2.name}")
+    with tempfile.TemporaryDirectory(prefix=".deinterleave-", dir=directory) as tmp:
+        left_path, right_path = Path(tmp) / r1.name, Path(tmp) / r2.name
+        count = 0
+        with open_text(left_path, "wt") as left, open_text(right_path, "wt") as right:
+            records = iter_fastq_records(path)
+            for first in records:
+                second = next(records, None)
+                if second is None:
+                    raise ValueError(
+                        f"Interleaved FASTQ {path} has an odd number of records; paired ends need a positive even count"
+                    )
+                count += 2
+                a, b = first[0], second[0]
+                a_id, b_id = fastq_record_id(a), fastq_record_id(b)
+                a_mate, b_mate = _interleaved_mate(a), _interleaved_mate(b)
+                if a_id != b_id or a_mate not in (None, 1) or b_mate not in (None, 2):
+                    raise ValueError(
+                        f"Interleaved FASTQ {path}: records {count - 1} and {count} "
+                        f"are not mates in R1/R2 order: {a.strip()!r}, {b.strip()!r}"
+                    )
+                left.writelines(first)
+                right.writelines(second)
+        if not count:
+            raise ValueError(f"Interleaved FASTQ {path} is empty; paired ends need a positive even count")
+        left_path.replace(r1)
+        right_path.replace(r2)
+    _park_interleaved(path, directory)
+    return r1, r2
+
+
+def _unmarked_is_interleaved(path: Path, sample: str) -> bool:
+    """True when an unpaired file is already paired mates.
+
+    Explicit ``/1`` then ``/2`` is enough. Identical consecutive ids are enough
+    only for a known technology suffix. A broken mate order is an error.
+    Anything else stays single-end.
+    """
+    tail = _CAMISIM_TECH_TAIL.search(sample)
+    group = tail.group(1).lower() if tail else ""
+    named = group in set(INTERLEAVED_GROUPS)
+    saw_one = saw_two = False
+    count = 0
+    records = iter_fastq_records(path)
+    for first in records:
+        second = next(records, None)
+        count += 1
+        if second is None:
+            if saw_one and saw_two:
+                raise ValueError(
+                    f"Interleaved FASTQ {path} has an odd number of records; paired ends need a positive even count"
+                )
+            return False
+        a_mate, b_mate = _interleaved_mate(first[0]), _interleaved_mate(second[0])
+        saw_one = saw_one or a_mate == 1 or b_mate == 1
+        saw_two = saw_two or a_mate == 2 or b_mate == 2
+        a_id, b_id = fastq_record_id(first[0]), fastq_record_id(second[0])
+        mates = a_id == b_id and a_mate in (None, 1) and b_mate in (None, 2)
+        if not mates:
+            if saw_one and saw_two:
+                raise ValueError(
+                    f"Interleaved FASTQ {path}: records are not mates in R1/R2 order: "
+                    f"{first[0].strip()!r}, {second[0].strip()!r}"
+                )
+            return False
+        if not (saw_one and saw_two) and not named:
+            return False
+    return count > 0 and (saw_one and saw_two or named)
+
+
+def _library_scope(sample, library):
+    """Injective scope for libraries whose names can contain our separators."""
+    from urllib.parse import quote
+
+    escape = lambda value: quote(str(value), safe="").replace("_", "%5F")
+    return f"{escape(sample)}__{escape(library)}"
+
+
+def validate_annotation_routing(routing):
+    if not isinstance(routing or {}, dict):
+        raise ValueError("routing must be a mapping of initial/regenerated stages")
+    for stage, tools in (routing or {}).items():
+        if stage not in {"initial", "regenerated"} or not isinstance(tools, dict):
+            raise ValueError("routing stages must be initial or regenerated tool mappings")
+        for name, route in tools.items():
+            if not isinstance(route, dict) or set(route) != {"pool"} or route["pool"] != "pool":
+                raise ValueError(f"routing {stage}/{name} requires pool: pool")
+
+
+def configure_pool_groups(config, groups):
+    """Derive the existing manifest pool column from explicit sample groups."""
+    if groups is None:
+        return
+    if not isinstance(groups, dict):
+        raise ValueError("pool_groups requires a mapping")
+    if not config.reads_rows:
+        if (Path(config.output_dir) / ".generate" / "generate.sh").is_file():
+            return  # Generation runs before setup_reads; validate its manifest then.
+        raise ValueError("pool_groups requires a reads manifest or a prepared generate")
+    assignments = {}
+    samples = {row["sample_id"] for row in config.reads_rows}
+    for pool, members in groups.items():
+        if not isinstance(members, list) or not members:
+            raise ValueError(f"pool {pool!r} requires a nonempty list of sample IDs")
+        for sample in map(str, members):
+            if sample not in samples or sample in assignments:
+                raise ValueError(f"unknown or repeated pool sample {sample!r}")
+            assignments[sample] = str(pool)
+    if set(assignments) != samples:
+        raise ValueError("mixed pooled and unpooled samples are not supported")
+    from samovar.config import write_reads_manifest
+
+    config.reads_rows = [{**row, "pool": assignments[row["sample_id"]]} for row in config.reads_rows]
+    target = Path(config.output_dir).resolve() / ".log" / "inputs" / "pooled_reads_manifest.tsv"
+    config.reads_manifest = write_reads_manifest(str(target), config.reads_rows)
+
+
+def validate_routing_resume(config):
+    """Never reinterpret an existing CAT using a different pooling selection."""
+    import yaml
+
+    root = Path(config.output_dir)
+    for stage, filename in (("initial", "config_init.yaml"), ("regenerated", "config_reannotate.yaml")):
+        previous = root / ".log" / "configs" / filename
+        if not previous.is_file():
+            continue
+        old = yaml.safe_load(previous.read_text()) or {}
+        routing = config.routing or {}
+        selected = routing.get(stage, routing.get('initial', {}) if stage == 'regenerated' else {})
+        changed = (old.get("routing") or {}) != selected
+        if stage == "initial" and "pool_groups" in old:
+            changed = changed or old["pool_groups"] != config.pool_groups
+        if changed and (any((root / f"{stage}_annotations").glob("*.csv")) or
+                        any((root / f"{stage}_reports").glob("*.ingested"))):
+            raise ValueError(f"{stage} routing changed after annotation; use a fresh run directory")
+
+
+def stage_pool_groups(manifest, output_dir, groups):
+    from types import SimpleNamespace
+    from samovar.config import load_reads_manifest, record_reads_manifest
+
+    config = SimpleNamespace(output_dir=output_dir, reads_rows=load_reads_manifest(manifest))
+    configure_pool_groups(config, groups)
+    record_reads_manifest(output_dir, config.reads_manifest, config.reads_rows)
+    return stage_manifest_rows(config.reads_rows, Path(output_dir) / "initial")
+
+
+def manifest_working_read(directory, row, mate):
+    """Resolve a manifest library against its QC working FASTQ names."""
+    scope = _library_scope(row['sample_id'], row['library_id'])
+    path = find_fastq_mate(directory, scope, mate)
+    if path is None:
+        original = sample_name_from_r1(row['path']) if mate == 'R1' else _stem_before_r2(Path(row['path']).name)
+        path = find_fastq_mate(directory, original, mate) if original else None
+    return path
+
+
+def annotation_pool_rows(config, run):
+    """Plan compatible pooled inputs from the manifest and the QC working files."""
+    route = (config.get("routing") or {}).get(run["run_name"])
+    if route is None:
+        route = (config.get("routing") or {}).get(run["type"])
+    if route is None and run.get("output_level", "read") == "read" and run["type"] not in {"assembly", "assembly_profiling"}:
+        route = (config.get("routing") or {}).get("annotator")
+    manifest_annotations = bool(config.get('manifest_annotations') and Path(config.get('reads_manifest') or '').is_file())
+    if not route and ((not config.get("routing") and not manifest_annotations) or run.get("output_level") == "profile"):
+        return []
+    if run.get("output_level") == "profile":
+        raise ValueError("native profiler depooling is not supported")
+    from samovar.config import load_reads_manifest
+
+    if not config.get("reads_manifest"):
+        raise ValueError("pooled annotation requires a stage-specific reads manifest")
+    rows = load_reads_manifest(config["reads_manifest"])
+    if not rows or (route and any(not row.get(route["pool"]) for row in rows)):
+        raise ValueError("mixed pooled and unpooled reads cannot be routed")
+    grouped = {}
+    for row in rows:
+        if row.get("hybrid", "").lower() == "na":
+            continue
+        stem = _library_scope(row['sample_id'], row['library_id'])
+        mates = ("R1", "R2") if row["layout"] == "interleaved" else (row.get("mate") or "R1",)
+        for mate in mates:
+            path = manifest_working_read(config["r1_dir"], row, mate)
+            if path is None:
+                raise ValueError(f"QC working FASTQ is missing for {stem}/{mate}")
+            layout = "pe" if row["layout"] == "interleaved" else row["layout"]
+            pool = row[route["pool"]] if route else row["sample_id"]
+            key = (pool, row["technology"], layout, _manifest_role(row))
+            if run["type"] in {"assembly", "assembly_profiling"}:
+                key = (pool,)
+            grouped.setdefault(key, []).append({**row, "pool": pool, "path": str(path), "layout": layout, "mate": mate})
+    if not grouped:
+        raise ValueError("routing selected no input libraries")
+    return [grouped[key] for key in sorted(grouped)]
+
+
+def stage_manifest_rows(rows: Sequence[Mapping[str, str]], dest_dir: PathLike) -> List[Path]:
+    """Stage manifest files by sample and library. The source name is not kept."""
+    dest = as_path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    written: List[Path] = []
+    for row in rows:
+        src = Path(str(row["path"]))
+        ext = ".fastq.gz" if src.name.endswith(".gz") else ".fastq"
+        stem = _library_scope(row['sample_id'], row['library_id'])
+        layout = str(row.get("layout") or "")
+        if layout == "interleaved":
+            staged = _link_staged_read(src, dest / f"{stem}{ext}")
+            r1, r2 = dest / f'{stem}_R1{ext}', dest / f'{stem}_R2{ext}'
+            if r1.is_file() and r2.is_file():
+                _park_interleaved(staged, dest)
+                written.extend((r1, r2))
+                continue
+            written.extend(_publish_interleaved_pairs(staged, dest, stem))
+            continue
+        if layout == "pe":
+            name = f"{stem}_{row['mate']}{ext}"
+        else:
+            name = f"{stem}{ext}"
+        written.append(_link_staged_read(src, dest / name))
+    return written
+
+
+def _link_staged_read(src: Path, dest: Path) -> Path:
+    if dest.exists() or dest.is_symlink():
+        if dest.resolve() == src.resolve():
+            return dest
+        raise ValueError(f"refusing to replace staged read {dest}")
+    try:
+        dest.symlink_to(src.resolve())
+    except OSError:
+        shutil.copy2(src, dest)
+    return dest
+
+
+def deinterleave_unmarked(directory: PathLike) -> List[Path]:
+    """Split unpaired FASTQ that is already stored as paired mates."""
+    directory = as_path(directory)
+    if not directory.is_dir():
+        return []
+    written: List[Path] = []
+    for path in sorted(directory.iterdir()):
+        if not path.is_file() or not is_fastq_name(path.name):
+            continue
+        if path.name.endswith(FASTQ_R1_SUFFIXES + FASTQ_R2_SUFFIXES):
+            continue
+        sample = sample_name_from_r1(path)
+        if find_fastq_mate(directory, sample, "R2") is not None:
+            continue
+        if not _unmarked_is_interleaved(path, sample):
+            continue
+        written.extend(_publish_interleaved_pairs(path, directory, sample))
+    return written
+
+
+def deinterleave_marked_groups(directory: PathLike, groups: Any) -> List[Path]:
+    """Split interleaved FASTQ for the named groups into R1 and R2.
+
+    The working copy is moved to ``.interleaved/`` and is not overwritten.
+    Groups that already have an R2 mate are left paired. Other groups stay
+    single-end. An empty file or an odd number of records is an error.
+    """
+    wanted = set(normalize_interleaved_groups(groups))
+    directory = as_path(directory)
+    if not wanted or not directory.is_dir():
+        return []
+    written: List[Path] = []
+    matched = False
+    for path in sorted(directory.iterdir()):
+        if not path.is_file() or not is_fastq_name(path.name):
+            continue
+        if path.name.endswith(FASTQ_R2_SUFFIXES):
+            continue
+        sample = sample_name_from_r1(path)
+        tail = _CAMISIM_TECH_TAIL.search(sample)
+        group = tail.group(1).lower() if tail else ""
+        if group not in wanted:
+            continue
+        matched = True
+        if path.name.endswith(FASTQ_R1_SUFFIXES):
+            if find_fastq_mate(directory, sample, "R2") is None:
+                raise ValueError(f"Missing R2 mate for {path}")
+            continue
+        if find_fastq_mate(directory, sample, "R2") is not None:
+            _park_interleaved(path, directory)
+            continue
+        written.extend(_publish_interleaved_pairs(path, directory, sample))
+    if not matched:
+        raise ValueError(
+            f"No FASTQ sample matched interleaved group(s) {', '.join(sorted(wanted))} in {directory}; "
+            "provide a working input name with a technology suffix such as _illumina"
+        )
+    return written
+
+
+def _park_interleaved(path: Path, directory: Path) -> None:
+    """Move a working interleaved copy aside. A repeat link is dropped."""
+    aside = directory / ".interleaved"
+    aside.mkdir(exist_ok=True)
+    dest = aside / path.name
+    if dest.exists():
+        path.unlink()
+        return
+    path.rename(dest)
 
 
 def validate_fastq_directory(directory: PathLike) -> None:
@@ -625,6 +1032,8 @@ def drop_r2_if_source_single_end(output_dir: PathLike) -> List[Path]:
     count is the pair count the abundance table already uses.
     """
     dest = as_path(output_dir)
+    if (dest / 'reads_manifest.tsv').is_file():
+        return []  # The versioned per-library layout is authoritative.
     if not dest.is_dir():
         return []
     root = dest.resolve().parent
@@ -794,15 +1203,237 @@ def sibling_candidates(path: PathLike, taxid: str, suffixes: Sequence[str]) -> L
     return ordered
 
 
+_SHORT_ROLES = {"illumina", "bgi", "mgi", "art", "wgsim", "short:pe", "short:se"}
+_LONG_ROLES = {"ont", "pacbio", "nanosim", "nanosim3", "long:ont", "long:pacbio"}
+
+
+def _manifest_role(row: Mapping) -> str:
+    hybrid = str(row.get("hybrid") or "").strip().lower()
+    if hybrid in {"", "na", "1", "selected"}:
+        return str(row.get("technology") or "").strip().lower()
+    return hybrid
+
+
+def _anchor_manifest_rows(manifest: Path, anchor: Path) -> list:
+    """Resolve a copied manifest whose relative paths are not beside the copy."""
+    import csv
+
+    target = anchor.resolve()
+    with manifest.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle, delimiter="\t"))
+    root = None
+    for row in rows:
+        raw = Path((row.get("path") or "").strip())
+        if raw.parts and target.parts[-len(raw.parts):] == raw.parts:
+            root = Path(*target.parts[: -len(raw.parts)])
+            break
+    if root is None:
+        return []
+    located = []
+    for row in rows:
+        raw = Path((row.get("path") or "").strip())
+        found = raw if raw.is_absolute() else root / raw
+        if not found.is_file():
+            raise ValueError(f"reads manifest file not found: {found}")
+        copied = {key: (value or "").strip() for key, value in row.items()}
+        copied["path"] = str(found.resolve())
+        located.append(copied)
+    return located
+
+
+def _manifest_table(r1: Path) -> Optional[list]:
+    """Every manifest row, or None when this run has no manifest."""
+    run = r1.parent.parent if r1.parent.name == "initial" else r1.parent
+    manifest = next(
+        (
+            candidate
+            for candidate in (run / "reads_manifest.tsv", run / ".log" / "reads_manifest.tsv")
+            if candidate.is_file()
+        ),
+        None,
+    )
+    if manifest is None:
+        return None
+    from samovar.config import load_reads_manifest
+
+    try:
+        return load_reads_manifest(str(manifest))
+    except ValueError as exc:
+        if "file not found" not in str(exc):
+            raise
+        return _anchor_manifest_rows(manifest, r1)
+
+
+def manifest_sample_rows(r1: Path) -> Optional[list]:
+    """Rows for this file's sample, or None when no manifest names the file."""
+    rows = _manifest_table(r1)
+    if not rows:
+        return None
+    resolved = r1.resolve()
+    sample = next(
+        (row["sample_id"] for row in rows if Path(row["path"]).resolve() == resolved),
+        "",
+    )
+    if not sample:
+        return None
+    chosen = [row for row in rows if row["sample_id"] == sample]
+    pools = {str(row.get("pool") or "").strip() for row in chosen}
+    if "" in pools and len(pools) > 1:
+        raise ValueError("mixed pooled and unpooled reads cannot be routed")
+    if any(str(row.get("hybrid") or "").strip() for row in chosen):
+        chosen = [
+            row
+            for row in chosen
+            if str(row.get("hybrid") or "").strip().lower() not in {"", "na"}
+        ]
+    return chosen
+
+
+def _pool_members(r1: Path, chosen: list) -> Optional[list]:
+    """Rows that share this sample's pool, or None when the sample is unpooled."""
+    pool_ids = {str(row.get("pool") or "").strip() for row in chosen}
+    pool_ids.discard("")
+    if not pool_ids:
+        return None
+    if len(pool_ids) != 1:
+        raise ValueError("a sample cannot belong to two pools")
+    pool_id = next(iter(pool_ids))
+    members = [
+        row
+        for row in (_manifest_table(r1) or [])
+        if str(row.get("pool") or "").strip() == pool_id
+    ]
+    if any(str(row.get("hybrid") or "").strip() for row in members):
+        members = [
+            row
+            for row in members
+            if str(row.get("hybrid") or "").strip().lower() not in {"", "na"}
+        ]
+    return members
+
+
+def _pooled_fastq(sources: list, dest: Path, mate: str) -> str:
+    """Concatenate one mate and retain membership even for a single source."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    membership = dest.with_name(dest.name + ".membership.tsv")
+    with dest.open("w", encoding="utf-8") as out, membership.open("w", encoding="utf-8") as table:
+        table.write("pooled_read_id\tread_id\tsample_id\tlibrary_id\tsource\tmate\n")
+        for row in sources:
+            sample = row.get("sample_id") or ""
+            library = row.get("library_id") or ""
+            scope = _library_scope(sample, library)
+            for header, seq, plus, qual in iter_fastq_records(row["path"]):
+                text = header[1:].rstrip("\n")
+                ident = text.split()[0]
+                pooled = f"{scope}__{ident}"
+                out.write(f"@{pooled}{text[len(ident):]}\n")
+                out.write(seq)
+                out.write(plus)
+                out.write(qual)
+                table.write(
+                    f"{pooled}\t{ident}\t{sample}\t{library}\t{row['path']}\t{mate}\n"
+                )
+    return str(dest)
+
+
+def _assemble_pool(anchor: Path, rows: list, *, folder=None):
+    """One short pair and one long file for a single pool."""
+    groups: dict = {}
+    for row in rows:
+        role = _manifest_role(row)
+        if role not in _SHORT_ROLES and role not in _LONG_ROLES:
+            raise ValueError(f"unknown hybrid role: {role}")
+        layout = str(row.get("layout") or "").strip().lower()
+        groups.setdefault((role, layout), []).append(row)
+    shorts = [key for key in groups if key[0] in _SHORT_ROLES]
+    longs = [key for key in groups if key[0] in _LONG_ROLES]
+    if len(shorts) > 1 or len(longs) > 1:
+        raise ValueError("Hybrid assembly requires one short-read and one ONT library")
+    pool_id = str(rows[0].get("pool") or "").strip()
+    if not pool_id or pool_id in {".", ".."} or "/" in pool_id or "\\" in pool_id:
+        raise ValueError(f"pool id {pool_id!r} must be a single path segment")
+    run = anchor.parent.parent if anchor.parent.name == "initial" else anchor.parent
+    folder = Path(folder) if folder is not None else run / ".pools" / pool_id
+
+    def mates(key):
+        if key is None:
+            return "", ""
+        role, layout = key
+        libs: dict = {}
+        for row in groups[key]:
+            libs.setdefault((row.get("sample_id") or "", row.get("library_id") or ""), []).append(row)
+        r1_rows = []
+        r2_rows = []
+        for lib in sorted(libs):
+            by_mate = {}
+            for row in libs[lib]:
+                by_mate[(row.get("mate") or "").strip() or "R1"] = row
+            if "R1" not in by_mate:
+                raise ValueError(f"pool library {lib[1]!r} has no R1")
+            r1_rows.append(by_mate["R1"])
+            if layout == "pe":
+                if "R2" not in by_mate:
+                    raise ValueError(f"pool library {lib[1]!r} has no R2")
+                r2_rows.append(by_mate["R2"])
+        stem = folder / f"{role}_{layout}"
+        return (
+            _pooled_fastq(r1_rows, stem.with_name(stem.name + "_R1.fastq"), "R1"),
+            _pooled_fastq(r2_rows, stem.with_name(stem.name + "_R2.fastq"), "R2") if r2_rows else "",
+        )
+
+    short_r1, short_r2 = mates(shorts[0] if shorts else None)
+    ont, _long_r2 = mates(longs[0] if longs else None)
+    return short_r1, short_r2, ont, True
+
+
+def assembly_pool_inputs(rows, folder):
+    """Stage compatible pooled assembly inputs, retaining native library roles."""
+    from samovar.config import write_reads_manifest
+
+    short, mate, long, _ = _assemble_pool(Path(rows[0]["path"]), rows, folder=folder)
+    library_rows = []
+    for path, label, is_long in ((short, "R1", False), (mate, "R2", False), (long, "", True)):
+        if path:
+            template = next(row for row in rows if (_manifest_role(row) in _LONG_ROLES) == is_long)
+            library_rows.append({**template, "path": path, "mate": label, "library_id": "long" if is_long else "short"})
+    write_reads_manifest(str(Path(folder) / "reads_manifest.tsv"), [
+        {**row, "sample_id": "pool", "pool": "", "hybrid": ""} for row in library_rows
+    ])
+    return short or long, mate, library_rows
+
+
 @contextmanager
-def assembly_read_libraries(r1: PathLike, r2: PathLike = ""):
+def assembly_read_libraries(r1: PathLike, r2: PathLike = "", *, pool: bool = False):
     """Yield (short R1, short R2, ONT, typed) without guessing lost pairing.
 
     Generated hybrids retain libraries beside the canonical classifier input.
     Older flattened inputs can only recover short reads as an unpaired library.
-    Untagged inputs retain their caller's existing interpretation.
+    Untagged inputs retain their caller's existing interpretation. A reads
+    manifest selects libraries by technology and hybrid columns.
     """
     r1 = as_path(r1)
+    chosen = manifest_sample_rows(r1)
+    if chosen is not None:
+        if pool:
+            members = _pool_members(r1, chosen)
+            if members is not None:
+                yield _assemble_pool(r1, members)
+                return
+        shorts: dict = {}
+        longs = []
+        for row in chosen:
+            role = _manifest_role(row)
+            if role in _LONG_ROLES:
+                longs.append(row["path"])
+            elif role in _SHORT_ROLES:
+                shorts.setdefault(row.get("library_id") or "", {})[row.get("mate") or "R1"] = row["path"]
+            else:
+                raise ValueError(f"unknown hybrid role: {role}")
+        if len(shorts) > 1 or len(longs) > 1:
+            raise ValueError("Hybrid assembly requires one short-read and one ONT library")
+        mates = next(iter(shorts.values()), {})
+        yield mates.get("R1", ""), mates.get("R2", ""), longs[0] if longs else "", True
+        return
     try:
         stem = sample_name_from_r1(r1)
     except ValueError:
@@ -990,6 +1621,7 @@ def _truth_by_id(path: Optional[PathLike]) -> dict:
 
     found = {}
     for seq, tax in iter_truth_pairs(path):
+        seq = strip_mate_suffix(seq)
         if seq in found and found[seq] != tax:
             raise ValueError(f"ambiguous truth for read id {seq}")
         found[seq] = tax
@@ -1094,7 +1726,7 @@ def bootstrap_fastq_directory(
                                     f"truth table taxid {table_tax} disagrees with header taxid {header_tax} for {source_id}"
                                 )
                             tax = table_tax or header_tax
-                            output_id = f"b{repeat_id}_{draw:06d}|src:{source_id}"
+                            output_id = f"b{repeat_id}_{draw:06d}|library:{sample}|src:{source_id}"
                             if tax:
                                 output_id = f"{output_id}|taxid:{tax}"
                             rest = header.decode().split(maxsplit=1)

@@ -15,15 +15,19 @@ db="${SAMOVAR}/examples_outdir/phage/database"
 host="${SAMOVAR}/data/test_genomes/host/9606.fna"
 n_samples="${N_SAMPLES:-2}"
 total_reads="${TOTAL_READS:-2000}"
+prepare_depth=()
+if [[ -n "${SAMOVAR_N_READS:-}" ]]; then
+  prepare_depth=(--N_reads "$SAMOVAR_N_READS")
+fi
 
 mkdir -p "$db"
 # Rebuild only when phage_test is absent or its stored path is missing.
 if ! samovar import --status | grep -Eq $'^kaiju\tphage_test(:[^[:space:]]*)?\tok\t' \
   || ! samovar import --status | grep -Eq $'^kraken2\tphage_test(:[^[:space:]]*)?\tok\t'
 then
-  samovar genome download --output-dir "$db/kaiju_src" \
+  samovar genome download --link --output-dir "$db/kaiju_src" \
     GCF_000819615.1 GCF_000840245.1 GCF_000836945.1 GCF_000867865.1
-  samovar genome download --output-dir "$db/kraken2_src" \
+  samovar genome download --link --output-dir "$db/kraken2_src" \
     GCF_000840245.1 GCF_000836945.1 GCF_000844825.1
   cat > "$db/kaiju.yaml" << EOF
 input_dir:
@@ -62,6 +66,7 @@ samovar generate \
   --cores 1
 samovar prepare \
   --output_dir "$part1" \
+  "${prepare_depth[@]}" \
   --kraken2-test "kraken2 phage_test" \
   --kaiju-test "kaiju phage_test"
 samovar exec --output_dir "$part1"
@@ -77,6 +82,7 @@ samovar generate \
   --cores 1
 samovar prepare \
   --output_dir "$part2" \
+  "${prepare_depth[@]}" \
   --kraken2-test "kraken2 phage_test" \
   --kaiju-test "kaiju phage_test"
 samovar exec --output_dir "$part2"

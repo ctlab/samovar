@@ -6,6 +6,7 @@ travels beside it so organism abundance cannot silently become read counts.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,8 @@ import numpy as np
 import pandas as pd
 
 from samovar.abundance import n_sample_columns
+
+logger = logging.getLogger(__name__)
 
 FORMAT_VERSION = 1
 MANIFEST = ".profiles.json"
@@ -304,7 +307,7 @@ def fractions(table, info):
     return table
 
 
-def change_basis(table, info, basis, lengths):
+def change_basis(table, info, basis, lengths=None, *, require_all=True):
     table = fractions(table, info)
     result = {**metadata(info), "unit": "fraction"}
     if result["basis"] != basis:
@@ -314,18 +317,30 @@ def change_basis(table, info, basis, lengths):
             if ((mass > 0) & ~np.isclose(mass, 1)).any() or (unassigned > 0).any():
                 raise ValueError("Basis conversion cannot resolve genome length for unassigned mass; use a classified-normalized profile")
             table = table[table.taxid != "0"].copy()
-        missing = set(table.loc[table[n_sample_columns(table)].sum(axis=1) > 0, "taxid"]) - set(lengths)
-        if missing:
-            raise ValueError(f"Missing selected reference lengths for profile taxa: {sorted(missing)}")
-        weights = table["taxid"].map(lengths).fillna(1).astype(float)
-        if (weights <= 0).any():
-            raise ValueError("Selected reference genome length must be positive")
         cols = n_sample_columns(table)
-        table[cols] = table[cols].mul(weights if basis == "reads" else 1 / weights, axis=0)
-        table[cols] = table[cols].div(table[cols].sum().replace(0, np.nan)).fillna(0)
+        length_keys = {_reference_key(key): value for key, value in (lengths or {}).items()}
+        positive = set(table.loc[table[cols].sum(axis=1) > 0, "taxid"].map(_reference_key))
+        missing = positive - set(length_keys)
+        if missing and require_all:
+            raise ValueError(f"Missing selected reference lengths for profile taxa: {sorted(missing)}")
+        known = table["taxid"].map(_reference_key).isin(length_keys) & (table[cols].sum(axis=1) > 0)
+        if known.any():
+            weights = table.loc[known, "taxid"].map(lambda tax: float(length_keys[_reference_key(tax)]))
+            if (weights <= 0).any():
+                raise ValueError("Selected reference genome length must be positive")
+            factor = weights.to_numpy() if basis == "reads" else 1 / weights.to_numpy()
+            scaled = table.loc[known, cols].mul(factor, axis=0)
+            kept_mass = table.loc[known, cols].sum()
+            scaled = scaled.div(scaled.sum().replace(0, np.nan)).mul(kept_mass).fillna(0)
+            table.loc[known, cols] = scaled.to_numpy()
         result["basis"] = basis
-        result["reference_lengths"] = dict(lengths)
+        result["reference_lengths"] = {
+            key: length_keys[key] for key in length_keys if key in positive
+        }
         result["approximation"] = "selected-reference genome-length weighting"
+        if missing and not require_all:
+            result["unweighted_taxids"] = sorted(missing)
+            result["approximation"] += "; taxa without a selected genome keep their fraction"
     return table, result
 
 
@@ -387,19 +402,54 @@ def _local_reference_candidates(genome_dir, taxid):
     return hits
 
 
+def _reference_rank(path: Path) -> int:
+    name = path.name.lower()
+    for rank, ext in enumerate(
+        (".fa.gz", ".fa", ".fasta.gz", ".fasta", ".fsa.gz", ".fsa", ".fna.gz", ".fna")
+    ):
+        if name.endswith(ext):
+            return rank
+    return 100
+
+
+def _unique_references(hits):
+    """One path per file. ``.fa`` / ``.fa.gz`` wins over a second name of the same bytes."""
+    ordered = sorted(hits, key=lambda path: (_reference_rank(path), path.name))
+    kept = []
+    seen = set()
+    for path in ordered:
+        try:
+            stat = path.stat()
+            ident = (stat.st_dev, stat.st_ino)
+        except OSError:
+            ident = (str(path), None)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        kept.append(path)
+    return kept
+
+
 def _selected_reference_paths(taxids, genome_dir, saved):
     """One local FASTA, or the pinned file from an earlier explicit choice."""
     paths = {}
     for tax in sorted({_reference_key(tax) for tax in taxids}):
         hits = _local_reference_candidates(genome_dir, tax)
-        if len(hits) > 1:
-            listed = ", ".join(str(path) for path in hits)
-            raise ValueError(
-                f"Ambiguous reference genomes for taxid {tax}: {listed}. "
-                "Set profile_references to one FASTA; its length is read from the file."
+        chosen = _unique_references(hits)
+        if len(chosen) > 1:
+            picked = chosen[0]
+            logger.warning(
+                "Taxid %s has %d reference genomes (%s); using %s. "
+                "Set profile_references to one FASTA to choose another.",
+                tax,
+                len(chosen),
+                ", ".join(path.name for path in chosen),
+                picked.name,
             )
-        if len(hits) == 1:
-            paths[tax] = str(hits[0].resolve())
+            paths[tax] = str(picked.resolve())
+            continue
+        if len(chosen) == 1:
+            paths[tax] = str(chosen[0].resolve())
             continue
         record = saved.get(tax)
         if record and record.get("path"):
@@ -407,16 +457,77 @@ def _selected_reference_paths(taxids, genome_dir, saved):
     return paths
 
 
+def profile_reference_manifest(genome_dir) -> Path:
+    """Where the selected-reference pin is stored.
+
+    A directory that already exists keeps ``.profile_references.json`` beside
+    its FASTAs. A new run records the pin in ``.log`` and does not create
+    ``genomes/`` or ``.genomes/`` only for that file.
+    """
+    genome_dir = Path(genome_dir)
+    local = genome_dir / ".profile_references.json"
+    if local.is_file() or genome_dir.exists():
+        return local
+    if genome_dir.name in {"genomes", ".genomes"}:
+        log_dir = genome_dir.parent / ".log"
+        if log_dir.is_dir():
+            return log_dir / "profile_references.json"
+    return local
+
+
+def pinned_reference_taxids(config, genome_dir=None):
+    """Taxids of genomes already selected for this run.
+
+    ``profile_references`` and the reference pin are the canonical selection.
+    A species id is not added for them.
+    """
+    ids = set()
+    refs = (config or {}).get("profile_references") or {}
+    if isinstance(refs, dict):
+        ids.update(_reference_key(key) for key in refs)
+    if genome_dir is not None:
+        manifest = profile_reference_manifest(genome_dir)
+        if manifest.is_file():
+            saved = json.loads(manifest.read_text())
+            if isinstance(saved, dict):
+                ids.update(_reference_key(key) for key in saved)
+    return ids
+
+
+def retain_pinned_genome_rows(table, info, taxdump, config, genome_dir):
+    """Roll unpinned taxa to species. A selected genome taxid stays itself.
+
+    Species projection is for scoring. Regeneration lengths use the FASTA
+    ``generate`` selected, not that genome's species parent.
+    """
+    pinned = pinned_reference_taxids(config, genome_dir)
+    if not pinned:
+        return at_rank(table, info, "species", taxdump)
+    keys = table["taxid"].map(_reference_key)
+    kept = table[keys.isin(pinned)].copy()
+    rest = table[~keys.isin(pinned)].copy()
+    if rest.empty:
+        return kept, info
+    rest, rolled = at_rank(rest, info, "species", taxdump)
+    if kept.empty:
+        return rest, rolled
+    cols = n_sample_columns(table)
+    merged = pd.concat([kept, rest], ignore_index=True)
+    merged = merged.groupby("taxid", as_index=False)[cols].sum()
+    return merged, info
+
+
 def reference_lengths(taxids, genome_dir, config=None, *, selected_paths=None):
     """Lengths are the base counts of the selected reference FASTA files.
 
     The public choice is ``profile_references`` (taxid → one genome) or the
-    genomes already selected for this run. A directory with several FASTA
-    files for one taxid is an error, not a silent cache pick.
+    genomes already selected for this run. Several files for one taxid keep
+    the FASTA name (``.fa`` / ``.fa.gz``) when it is another name of the same
+    file, otherwise the first file, with a warning.
     """
     genome_dir = Path(genome_dir)
-    genome_dir.mkdir(parents=True, exist_ok=True)
-    manifest = genome_dir / ".profile_references.json"
+    manifest = profile_reference_manifest(genome_dir)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
     saved = json.loads(manifest.read_text()) if manifest.is_file() else {}
     wanted = {_reference_key(tax) for tax in taxids}
     if selected_paths is not None:

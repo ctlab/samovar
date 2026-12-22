@@ -40,3 +40,20 @@ order/mtime; distinguish that from rerunning a completed generation/annotation.
 Check record identities/counts and completed annotation artifacts, and compare
 hashes/mtimes on a repeated already-complete run. Return actual paths, coverage, warnings and
 unavailable checks, with commands and decisions recorded in the run audit.
+
+For a changed analysis, use `samovar branch --start-point STEP SOURCE DEST`
+and prepare the branch. Use its copied input configuration and manifest;
+do not reconnect it to the source's FASTQ or evaluation truth. Model/config
+lineage changes invalidate reprofiling and its report, not completed read
+simulation. A normal `samovar apply` must use new-sample membership; routed
+apply requires `reads_manifest.tsv` in the new input directory. Grouped models
+without an explicit new-sample assignment are unsupported, not a successful
+prediction. Merging invalidates fitted models and resampled training tables;
+incompatible fitted feature/reference identities must be resolved explicitly.
+
+For portable reproduction, full `samovar export` bundles include staged inputs,
+truth, typed profiles and saved models. `samovar reproduce` keeps those inputs
+inside the new run so removing temporary archive extraction cannot break links.
+Slim exports still depend on their recorded inputs; report missing files
+rather than inventing replacements. Databases and genome libraries retain
+their existing install/catalog mechanism.

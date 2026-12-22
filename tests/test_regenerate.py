@@ -917,7 +917,7 @@ def test_custom_cli_receives_import_and_prepare_flags(
     assert list(out.glob("*.csv"))
 
 
-def test_multiple_table_generators_select_direct(toy_annotation_dir, tmp_path):
+def test_multiple_table_generators_do_not_select_an_identity_copy(toy_annotation_dir, tmp_path):
     import json
 
     out = tmp_path / "multi"
@@ -934,7 +934,9 @@ def test_multiple_table_generators_select_direct(toy_annotation_dir, tmp_path):
     )
     assert tables
     selection = json.loads((out / "table_selection.json").read_text())
-    assert selection["winner"] == "direct"
+    assert selection["winner"] != "direct"
+    direct_row = next(row for row in selection["candidates"] if row["mode"] == "direct")
+    assert direct_row["reason"] == "identity copy is not comparable with itself"
     modes = {row["mode"] for row in selection["candidates"]}
     assert modes >= {"direct", "bootstrap"}
     direct_row = next(r for r in selection["candidates"] if r["mode"] == "direct")
@@ -984,19 +986,20 @@ def test_concat_equal_reads_union_one_table():
     assert list(tables) == ["concat"]
     frame = tables["concat"]
     assert set(frame["taxid"].astype(str)) == {"1", "2", "3"}
-    assert list(frame.columns) == ["taxid", "N_s1", "N_s2"]
-    # 30 reads / 3 taxa → 10 each
-    assert (frame["N_s1"].astype(int) == 10).all()
-    assert (frame["N_s2"].astype(int) == 10).all()
+    assert list(frame.columns) == ["taxid", "N_community"]
+    assert (frame["N_community"].astype(int) == 10).all()
+    assert int(frame["N_community"].sum()) == 30
 
 
-def test_concat_weighted_sums_shared_taxa():
-    tables = regenerate_concat(_concat_source_tables(), weighted=True)
-    frame = tables["concat_weighted"].set_index(tables["concat_weighted"]["taxid"].astype(str))
-    assert int(frame.loc["1", "N_s1"]) == 10
-    assert int(frame.loc["2", "N_s1"]) == 25
-    assert int(frame.loc["3", "N_s1"]) == 7
-    assert int(frame.loc["2", "N_s2"]) == 7
+def test_concat_weighted_averages_relative_abundance_one_community():
+    tables = regenerate_concat(_concat_source_tables(), weighted=True, n_reads=120)
+    frame = tables["concat_weighted"]
+    assert list(frame.columns) == ["taxid", "N_community"]
+    frame = frame.set_index(frame["taxid"].astype(str))
+    assert int(frame.loc["1", "N_community"]) == 22
+    assert int(frame.loc["2", "N_community"]) == 61
+    assert int(frame.loc["3", "N_community"]) == 37
+    assert int(frame["N_community"].sum()) == 120
 
 
 def test_concat_regenerator_contract():
@@ -1010,6 +1013,7 @@ def test_concat_regenerator_contract():
         _concat_source_tables(), None, {}
     )
     assert list(weighted) == ["concat_weighted"]
+    assert list(weighted["concat_weighted"].columns) == ["taxid", "N_community"]
 
 
 def test_prepare_concat_mixed_with_choose_best_warns_and_drops(tmp_path):
@@ -1085,6 +1089,39 @@ def test_regenerate_tables_mixed_choose_best_ignores_concat(toy_annotation_dir, 
     assert modes >= {"direct", "bootstrap"}
 
 
+def test_concat_rejects_extra_communities_and_honors_depth():
+    from samovar.table_regenerators import get_table_regenerator
+
+    with pytest.raises(ValueError, match="N=10"):
+        get_table_regenerator("concat_weighted").run(
+            _concat_source_tables(), None, {"N": 10, "N_reads": 12000}
+        )
+    kept = get_table_regenerator("concat_weighted").run(
+        _concat_source_tables(), None, {"N": 1, "N_reads": 12000}
+    )
+    assert int(kept["concat_weighted"]["N_community"].sum()) == 12000
+
+
+def test_prepare_rejects_concat_community_count(tmp_path):
+    from samovar.config import PipelineConfig
+
+    (tmp_path / "reads").mkdir()
+    args = type(
+        "Args",
+        (),
+        {
+            "input_config": None,
+            "input_dir": str(tmp_path / "reads"),
+            "output_dir": str(tmp_path / "out"),
+            "table_reads_generator": ["concat_weighted"],
+            "regeneration_n": 10,
+        },
+    )()
+    cfg = PipelineConfig.from_args(args)
+    with pytest.raises(ValueError, match="N=10"):
+        cfg.generate_configs(str(tmp_path / "out"))
+
+
 def test_concat_only_keeps_single_table(toy_annotation_dir, tmp_path):
     out = tmp_path / "concat_only"
     tables = regenerate_annotation_tables(
@@ -1115,20 +1152,20 @@ def test_failed_generator_is_recorded_in_table_selection(toy_annotation_dir, tmp
 
     monkeypatch.setattr(reg, "_regenerate_one_mode", wrapped)
     out = tmp_path / "failed_gen"
-    tables = regenerate_annotation_tables(
-        toy_annotation_dir,
-        out,
-        {
-            "table_reads_generators": ["direct", "bootstrap"],
-            "table_score": "shannon_ks",
-            "N": 2,
-            "N_reads": 50,
-            "seed": 1,
-        },
-    )
-    assert tables
+    with pytest.raises(RuntimeError, match="identity copy"):
+        regenerate_annotation_tables(
+            toy_annotation_dir,
+            out,
+            {
+                "table_reads_generators": ["direct", "bootstrap"],
+                "table_score": "shannon_ks",
+                "N": 2,
+                "N_reads": 50,
+                "seed": 1,
+            },
+        )
     selection = json.loads((out / "table_selection.json").read_text())
-    assert selection["winner"] == "direct"
+    assert selection["winner"] != "direct"
     if unsupported:
         assert selection["unsupported"] == {"bootstrap": "bootstrap boom"}
         assert "bootstrap" not in selection.get("generate_errors", {})
@@ -1139,3 +1176,144 @@ def test_failed_generator_is_recorded_in_table_selection(toy_annotation_dir, tmp
 
 
 
+
+
+def _template_manifest(tmp_path, *, conflict=False):
+    from samovar.config import write_reads_manifest
+    rows = []
+    for sample in ('a', 'b'):
+        for library, technology, layout, generator, count in (
+            ('short', 'illumina', 'pe', 'iss', 3), ('long', 'ont', 'se', 'nanosim', 1)
+        ):
+            for mate in ('R1', 'R2') if layout == 'pe' else ('',):
+                path = tmp_path / f'{sample}_{library}_{mate}.fastq'
+                path.write_text(''.join(f'@r{i}\nACGT\n+\nIIII\n' for i in range(count)))
+                rows.append({'sample_id': sample, 'library_id': library, 'technology': technology,
+                             'layout': layout, 'mate': mate, 'path': str(path), 'pool': 'p_' + sample,
+                             'settings': f'reads_generator={generator};model=' + ('miseq' if conflict and sample == 'b' else 'hiseq')})
+    return write_reads_manifest(str(tmp_path/'reads_manifest.tsv'), rows)
+
+
+@pytest.mark.parametrize('mode,lineage', [('direct','direct'), ('concat','global'), ('concat_weighted','global'),
+                                         ('bootstrap','synthetic'), ('vae','synthetic'), ('glm','synthetic'),
+                                         ('camisim-table','synthetic'), ('samovar','synthetic'), ('custom_table','synthetic')])
+def test_mode_aware_library_templates(tmp_path, mode, lineage):
+    from samovar.regenerate import library_templates, community_libraries
+    cfg = {'initial_reads_manifest': _template_manifest(tmp_path), 'run_dir': str(tmp_path), 'regeneration_mode': mode}
+    templates = library_templates(cfg)
+    libraries, origin = community_libraries(cfg, templates, 'a' if mode == 'direct' else 'community')
+    assert origin['kind'] == lineage
+    assert origin['source_samples'] == (['a'] if mode == 'direct' else ['a', 'b'])
+    assert origin['source_pools'] == (['p_a'] if mode == 'direct' else ['p_a','p_b'])
+    assert {lib['layout'] for lib in libraries} == {'pe','se'}
+    assert {lib['reads_generator'] for lib in libraries} == {'iss','nanosim'}
+    assert sum(lib['weight'] for lib in libraries) == (4 if mode == 'direct' else 8)
+    assert {lib['pool'] for lib in libraries} == ({'p_a'} if mode == 'direct' else {'synthetic_community'})
+
+
+def test_library_templates_follow_each_annotator_winner(tmp_path):
+    from samovar.regenerate import library_templates, community_libraries
+    cfg = {'initial_reads_manifest': _template_manifest(tmp_path), 'run_dir': str(tmp_path),
+           'regeneration_mode': 'direct', '_selected_regeneration_modes': {'first': 'direct', 'second': 'bootstrap'}}
+    templates = library_templates(cfg)
+    assert community_libraries(cfg, templates, 'a', 'first')[1]['kind'] == 'direct'
+    assert community_libraries(cfg, templates, 'a', 'second')[1]['kind'] == 'synthetic'
+    with pytest.raises(ValueError, match='No selected regeneration mode'):
+        community_libraries(cfg, templates, 'a', 'missing')
+
+
+@pytest.mark.parametrize('profile_sample', ['1', '1_full'])
+def test_library_template_uses_observed_initial_sample(tmp_path, profile_sample):
+    from samovar.config import load_reads_manifest, write_reads_manifest
+    from samovar.regenerate import library_templates, community_libraries
+
+    reads = tmp_path / '1_full.fastq'
+    reads.write_text('@r1\nACGT\n+\nIIII\n')
+    manifest = write_reads_manifest(str(tmp_path / 'reads_manifest.tsv'), [{
+        'sample_id': '1', 'library_id': 'illumina', 'technology': 'illumina',
+        'layout': 'se', 'mate': '', 'path': str(reads),
+    }])
+    observed = tmp_path / 'initial_abundance'
+    observed.mkdir()
+    pd.DataFrame({'taxid': [562], 'N_' + profile_sample: [1]}).to_csv(observed / 'tool.csv', index=False)
+    cfg = {'initial_reads_manifest': manifest, 'observed_abundance_dir': str(observed),
+           'regeneration_mode': 'direct'}
+    templates = library_templates(cfg)
+    assert set(templates) == {profile_sample}
+    libraries, lineage = community_libraries(cfg, templates, profile_sample)
+    assert lineage['source_samples'] == [profile_sample]
+    assert libraries[0]['weight'] == 1
+    rows = load_reads_manifest(manifest)
+    rows[0]['technology'] = 'hybrid'
+    write_reads_manifest(manifest, rows)
+    with pytest.raises(ValueError, match='Legacy mixed hybrid'):
+        library_templates(cfg)
+    cfg['regeneration'] = {'template': {'libraries': [{
+        'library_id': 'short', 'technology': 'illumina', 'layout': 'se', 'reads_generator': 'iss'}]}}
+    assert library_templates(cfg)['__explicit__'][0]['technology'] == 'illumina'
+    cfg['regeneration']['template']['libraries'][0].update(technology='hybrid', reads_generator='hybrid')
+    with pytest.raises(ValueError, match='not hybrid'):
+        library_templates(cfg)
+
+
+def test_incompatible_templates_need_explicit_selection(tmp_path):
+    from samovar.regenerate import library_templates, community_libraries
+    cfg = {'initial_reads_manifest': _template_manifest(tmp_path, conflict=True), 'run_dir': str(tmp_path), 'regeneration_mode': 'concat'}
+    templates = library_templates(cfg)
+    with pytest.raises(ValueError, match='incompatible initial library templates'):
+        community_libraries(cfg, templates, 'community')
+    cfg['regeneration'] = {'template': 'a', 'library_weights': {'short': .2, 'long': .8}}
+    libraries, origin = community_libraries(cfg, library_templates(cfg), 'community')
+    assert all(lib['model'] == 'hiseq' for lib in libraries)
+    assert {lib['library_id']: lib['weight'] for lib in libraries} == {'short': .2,'long': .8}
+    assert origin['source_samples'] == ['a','b']  # Template choice does not invent a biological parent.
+
+
+def test_regeneration_resume_rejects_changed_plan_and_reference(tmp_path):
+    import gzip
+    import json
+    import os
+    from types import SimpleNamespace
+    from samovar.regenerate import validate_regeneration_resume
+    from samovar.genome_index import _file_sha256
+
+    reference = tmp_path / '562.fna'
+    reference.write_text('>ref\nACGT\n')
+    config = SimpleNamespace(output_dir=str(tmp_path), regeneration=None,
+                             regeneration_n_reads=100, regeneration_seed=42,
+                             regeneration_mode='direct')
+    validate_regeneration_resume(config)  # First prepare has no published plan.
+    folder = tmp_path / 'regenerated'
+    folder.mkdir()
+    stat = reference.stat()
+    plan = {'configuration': {'regeneration': {}, 'N_reads': 100, 'seed': 42, 'mode': 'direct'},
+            'references': {'562': {'path': str(reference), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns,
+                                   'fasta_sha256': _file_sha256(reference, decompress=True)}}}
+    (folder / '.regeneration.json').write_text(json.dumps(plan))
+    validate_regeneration_resume(config)
+    selection_dir = folder / '.regenerated_abundance'
+    selection_dir.mkdir()
+    selection = selection_dir / 'table_selection.json'
+    selection.write_text(json.dumps({'winner_by_annotator': {'kaiju': 'bootstrap'}}))
+    plan['configuration']['selected_modes'] = {'kaiju': 'bootstrap'}
+    (folder / '.regeneration.json').write_text(json.dumps(plan))
+    validate_regeneration_resume(config)
+    selection.write_text(json.dumps({'winner_by_annotator': {'kaiju': 'glm'}}))
+    with pytest.raises(ValueError, match='configuration changed'):
+        validate_regeneration_resume(config)
+    selection.write_text(json.dumps({'winner_by_annotator': {'kaiju': 'bootstrap'}}))
+    os.utime(reference, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+    validate_regeneration_resume(config)  # Republishing identical FASTA is safe.
+    Path(str(reference) + '.gz').write_bytes(gzip.compress(reference.read_bytes(), mtime=1))
+    reference.unlink()
+    validate_regeneration_resume(config)  # Catalog harvesting can compress the original path.
+    for field, value in [('regeneration_n_reads', 200), ('regeneration_seed', 7),
+                         ('regeneration_mode', 'concat'), ('regeneration', {'template': 'a'})]:
+        old = getattr(config, field)
+        setattr(config, field, value)
+        with pytest.raises(ValueError, match='configuration changed'):
+            validate_regeneration_resume(config)
+        setattr(config, field, old)
+    reference.write_text('>ref\nACGTACGT\n')
+    with pytest.raises(ValueError, match='reference changed'):
+        validate_regeneration_resume(config)

@@ -17,6 +17,8 @@ second Annotation from ``config["reference"]``.
 
 from __future__ import annotations
 
+import sys
+
 import argparse
 import importlib.util
 import subprocess
@@ -35,7 +37,7 @@ from samovar.abundance import (
     taxid_annotation_columns,
     write_abundance_dir,
 )
-from samovar.annotation_convert import dump_builtin, parse_export_formats
+from samovar.annotation_convert import dump_builtin, is_builtin_format, parse_export_formats
 from samovar.main_config import (
     flags_target_matches,
     iter_tools,
@@ -530,6 +532,10 @@ def export_profile_ratio(annotation, dest, config=None):
             compatible(pm, gm)
             if gm["kind"] != "abundance":
                 raise ValueError("Presence truth cannot train quantitative profile correction")
+            # Zero-read regenerated communities retain profile columns but have
+            # no rows in the actual read-derived truth. They add no training mass.
+            extra = set(n_sample_columns(pred)) - set(n_sample_columns(gold))
+            pred = pred.drop(columns=[col for col in extra if pred[col].eq(0).all()])
             if set(n_sample_columns(pred)) != set(n_sample_columns(gold)):
                 raise ValueError("Correction training profile/truth samples differ")
             x = fractions(pred, pm).query("taxid != '0'").set_index("taxid")[n_sample_columns(pred)].sum(axis=1)
@@ -542,6 +548,20 @@ def export_profile_ratio(annotation, dest, config=None):
             raise ValueError("Incompatible profile-ratio model; retrain")
     else:
         raise ValueError("Profile ratio needs a trained model or regenerated reference")
+    if not isinstance(model.get("profiles"), dict) or not model["profiles"]:
+        raise ValueError("Incompatible profile-ratio model schema; retrain")
+    if set(tables) != set(model["profiles"]):
+        raise ValueError("Profile identities differ from regenerated training profiles")
+    for name, saved in model["profiles"].items():
+        if not isinstance(saved, dict) or not isinstance(saved.get("metadata"), dict) or not isinstance(saved.get("factors"), dict):
+            raise ValueError(f"Invalid profile-ratio model schema for {name}; retrain")
+        for factor in saved["factors"].values():
+            try:
+                value = float(factor)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid profile-ratio coefficient for {name}") from exc
+            if not np.isfinite(value) or value < 0:
+                raise ValueError(f"Invalid profile-ratio coefficient for {name}")
     corrected, output_meta = {}, {}
     from samovar.profiles import at_rank
     for name, table in tables.items():
@@ -564,8 +584,9 @@ def export_profile_ratio(annotation, dest, config=None):
         corrected[identity] = work
         output_meta[identity] = {**pm, "unit": "fraction", "method": "profile_ratio", "source_identity": name}
     write_profiles(dest, corrected, output_meta)
-    model_path.parent.mkdir(parents=True, exist_ok=True)
-    model_path.write_text(json.dumps(model, indent=2, allow_nan=False) + "\n")
+    if reference is not None:
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        model_path.write_text(json.dumps(model, indent=2, allow_nan=False) + "\n")
     return Path(dest)
 
 
@@ -685,6 +706,7 @@ def _load_python_module(path: Path, name: str):
     if spec is None or spec.loader is None:
         return None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -751,6 +773,38 @@ def _custom_export(annotation: Annotation, dest: Path, config: Dict[str, Any], s
     return dest
 
 
+def _load_export_abundance(source: Any) -> Optional[Annotation]:
+    """Count a disk CAT in bounded chunks without retaining read-level data."""
+    if not isinstance(source, (str, Path)):
+        return None
+    path = Path(source)
+    csv = path / "combined_annotation_table.csv" if path.is_dir() else path
+    if not csv.is_file():
+        return None
+    header = pd.read_csv(csv, nrows=0)
+    columns = taxid_annotation_columns(header)
+    if "seq" not in header.columns or not columns:
+        return None
+    if "sample" in header.columns:
+        columns.append("sample")
+    tables: Dict[str, pd.DataFrame] = {}
+    for chunk in pd.read_csv(csv, usecols=columns, chunksize=50_000):
+        for name, table in input_to_abundance_tables(as_annotation(chunk)).items():
+            if name in tables:
+                table = pd.concat([tables[name], table], ignore_index=True)
+                table = table.groupby("taxid", as_index=False, sort=True).sum()
+            tables[name] = table
+    ann = Annotation.from_abundance_tables(tables)
+    if path.is_dir():
+        from samovar.profiles import read_profiles
+        profiles, meta = read_profiles(path)
+        if not profiles and path.name.endswith("_annotations"):
+            profiles, meta = read_profiles(path.with_name(path.name.replace("_annotations", "_profiles")))
+        if profiles:
+            ann.add_profiles(profiles, meta)
+    return ann
+
+
 def run_export(
     name: Optional[str],
     annotation: Any,
@@ -761,7 +815,14 @@ def run_export(
     if canon == "off":
         return None
     cfg = attach_export_flags(canon if kind == "custom" else name or canon, dict(config or {}))
-    ann = as_annotation(annotation)
+    formats = parse_export_formats(cfg.get("to") or cfg.get("formats") or "abundance")
+    ann = None
+    if kind == "builtin" and canon in {"identity", "logistic"} and all(
+        is_builtin_format(fmt) and fmt != "annotation" for fmt in formats
+    ):
+        ann = _load_export_abundance(annotation)
+    if ann is None:
+        ann = as_annotation(annotation)
     dest_path = Path(dest)
     if kind == "builtin" and canon == "identity":
         return export_identity(ann, dest_path, cfg)
@@ -806,6 +867,148 @@ def export_run_dir(
     cfg["model"] = model
     cfg["stage"] = stage
     return run_export(name, src, out, cfg)
+
+
+def _correction_metrics(a: pd.DataFrame, b: pd.DataFrame) -> dict:
+    """Mean canonical profile metrics over shared samples."""
+    from samovar.profiles import metadata
+    from samovar.scores import profile_scores
+
+    pred = normalize_abundance_table(a)
+    truth = normalize_abundance_table(b)
+    cols = [col for col in n_sample_columns(pred) if col in n_sample_columns(truth)]
+    if not cols:
+        return {"l1_norm": float("nan"), "r2": float("nan")}
+    scores = profile_scores(
+        pred[["taxid", *cols]],
+        truth[["taxid", *cols]],
+        metadata(),
+        metadata(),
+    )
+    return {name: float(scores[name].mean()) for name in ("l1_norm", "r2")}
+
+
+def _correction_row(name, table, corrected, truth):
+    work = normalize_abundance_table(table)
+    cols = n_sample_columns(work)
+    row = {"annotator": name, "raw_reads": float(work[cols].sum().sum()) if cols else 0.0}
+    if truth is not None:
+        raw = _correction_metrics(table, truth)
+        row["L1_raw"] = raw["l1_norm"]
+        row["R2_raw"] = raw["r2"]
+        if name in corrected:
+            logistic = _correction_metrics(corrected[name], truth)
+            row["L1_logistic"] = logistic["l1_norm"]
+            row["R2_logistic"] = logistic["r2"]
+            row["delta_L1"] = row["L1_raw"] - row["L1_logistic"]
+            row["delta_R2"] = row["R2_logistic"] - row["R2_raw"]
+    return row
+
+
+def compare_correction(run_dir: Path, dest: Path) -> pd.DataFrame:
+    initial = as_annotation(run_dir / "initial_annotations")
+    regenerated = as_annotation(run_dir / "regenerated_annotations")
+    if regenerated.DataFrame.empty or "true" not in regenerated.DataFrame:
+        raise ValueError("Correction comparison requires regenerated per-read annotations with truth")
+    from samovar.profile_pipeline import _truth_from_true_column
+    truth_info = _truth_from_true_column(run_dir, "initial")
+    if truth_info is None:
+        raise ValueError("Correction comparison requires initial per-read truth; regenerated truth is training data")
+    truth = truth_info[0]
+    model = run_dir / "reprofiled_annotations" / "trained_model.joblib"
+    ref = maybe_attach_samovar_reference(regenerated, model if model.is_file() else None)
+    rates = fit_taxon_efficiency(ref, C=DEFAULT_C, min_efficiency=DEFAULT_MIN_EFFICIENCY, n_jobs=1)
+    # Recall correction is read-level; independent organism profiles have
+    # different units and are handled by the profile correction contract.
+    raw = input_to_abundance_tables(Annotation.from_long_table(initial.DataFrame))
+    corrected = apply_taxon_efficiency(raw, rates, min_efficiency=0.05)
+    rows = [_correction_row(name, table, corrected, truth) for name, table in raw.items()]
+    repro = run_dir / "reprofiled_annotations"
+    if repro.is_dir():
+        ensemble = as_annotation(repro)
+        frame = ensemble.DataFrame
+        if frame is not None and not frame.empty and "sample" in frame.columns:
+            frame = frame.copy()
+            frame["sample"] = (
+                frame["sample"].astype(str).str.replace(r"_reprofiled$", "", regex=True)
+            )
+            ensemble = Annotation.from_long_table(frame)
+        ens_tables = input_to_abundance_tables(ensemble)
+        ens_corr = apply_taxon_efficiency(ens_tables, rates, min_efficiency=0.05)
+        for name, table in ens_tables.items():
+            if str(name).lower() == "samovar":
+                rows.append(_correction_row(name, table, ens_corr, truth))
+                raw[name] = table
+                if name in ens_corr:
+                    corrected[name] = ens_corr[name]
+    summary = pd.DataFrame(rows)
+    dest.mkdir(parents=True, exist_ok=True)
+    summary.to_csv(dest / "comparison.csv", index=False)
+    _plot_correction(
+        summary,
+        dest / "comparison_L1.png",
+        "L1_raw",
+        "L1_logistic",
+        "L1 (relative abundance vs true)",
+        "Abundance L1 vs true (classified taxids)",
+    )
+    _plot_correction(
+        summary,
+        dest / "comparison_R2.png",
+        "R2_raw",
+        "R2_logistic",
+        "R² (relative abundance vs true)",
+        "Abundance R² vs true (classified taxids)",
+    )
+    return summary
+
+
+def _plot_correction(
+    summary: pd.DataFrame,
+    dest: Path,
+    raw_col: str,
+    logi_col: str,
+    ylabel: str,
+    title: str,
+) -> None:
+    if summary.empty or raw_col not in summary.columns:
+        return
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    names = summary["annotator"].astype(str).tolist()
+    raw = summary[raw_col].tolist()
+    logi = summary[logi_col].tolist() if logi_col in summary.columns else [0] * len(raw)
+    x = range(len(names))
+    width = 0.35
+    fig, ax = plt.subplots(figsize=(max(6, 1.4 * len(names)), 4.2))
+    ax.bar([i - width / 2 for i in x], raw, width, label="raw counts", color="#fdae6b")
+    ax.bar([i + width / 2 for i in x], logi, width, label="logistic correction", color="#3182bd")
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(names, rotation=30, ha="right")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.legend()
+    fig.tight_layout()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(dest, dpi=150)
+    plt.close(fig)
+
+
+def score_correction_main(argv=None) -> int:
+    """Public scoring entry point for raw vs logistic-corrected profiles."""
+    parser = argparse.ArgumentParser(prog="samovar score correction")
+    parser.add_argument("--output-dir", "--output_dir", dest="run", required=True)
+    parser.add_argument("--dest", required=True, help="Comparison CSV and figures directory")
+    args = parser.parse_args(argv)
+    try:
+        result = compare_correction(Path(args.run), Path(args.dest))
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(result.to_string(index=False))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:

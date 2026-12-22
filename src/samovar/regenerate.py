@@ -17,10 +17,11 @@ Modes:
 - ``glm``: correlation-aware synthetic communities (Python).
 - ``camisim-table`` (aliases camisim, cami): CAMISIM log-normal community
   design on the observed taxIDs (same engine as ``samovar generate --simulator camisim --camisim-mode table``).
-- ``concat``: merge prior annotator tables into one (union taxa, equal
-  reads per taxon), then one regeneration.
-- ``concat_weighted`` (default): same merge into one table, summing counts
-  for shared taxa (same proportions as the mean across annotators).
+- ``concat``: merge every tool and sample into one community with equal
+  taxon mass. ``N_reads`` is that community's total. ``N`` other than 1 is rejected.
+- ``concat_weighted`` (default): one community whose taxon weights are the
+  mean relative abundance of every non-empty tool/sample column, totalling
+  ``N_reads``. ``N`` other than 1 is rejected.
 - ``samovar``: optional R regenerator (not part of the Python install). Looked
   up via ``SAMOVAR_R_REGENERATE`` / config ``annotation_regenerate_r``.
 - any other name: custom ``table_reads_generator`` registered with
@@ -242,6 +243,18 @@ def is_concat_mode(mode: Optional[str]) -> bool:
     return kind == "builtin" and name in {"concat", "concat_weighted"}
 
 
+def require_concat_community_count(mode: Optional[str], n: Any) -> None:
+    """``N`` counts communities. A concat mode already has exactly one."""
+    if n in (None, "", False) or not is_concat_mode(mode):
+        return
+    count = int(n)
+    if count != 1:
+        raise ValueError(
+            f"{mode} builds one synthetic community. N={count} is a community "
+            "count, not a read depth. Use N_reads to set that depth, or omit N."
+        )
+
+
 def coerce_seed(seed: Any, default: int = 42) -> int:
     """Stable non-negative seed for numpy / sklearn / ISS."""
     if seed is None or seed is False:
@@ -428,6 +441,22 @@ def _union_count_matrix(data: Any) -> pd.DataFrame:
     return stacked
 
 
+def _allocate_community_total(weights: pd.Series, target: int) -> pd.Series:
+    """Allocate one integer community total by deterministic largest remainder."""
+    values = pd.to_numeric(weights, errors="coerce").fillna(0.0).clip(lower=0.0)
+    total = float(values.sum())
+    if total <= 0:
+        return pd.Series(0, index=values.index, dtype="int64")
+    raw = values * float(target) / total
+    allocated = np.floor(raw).astype("int64")
+    remaining = int(target) - int(allocated.sum())
+    if remaining > 0:
+        fractions = (raw - allocated).sort_values(ascending=False, kind="stable")
+        recipients = list(fractions.index[:remaining])
+        allocated.loc[recipients] += 1
+    return allocated
+
+
 def regenerate_concat(
     data,
     *,
@@ -436,33 +465,48 @@ def regenerate_concat(
     max_genomes: Any = None,
     table_name: Optional[str] = None,
 ) -> Dict[str, pd.DataFrame]:
-    """Merge prior abundance tables into one community.
+    """Merge prior abundance tables into exactly one synthetic community.
 
-    ``concat``: union of taxa, equal reads per taxon (optionally totalling
-    ``n_reads`` per sample). ``concat_weighted``: union of taxa with summed
-    counts on shared taxids.
+    ``concat`` gives every union taxon equal mass. ``concat_weighted`` uses the
+    mean relative abundance across all non-empty tool/sample columns. Both
+    modes allocate exactly ``n_reads`` when it is provided; otherwise weighted
+    mode preserves the mean non-empty column mass and equal mode uses one count
+    per taxon.
     """
-    stacked = _union_count_matrix(data)
     name = table_name or ("concat_weighted" if weighted else "concat")
-    if stacked.empty:
+    parts = _source_matrices(data)
+    if not parts:
         return {name: pd.DataFrame(columns=["taxid"])}
-    stacked = cap_matrix_taxa(stacked, max_genomes)
+    taxa = []
+    seen_taxa = set()
+    source_mass = []
+    normalized = []
+    for _source, matrix in parts:
+        matrix = matrix.copy()
+        matrix.index = matrix.index.astype(str)
+        for taxid in matrix.index:
+            if taxid not in seen_taxa:
+                seen_taxa.add(taxid)
+                taxa.append(taxid)
+        active = matrix.columns[matrix.sum(axis=0) > 0]
+        if len(active):
+            source_mass.extend(matrix[active].sum(axis=0).astype(float).tolist())
+            normalized.append(matrix[active].div(matrix[active].sum(axis=0), axis=1))
+    if not normalized:
+        return {name: pd.DataFrame(columns=["taxid"])}
     if weighted:
-        mat = stacked.round()
+        weights = pd.Series(0.0, index=taxa)
+        for matrix in normalized:
+            weights = weights.add(matrix.sum(axis=1), fill_value=0.0)
+        target = int(n_reads) if n_reads and int(n_reads) > 0 else max(
+            1, round(float(np.mean(source_mass)))
+        )
     else:
-        n_taxa = int(len(stacked.index))
-        target = int(n_reads) if n_reads and int(n_reads) > 0 else None
-        if n_taxa <= 0:
-            mat = stacked
-        elif target is None:
-            mat = pd.DataFrame(1.0, index=stacked.index, columns=stacked.columns)
-        else:
-            per = max(1, target // n_taxa)
-            mat = pd.DataFrame(float(per), index=stacked.index, columns=stacked.columns)
-            leftover = target - per * n_taxa
-            if leftover > 0 and len(mat.index):
-                first = mat.index[0]
-                mat.loc[first] = mat.loc[first] + leftover
+        weights = pd.Series(1.0, index=taxa)
+        target = int(n_reads) if n_reads and int(n_reads) > 0 else len(taxa)
+    weights = cap_matrix_taxa(weights.to_frame("community"), max_genomes)["community"]
+    community = _allocate_community_total(weights, target)
+    mat = community.to_frame("community")
     return {name: _abundance_table_from_matrix(mat, name)}
 
 
@@ -872,12 +916,25 @@ def regenerate_annotation_tables(
         ranked["failed"] = list(generate_errors)
     mixed = ranked.get("tables") or {}
     if not mixed:
+        ineligible = {
+            row.get("mode")
+            for row in ranked.get("candidates") or []
+            if row.get("reason") == "identity copy is not comparable with itself"
+        }
         for mode in modes:
-            if tables_by_mode.get(mode):
-                mixed = tables_by_mode[mode]
-                ranked["winner"] = mode
-                ranked["tables"] = mixed
-                break
+            if mode in ineligible or not tables_by_mode.get(mode):
+                continue
+            mixed = tables_by_mode[mode]
+            ranked["winner"] = mode
+            ranked["tables"] = mixed
+            break
+    payload = {k: v for k, v in ranked.items() if k != "tables"}
+    if select_best and not mixed:
+        write_table_selection(out / "table_selection.json", payload)
+        raise RuntimeError(
+            "No regeneration mode is comparable with the observed tables. "
+            "An identity copy cannot win a comparison with itself."
+        )
     if not mixed:
         raise RuntimeError(
             "No table_reads_generator produced abundance tables. "
@@ -886,7 +943,6 @@ def regenerate_annotation_tables(
             + (f" Unsupported: {unsupported}" if unsupported else "")
         )
     _write_abundance_tables(out, mixed)
-    payload = {k: v for k, v in ranked.items() if k != "tables"}
     write_table_selection(out / "table_selection.json", payload)
     write_table_selection(candidates_root / "table_selection.json", payload)
     try:
@@ -935,6 +991,197 @@ def sample_names_from_abundance_columns(
         else:
             names.append(col_s)
     return names
+
+
+def validate_regeneration_resume(config):
+    import json
+
+    path = Path(config.output_dir) / 'regenerated' / '.regeneration.json'
+    if not path.is_file():
+        return
+    plan = json.loads(path.read_text())
+    requested = {'regeneration': config.regeneration or {}, 'N_reads': config.regeneration_n_reads,
+                 'seed': config.regeneration_seed, 'mode': config.regeneration_mode}
+    if 'selected_modes' in plan.get('configuration', {}):
+        selection_path = Path(config.output_dir) / 'regenerated' / '.regenerated_abundance' / 'table_selection.json'
+        if not selection_path.is_file():
+            raise ValueError('Regeneration table selection is missing; cannot resume')
+        selection = json.loads(selection_path.read_text())
+        selected = selection.get('winner_by_annotator') or {}
+        if not selected and selection.get('winner'):
+            selected = {path.stem: selection['winner'] for path in selection_path.parent.glob('*.csv')}
+        requested['selected_modes'] = selected
+    if plan.get('configuration') != requested:
+        raise ValueError('Regeneration library configuration changed after simulation; use a fresh run or branch before regeneration')
+    for reference in plan.get('references', {}).values():
+        path = Path(reference['path'])
+        if not path.is_file() and reference.get('fasta_sha256'):
+            path = Path(str(path) + '.gz')  # Catalog harvesting compresses run-local FASTA.
+        stat = path.stat()
+        if (stat.st_size, stat.st_mtime_ns) != (reference['size'], reference['mtime_ns']):
+            from samovar.genome_index import _file_sha256
+            checksum = reference.get('fasta_sha256')
+            if checksum and _file_sha256(path, decompress=True) == checksum:
+                continue
+            raise ValueError(f"Selected regeneration reference changed: {reference['path']}")
+
+
+def validate_legacy_hybrid_template(rows, settings):
+    """Mixed legacy libraries cannot imply a single-library regeneration schema."""
+    template = (settings or {}).get('template')
+    selected = [row for row in rows if not isinstance(template, str) or row['sample_id'] == template]
+    mixed = any(row.get('technology') == 'hybrid' and row.get('hybrid', '').lower() != 'na'
+                for row in selected)
+    explicit = template.get('libraries', []) if isinstance(template, dict) else []
+    if (mixed and not explicit) or any(
+        isinstance(item, dict) and (item.get('technology') == 'hybrid' or item.get('reads_generator') == 'hybrid')
+        for item in explicit
+    ):
+        raise ValueError(
+            'Legacy mixed hybrid libraries cannot be regenerated automatically. '
+            'Use separate samovar generate --generation illumina --reads_generator iss and '
+            '--generation ont --reads_generator nanosim invocations in the same output directory, '
+            'or set regeneration.template.libraries with a concrete single-library technology '
+            'and matching reads_generator (not hybrid). Use --mode benchmark for initial-only analysis.'
+        )
+
+
+def library_templates(config):
+    """Initial library schemas and realized fragment weights, without evaluation truth."""
+    from samovar.config import load_reads_manifest, iter_generations
+    from samovar.seqio import _library_scope, find_fastq_mate, iter_fastq_records, sample_name_from_r1
+    from samovar.metagenome_generators import library_template
+
+    path = str(config.get('initial_reads_manifest') or '')
+    settings = config.get('regeneration') or {}
+    if not isinstance(settings, dict) or set(settings) - {'template', 'library_weights'}:
+        raise ValueError('regeneration accepts template and library_weights')
+    samples = {}
+    profile_samples = set()
+    observed = config.get('observed_abundance_dir')
+    if observed:
+        for table in Path(observed).glob('*.csv'):
+            profile_samples.update(str(col)[2:] for col in pd.read_csv(table, nrows=0).columns
+                                   if str(col).startswith('N_'))
+    records = iter_generations(Path(config.get('run_dir') or Path(path).parent)) if path else []
+    if path and Path(path).is_file():
+        rows = load_reads_manifest(path)
+        validate_legacy_hybrid_template(rows, settings)
+        for row in rows:
+            if row['mate'] == 'R2' or row.get('hybrid', '').lower() == 'na':
+                continue
+            params = dict(part.split('=', 1) for part in row.get('settings', '').split(';') if '=' in part)
+            matches = [record.get('identity', {}) for record in records
+                       if record.get('identity', {}).get('name') in {row['generation_id'], row['library_id']}]
+            if not matches:
+                matches = [record.get('identity', {}) for record in records
+                           if record.get('identity', {}).get('name') == 'default'
+                           and row['generation_id'] in {record.get('identity', {}).get('reads_generator'), record.get('identity', {}).get('simulator')}]
+            if not matches and len(records) == 1:
+                matches = [records[0].get('identity', {})]
+            identity = matches[0] if matches else {}
+            generator = params.get('reads_generator') or identity.get('metagenome_generator') or identity.get('reads_generator') or config.get('reads_generator') or 'iss'
+            if generator == 'hybrid':
+                if identity.get('extra_flags') and (not settings.get('template') or settings.get('template') == row['sample_id']):
+                    raise ValueError('Hybrid generator flags need explicit per-library regeneration.template')
+                generator = 'nanosim' if row['technology'] == 'ont' else 'iss'
+            if not settings.get('template') and library_template(generator)['technology'] != row['technology'] and generator in {'iss', 'nanosim', 'ont', 'art', 'wgsim'}:
+                raise ValueError(f"Library {row['library_id']} requires an explicit regeneration.template generator for {row['technology']}")
+            working = Path(config.get('run_dir') or Path(path).parent) / 'initial_trimmed'
+            scope = _library_scope(row['sample_id'], row['library_id'])
+            source = find_fastq_mate(working, scope) if working.is_dir() else None
+            if source is None and working.is_dir():
+                source = find_fastq_mate(working, sample_name_from_r1(row['path']))
+            source = source or Path(row['path'])
+            weight = sum(1 for _ in iter_fastq_records(source))
+            if row['layout'] == 'interleaved' and source == Path(row['path']):
+                weight /= 2
+            sample = row['sample_id']
+            legacy_sample = sample_name_from_r1(row['path'])
+            if sample not in profile_samples and legacy_sample in profile_samples:
+                sample = legacy_sample
+            samples.setdefault(sample, []).append({
+                'library_id': row['library_id'], 'technology': row['technology'],
+                'layout': 'pe' if row['layout'] == 'interleaved' else row['layout'],
+                'hybrid': row.get('hybrid', ''), 'reads_generator': generator,
+                'model': params.get('model') or identity.get('model') or config.get('model') or 'hiseq',
+                'read_length': int(params.get('read_length') or identity.get('read_length') or config.get('read_length') or 150),
+                'extra_flags': params.get('extra_flags', identity.get('extra_flags', '')),
+                'weight': weight, 'pool': row.get('pool', ''),
+            })
+    template = settings.get('template')
+    if isinstance(template, str):
+        if template not in samples:
+            raise ValueError(f'Unknown regeneration.template sample {template!r}')
+    elif template is not None:
+        if not isinstance(template, dict) or set(template) != {'libraries'} or not template['libraries']:
+            raise ValueError('regeneration.template must name a source sample or contain libraries')
+        libraries = []
+        for item in template['libraries']:
+            required = {'library_id', 'technology', 'layout', 'reads_generator'}
+            allowed = required | {'model', 'extra_flags', 'weight', 'hybrid', 'read_length'}
+            if not isinstance(item, dict) or not required <= item.keys() or item.keys() - allowed:
+                raise ValueError(f'Explicit regeneration libraries require {sorted(required)}')
+            if item['layout'] not in {'se', 'pe'}:
+                raise ValueError('Regenerated library layout must be se or pe')
+            from samovar.reads_generators import resolve_reads_generator
+            builtin, generator = resolve_reads_generator(item['reads_generator'])
+            if builtin == 'builtin' and (generator == 'hybrid' or library_template(generator)['technology'] != item['technology']):
+                raise ValueError('Explicit regeneration generator must produce the declared single-library technology')
+            libraries.append({'model': config.get('model') or 'hiseq', 'extra_flags': '',
+                              'weight': 1, 'pool': '', 'hybrid': '', **item})
+        if len({item['library_id'] for item in libraries}) != len(libraries):
+            raise ValueError('Duplicate regeneration library_id')
+        samples['__explicit__'] = libraries
+    elif not samples:
+        return {}
+    weights = settings.get('library_weights')
+    for sample, libraries in samples.items():
+        libraries.sort(key=lambda item: item['library_id'])
+        if weights is not None and (template is None or sample == (template if isinstance(template, str) else '__explicit__')):
+            if not isinstance(weights, dict) or set(weights) != {item['library_id'] for item in libraries}:
+                raise ValueError('regeneration.library_weights must name every selected library')
+            for item in libraries:
+                item['weight'] = float(weights[item['library_id']])
+        for item in libraries:
+            item['weight'] = float(item['weight'])
+        if any(not np.isfinite(item['weight']) or item['weight'] < 0 for item in libraries):
+            raise ValueError('Regeneration library weights must be finite and nonnegative')
+    return samples
+
+
+def community_libraries(config, samples, community, source=None):
+    """Mode-aware lineage and a single compatible sequencing template."""
+    selected = config.get('_selected_regeneration_modes') or {}
+    mode_name = selected.get(source, config.get('regeneration_mode', 'direct'))
+    if selected and source not in selected:
+        raise ValueError(f'No selected regeneration mode for annotator {source!r}')
+    kind, mode = resolve_regeneration_mode(mode_name)
+    template = (config.get('regeneration') or {}).get('template')
+    original = sorted(key for key in samples if key != '__explicit__')
+    direct = kind == 'builtin' and mode == 'direct'
+    parents = [community] if direct else original
+    if direct and community not in samples and not template:
+        raise ValueError(f'Direct community {community!r} has no initial library template')
+    selected = [template] if isinstance(template, str) else ['__explicit__'] if template else parents
+    choices = [samples[key] for key in selected]
+    def schema(libraries):
+        return [{key: value for key, value in item.items() if key not in {'weight', 'pool'}} for item in libraries]
+    if not choices or any(schema(item) != schema(choices[0]) for item in choices[1:]):
+        raise ValueError(f'{mode} combines incompatible initial library templates; set regeneration.template explicitly')
+    libraries = [dict(item) for item in choices[0]]
+    for index, item in enumerate(libraries):
+        item['weight'] = sum(choice[index]['weight'] for choice in choices)
+        if not direct:
+            item['pool'] = 'synthetic_' + community
+    if not sum(item['weight'] for item in libraries):
+        if (config.get('regeneration') or {}).get('library_weights') is not None or isinstance(template, dict):
+            raise ValueError('Selected regeneration template has no positive library weights')
+        for item in libraries:
+            item['weight'] = 1  # Empty source libraries still describe valid zero-depth outputs.
+    lineage = 'direct' if direct else 'global' if kind == 'builtin' and mode in {'concat', 'concat_weighted'} else 'synthetic'
+    return libraries, {'kind': lineage, 'source_samples': parents,
+                       'source_pools': sorted({item['pool'] for key in parents if key in samples for item in samples[key] if item['pool']})}
 
 
 def synthetic_sample_names(

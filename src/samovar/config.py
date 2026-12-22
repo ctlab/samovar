@@ -1,3 +1,4 @@
+import json
 import os
 import shlex
 import re
@@ -6,7 +7,7 @@ import sys
 import warnings
 import yaml
 import argparse
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Union
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -228,6 +229,38 @@ def _annotation_combine_bash(
     )
 
 
+_CHECKPOINT_HOOKS = r"""
+ckpt_event() {
+  if [ -n "${SAMOVAR_EXEC_EVENTS:-}" ]; then
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "${3:-}" "${4:-}" >> "$SAMOVAR_EXEC_EVENTS" ||
+      printf 'Warning: could not write checkpoint telemetry to %s\n' "$SAMOVAR_EXEC_EVENTS" >&2 || :
+  fi
+}
+
+_samovar_active_stage=
+ckpt_on_exit() {
+  if [ "$1" -ne 0 ] && [ -n "$_samovar_active_stage" ]; then
+    ckpt_event failed "$_samovar_active_stage" "$1"
+  fi
+}
+trap 'ckpt_on_exit "$?"' EXIT
+
+ckpt_skip() {
+  if ! "$PYTHON_PATH" -m samovar.exec_control active "$1"; then
+    _samovar_skip_reason="outside window"
+    return 0
+  fi
+  _samovar_skip_reason="checkpoint reused"
+  "$PYTHON_PATH" -m samovar.exec_control skip "$out_dir" "$1"
+}
+
+ckpt_finish() {
+  "$PYTHON_PATH" -m samovar.exec_control mark "$out_dir" "$1"
+  echo "[checkpoint] done $1"
+}
+"""
+
+
 def _checkpoint_block(name: str, body: str) -> str:
     """Wrap a bash snippet so it is skipped when the named checkpoint exists.
 
@@ -236,16 +269,21 @@ def _checkpoint_block(name: str, body: str) -> str:
     """
     quoted = shlex.quote(name)
     return (
-        f"if ckpt_skip {name}; then\n"
+        f"if ckpt_skip {quoted}; then\n"
         f"  echo \"[checkpoint] skip {name}\"\n"
+        f"  ckpt_event skipped {quoted} \"$_samovar_skip_reason\"\n"
         f"else\n"
+        f"  _samovar_active_stage={quoted}\n"
+        f"  ckpt_event started {quoted}\n"
         f"  echo \"[checkpoint] run {name}\"\n"
         f"  _samovar_rt0=$(date +%s.%N)\n"
         f"{_indent_bash(body, 2)}\n"
         f"  _samovar_rt1=$(date +%s.%N)\n"
         f"  \"$PYTHON_PATH\" -m samovar.runtime record-stage "
         f"\"$out_dir\" {quoted} \"$_samovar_rt0\" \"$_samovar_rt1\"\n"
-        f"  ckpt_finish {name}\n"
+        f"  ckpt_finish {quoted}\n"
+        f"  _samovar_active_stage=\n"
+        f"  ckpt_event succeeded {quoted}\n"
         f"fi\n"
     )
 
@@ -258,6 +296,7 @@ _IN_TREE_ANNOTATOR_MODULES = {
     "kmer": "samovar.kmer2",
     "kmer2": "samovar.kmer2",
     "kmer_encoder": "samovar.kmer_encoder",
+    "kmer_cluster": "samovar.kmer_cluster",
     "length": "samovar.length",
     "constant_taxid": "samovar.baselines.constant_taxid",
     "constant9606": "samovar.baselines.constant_taxid",
@@ -273,6 +312,12 @@ def _portable_annotator_cmd(cmd: str, *, allow_python_script: bool = False) -> s
     In-tree modules are stored as ``python -m samovar.<module>``.
     Warns (does not fail) if some other token is not on PATH and not in config.
     """
+    if not allow_python_script:
+        from samovar.main_config import lookup_tool_record
+        from samovar.paths import load_config
+        token = (command_argv(cmd) or [''])[0]
+        record = lookup_tool_record(load_config(), token) or {}
+        allow_python_script = record.get('type') == 'profiler'
     from samovar.paths import resolve_executable
 
     text = (cmd or "").strip()
@@ -357,6 +402,444 @@ def _flag_database_label(token: str) -> str:
         return Path(text.rstrip("/")).name
     return text
 
+
+READS_MANIFEST_COLUMNS = (
+    "sample_id",
+    "path",
+    "library_id",
+    "technology",
+    "layout",
+    "mate",
+    "generation_id",
+    "repeat_id",
+)
+READS_MANIFEST_OPTIONAL = ("pool", "hybrid", "settings")
+_READS_LAYOUTS = {"se", "pe", "interleaved"}
+_READS_HYBRID = {"illumina", "ont", "pacbio", "bgi", "mgi", "1", "na", "selected"}
+
+
+def load_reads_manifest(path: str) -> List[Dict[str, str]]:
+    """Read schema version 1: one file per row. Filenames do not fill the fields."""
+    import csv
+
+    manifest = Path(path)
+    if not manifest.is_file():
+        raise ValueError(f"reads_manifest not found: {manifest}")
+    with manifest.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        header = list(reader.fieldnames or [])
+        required = list(READS_MANIFEST_COLUMNS)
+        if header[: len(required)] != required:
+            raise ValueError(
+                "reads manifest version 1 requires columns " + ", ".join(required)
+            )
+        extra = header[len(required) :]
+        allowed = [name for name in READS_MANIFEST_OPTIONAL if name in extra]
+        if extra != allowed:
+            raise ValueError(
+                "reads manifest version 1 optional columns are pool, hybrid, settings"
+            )
+        rows: List[Dict[str, str]] = []
+        seen: Dict[str, int] = {}
+        for line_no, raw in enumerate(reader, start=2):
+            row = {key: (raw.get(key) or "").strip() for key in header}
+            for key in required:
+                if key in {"mate", "generation_id", "repeat_id"}:
+                    continue
+                if not row[key]:
+                    raise ValueError(f"reads manifest line {line_no}: {key} is required")
+            layout = row["layout"].lower()
+            if layout not in _READS_LAYOUTS:
+                raise ValueError(f"reads manifest line {line_no}: unknown layout {row['layout']!r}")
+            row["layout"] = layout
+            if layout == "pe" and row["mate"] not in {"R1", "R2"}:
+                raise ValueError(f"reads manifest line {line_no}: pe mate must be R1 or R2")
+            hybrid = row.get("hybrid", "")
+            if hybrid and hybrid.lower() not in _READS_HYBRID:
+                raise ValueError(f"reads manifest line {line_no}: unknown hybrid {hybrid!r}")
+            if hybrid:
+                row["hybrid"] = hybrid.lower()
+            file_path = Path(row["path"])
+            if not file_path.is_absolute():
+                file_path = manifest.parent / file_path
+            file_path = file_path.resolve()
+            if not file_path.is_file():
+                raise ValueError(f"reads manifest line {line_no}: file not found: {file_path}")
+            key = str(file_path)
+            if key in seen:
+                raise ValueError(
+                    f"reads manifest duplicate path {file_path} (lines {seen[key]} and {line_no})"
+                )
+            seen[key] = line_no
+            row["path"] = key
+            rows.append(row)
+    pairs: Dict[tuple, set] = {}
+    for row in rows:
+        if row["layout"] != "pe":
+            continue
+        pairs.setdefault((row["sample_id"], row["library_id"]), set()).add(row["mate"])
+    for (sample_id, library_id), mates in pairs.items():
+        if mates != {"R1", "R2"}:
+            raise ValueError(
+                f"reads manifest pe library {library_id!r} of sample {sample_id!r} needs both R1 and R2"
+            )
+    return rows
+
+
+def write_reads_manifest(path: str, rows: List[Dict[str, str]]) -> str:
+    """Write schema version 1. Empty pool, hybrid, and settings cells are kept."""
+    import csv
+
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    header = list(READS_MANIFEST_COLUMNS) + list(READS_MANIFEST_OPTIONAL)
+    with dest.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=header, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: row.get(key, "") for key in header})
+    return str(dest)
+
+
+DEFAULT_GENERATION = "default"
+_FASTQ_READY = (".fastq", ".fastq.gz", ".fq", ".fq.gz")
+
+
+def generation_name_of(args: Any) -> str:
+    name = str(getattr(args, "generation", None) or "").strip() or DEFAULT_GENERATION
+    if name in {".", ".."} or "/" in name or "\\" in name:
+        raise ValueError(f"generation name {name!r} must be a single path segment")
+    return name
+
+
+def _generation_folder(root: Path) -> Path:
+    return root / ".generate" / "generations"
+
+
+def generation_record_path(root: Path, name: str) -> Path:
+    return _generation_folder(root) / f"{name}.json"
+
+
+def generation_record(root: Path, name: str) -> Optional[Dict[str, Any]]:
+    path = generation_record_path(root, name)
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def iter_generations(root: Path) -> List[Dict[str, Any]]:
+    folder = _generation_folder(root)
+    if not folder.is_dir():
+        return []
+    records = []
+    for path in sorted(folder.glob("*.json")):
+        record = generation_record(root, path.stem)
+        if record:
+            records.append(record)
+    return records
+
+
+def effective_generation(args: Any) -> Dict[str, Any]:
+    """Configuration a later generate must match. This is not the raw CLI string."""
+    from samovar.metagenome_generators import library_template
+    from samovar.paths import absolute_path
+
+    name = generation_name_of(args)
+    reads = str(getattr(args, "reads_generator", None) or "").strip().lower()
+    meta = str(getattr(args, "metagenome_generator", None) or "").strip().lower()
+    simulator = str(getattr(args, "simulator", None) or "iss").strip().lower()
+    generator = meta or reads or simulator or "iss"
+    abundance = str(getattr(args, "abundance_table", None) or "").strip()
+    abundance_text = str(Path(abundance).resolve()) if abundance else ""
+    n_samples = getattr(args, "n_samples", None)
+    if abundance_text:
+        from samovar.abundance import generation_sample_names
+
+        samples = [str(sample) for sample in generation_sample_names(abundance_text, n_samples)]
+        n_samples = len(samples)
+    else:
+        n_samples = 10 if n_samples is None else int(n_samples)
+        samples = [str(index) for index in range(1, n_samples + 1)]
+    genome = str(getattr(args, "genome_dir", None) or "").strip()
+    host = str(getattr(args, "host_genome", None) or "").strip()
+    accessions = sorted(str(item) for item in (getattr(args, "accessions", None) or []))
+    locked = getattr(args, "genomes", None) or []
+    if isinstance(locked, str):
+        locked = [locked]
+
+    def _num(value: Any) -> Optional[float]:
+        if value in (None, ""):
+            return None
+        return float(value)
+
+    return {
+        "name": name,
+        "reads_generator": reads or ("" if meta else "iss"),
+        "metagenome_generator": meta,
+        "simulator": simulator,
+        "model": str(getattr(args, "model", None) or "hiseq"),
+        "seed": int(42 if getattr(args, "seed", None) is None else args.seed),
+        "n_samples": int(n_samples),
+        "samples": samples,
+        "total_reads": int(2000 if getattr(args, "total_reads", None) is None else args.total_reads),
+        "host_fraction": str(
+            "RANDOM" if getattr(args, "host_fraction", None) is None else args.host_fraction
+        ),
+        "abundance_table": abundance_text,
+        "table_reads_generator": str(getattr(args, "table_reads_generator", None) or ""),
+        "extra_flags": str(getattr(args, "extra_flags", None) or "").strip(),
+        "genome_dir": absolute_path(genome) if genome else "",
+        "accessions": accessions,
+        "host_genome": absolute_path(host) if host else "",
+        "locked_genomes": sorted(str(Path(item).resolve()) if str(item) else "" for item in locked),
+        "max_genomes": _num(getattr(args, "max_genomes", None)),
+        "max_genome_mb": _num(getattr(args, "max_genome_mb", None)),
+        "genome_skip_list": str(getattr(args, "genome_skip_list", None) or ""),
+        "library": library_template(generator),
+    }
+
+
+def generation_reads_dir(identity: Mapping[str, Any]) -> str:
+    name = str(identity["name"])
+    if name == DEFAULT_GENERATION:
+        return "initial"
+    return str(Path("generations") / name)
+
+
+def _expected_fastq(identity: Mapping[str, Any]) -> List[str]:
+    layout = str((identity.get("library") or {}).get("layout") or "pe")
+    names = []
+    for sample in identity.get("samples") or []:
+        if layout == "pe":
+            names.extend((f"{sample}_full_R1.fastq", f"{sample}_full_R2.fastq"))
+        else:
+            names.append(f"{sample}_full_R1.fastq")
+    return names
+
+
+def _fastq_ready(path: Path) -> bool:
+    if path.is_file() and path.stat().st_size > 0:
+        return True
+    gzipped = Path(str(path) + ".gz")
+    return gzipped.is_file() and gzipped.stat().st_size > 0
+
+
+def generation_complete(output_dir, name: str) -> bool:
+    root = Path(output_dir)
+    record = generation_record(root, name)
+    if not record:
+        return False
+    directory = root / str(record.get("reads_dir") or "")
+    expected = list(record.get("expected") or [])
+    return bool(expected) and all(_fastq_ready(directory / filename) for filename in expected)
+
+
+def admit_generation(output_dir, identity: Mapping[str, Any]) -> str:
+    """Return ``add`` or ``resume``. A conflicting name raises before any write."""
+    root = Path(output_dir)
+    name = str(identity["name"])
+    stored = generation_record(root, name)
+    if not stored:
+        return "add"
+    if stored.get("identity") != dict(identity):
+        raise ValueError(
+            f"generation {name!r} already exists with a different configuration; "
+            "refusing to overwrite"
+        )
+    return "resume"
+
+
+def commit_generation(output_dir, identity: Mapping[str, Any], config_path: str = "") -> Path:
+    root = Path(output_dir)
+    name = str(identity["name"])
+    destination = generation_record_path(root, name)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "identity": dict(identity),
+        "reads_dir": generation_reads_dir(identity),
+        "config": config_path,
+        "expected": _expected_fastq(identity),
+    }
+    destination.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return destination
+
+
+def _manifest_rows(path: Path) -> List[Dict[str, str]]:
+    import csv
+
+    if not path.is_file():
+        return []
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        return [{key: value or "" for key, value in row.items()} for row in reader]
+
+
+def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
+    """Append FASTQ this generate has already produced. Skip unfinished files."""
+    from samovar.seqio import (
+        FASTQ_R1_SUFFIXES,
+        _CAMISIM_TECH_TAIL,
+        find_fastq_mate,
+        list_r1_files,
+        sample_name_from_r1,
+        _library_scope,
+    )
+
+    root = Path(output_dir)
+    dest = root / "reads_manifest.tsv"
+    try:
+        name = generation_name_of(args)
+    except ValueError:
+        name = DEFAULT_GENERATION
+    record = generation_record(root, name)
+    if record and record.get("reads_dir"):
+        directory = root / str(record["reads_dir"])
+    elif name != DEFAULT_GENERATION:
+        directory = root / "generations" / name
+    else:
+        directory = root / "initial"
+        if not directory.is_dir() or not list_r1_files(directory):
+            directory = root
+    if not directory.is_dir():
+        return None
+    generator = str(
+        getattr(args, "reads_generator", None)
+        or getattr(args, "simulator", None)
+        or "iss"
+    ).strip().lower()
+    default_tech = {
+        "ont": "ont",
+        "nanosim": "ont",
+        "nanosim3": "ont",
+        "pacbio": "pacbio",
+        "bgi": "bgi",
+        "mgi": "mgi",
+    }.get(generator, "illumina")
+    parts = []
+    seed = getattr(args, "seed", None)
+    if seed not in (None, ""):
+        parts.append(f"base_seed={seed}")
+    model = getattr(args, "model", None)
+    if model not in (None, ""):
+        parts.append(f"model={model}")
+    settings = ";".join(parts)
+    previous = _manifest_rows(dest)
+    staged_names = {
+        f"{_library_scope(row['sample_id'], row['library_id'])}{suffix}"
+        for row in previous
+        for suffix in ("_R1.fastq", "_R1.fastq.gz", ".fastq", ".fastq.gz")
+    }
+    rows: List[Dict[str, str]] = []
+    for path in list_r1_files(directory):
+        if path.name in staged_names:
+            continue  # QC may replace staged symlinks with ordinary working copies.
+        sample = sample_name_from_r1(path)
+        technology = default_tech
+        library = default_tech
+        tail = _CAMISIM_TECH_TAIL.search(sample)
+        if tail and tail.group(1).lower() in _READS_HYBRID:
+            technology = tail.group(1).lower()
+            library = technology
+            sample = sample[: tail.start()]
+        stem = sample_name_from_r1(path)
+        layout = str((record or {}).get("identity", {}).get("library", {}).get("layout") or "")
+        mate = find_fastq_mate(directory, stem, "R2")
+        paired = layout != "se" and path.name.endswith(FASTQ_R1_SUFFIXES)
+        if paired and (mate is None or not _fastq_ready(mate)):
+            continue
+        if not _fastq_ready(path):
+            continue
+        if stem.endswith("_full"):
+            sample = stem[: -len("_full")]
+        if name != DEFAULT_GENERATION:
+            library = name
+            technology = str((record or {}).get("identity", {}).get("library", {}).get("technology") or technology)
+            generation_id = name
+        else:
+            generation_id = generator or "iss"
+        common = {
+            "sample_id": sample,
+            "library_id": library,
+            "technology": technology,
+            "generation_id": generation_id,
+            "repeat_id": "",
+            "pool": "",
+            "hybrid": technology if technology in _READS_HYBRID and technology != default_tech else "",
+            "settings": settings,
+        }
+        if paired:
+            for label, src in (("R1", path), ("R2", mate)):
+                rows.append({**common, "path": str(src.resolve()), "layout": "pe", "mate": label})
+        else:
+            rows.append({
+                **common,
+                "path": str(path.resolve()),
+                "layout": "se",
+                "mate": "",
+            })
+    if not rows:
+        return None
+    if previous:
+        known = {str(Path(row.get("path") or "").resolve()) for row in previous if row.get("path")}
+        added = [row for row in rows if row["path"] not in known]
+        if not added:
+            return None
+        return write_reads_manifest(str(dest), previous + added)
+    return write_reads_manifest(str(dest), rows)
+
+
+def record_reads_manifest(output_dir: str, manifest_path: str, rows: List[Dict[str, str]]) -> List[str]:
+    """Store a copy and schema stamp. A changed hash clears read checkpoints.
+
+    A run without a previous stamp keeps its checkpoints.
+    """
+    import hashlib
+    import json
+
+    log = Path(output_dir) / ".log"
+    log.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(
+        json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    stamp_path = log / "artifact_schemas.json"
+    previous: Dict[str, Any] = {}
+    old_hash = ""
+    if stamp_path.is_file():
+        try:
+            loaded = json.loads(stamp_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            loaded = {}
+        if isinstance(loaded, dict):
+            previous = loaded
+            old_hash = str((loaded.get("reads_manifest") or {}).get("sha256") or "")
+    cleared: List[str] = []
+    files = {}
+    for row in rows:
+        path = Path(row['path'])
+        if path.is_file():
+            stat = path.stat()
+            files[str(path)] = [stat.st_size, stat.st_mtime_ns]
+    old_files = (previous.get('reads_manifest') or {}).get('files')
+    if old_hash == digest and old_files is not None and old_files != files:
+        raise ValueError('Manifest source files changed; use a fresh run or branch instead of stale read checkpoints')
+    if old_hash and old_hash != digest:
+        from samovar.exec_control import CHECKPOINT_STEPS, clear_checkpoints
+
+        for name in CHECKPOINT_STEPS:
+            for marker in clear_checkpoints(output_dir, name):
+                cleared.append(marker.stem)
+            if name == "viz_reprofiled":
+                break
+    shutil.copy2(manifest_path, log / "reads_manifest.tsv")
+    previous["reads_manifest"] = {"schema_version": 1, "sha256": digest, 'files': files}
+    stamp_path.write_text(json.dumps(previous, indent=2) + "\n", encoding="utf-8")
+    return cleared
+
+
 @dataclass
 class AnnotatorConfig:
     run_name: str
@@ -372,6 +855,11 @@ class AnnotatorConfig:
 class PipelineConfig:
     input_config: Optional[str] = None
     input_dir: Optional[str] = None
+    reads_manifest: Optional[str] = None
+    reads_rows: Optional[List[Dict[str, str]]] = None
+    routing: Optional[Dict] = None
+    pool_groups: Optional[Dict] = None
+    regeneration: Optional[Dict] = None
     output_dir: str = DEFAULT_OUTPUT_DIR
     annotators: List[AnnotatorConfig] = None
     profile_inputs: Optional[Dict] = None
@@ -429,11 +917,13 @@ class PipelineConfig:
     scoring_tools: Optional[List[str]] = None
     scoring_tool_flags: Optional[Dict[str, str]] = None
     viz: Optional[Dict] = None
+    consensus: Optional[Dict] = None
     reprofiler: str = "rfc2"
     gpu: bool = False
     no_gpu: bool = False
     reprofiler_flags: Optional[str] = None
     reprofiler_tool_flags: Optional[Dict[str, str]] = None
+    resampling: Optional[Dict[str, Any]] = None
     feature_importance: str = "builtin"
     feature_importance_all: bool = False
     feature_importance_flags: Optional[str] = None
@@ -442,6 +932,7 @@ class PipelineConfig:
     qc_initial: str = ""
     qc_generated: str = ""
     qc_postfix: Optional[Dict[str, str]] = None
+    interleaved: Optional[List[str]] = None
     qc_flags: Optional[str] = None
     qc_tool_flags: Optional[Dict[str, str]] = None
     startpoint: str = "setup_reads"
@@ -459,6 +950,8 @@ class PipelineConfig:
         from samovar.viz_annotation import normalize_viz_config
 
         self.viz = normalize_viz_config(self.viz)
+        from samovar.scores import normalize_consensus_config
+        self.consensus = normalize_consensus_config(self.consensus)
         if self.annotators is None:
             self.annotators = []
         if self.genome_dirs is None:
@@ -469,10 +962,14 @@ class PipelineConfig:
             self.scoring_tool_flags = {}
         if self.reprofiler_tool_flags is None:
             self.reprofiler_tool_flags = {}
+        if self.resampling is None:
+            self.resampling = {}
         if self.feature_importance_tool_flags is None:
             self.feature_importance_tool_flags = {}
         if self.qc_postfix is None:
             self.qc_postfix = {}
+        if self.interleaved is None:
+            self.interleaved = []
         if self.qc_tool_flags is None:
             self.qc_tool_flags = {}
         if self.export_tool_flags is None:
@@ -551,6 +1048,15 @@ class PipelineConfig:
                     refs.update({key: value for key, value in vars(args).items() if value is not None})
                     offer_prepare_imports(argparse.Namespace(**refs))
                 config.input_dir = input_config.get('input_dir')
+                config.routing = input_config.get('routing') or {}
+                config.pool_groups = input_config.get('pool_groups')
+                config.regeneration = input_config.get('regeneration')
+                raw_manifest = str(input_config.get("reads_manifest") or "").strip()
+                if raw_manifest:
+                    manifest_path = Path(raw_manifest)
+                    if not manifest_path.is_absolute():
+                        manifest_path = Path(args.input_config).resolve().parent / manifest_path
+                    config.reads_manifest = str(manifest_path)
                 cli_out = getattr(args, "output_dir", None)
                 config.output_dir = cli_out or input_config.get("output_dir") or DEFAULT_OUTPUT_DIR
                 config.read_length = input_config.get('read_length', config.read_length)
@@ -704,6 +1210,14 @@ class PipelineConfig:
                     config.reprofiler_tool_flags = {
                         str(k): str(v) for k, v in yaml_rtf.items()
                     }
+                yaml_resampling = input_config.get("resampling")
+                if yaml_resampling not in (None, "", False):
+                    if not isinstance(yaml_resampling, dict):
+                        raise ValueError("resampling must be a mapping")
+                    config.resampling = dict(yaml_resampling)
+                    from samovar.resample import validate_resampling_block
+
+                    validate_resampling_block(config.resampling, config.output_dir)
                 yaml_fi = (
                     input_config.get("feature_importance")
                     or input_config.get("feature-importance")
@@ -749,6 +1263,11 @@ class PipelineConfig:
                         key: require_known_qc(val) if val else ""
                         for key, val in parsed_pf.items()
                     }
+                from samovar.seqio import normalize_interleaved_groups
+
+                yaml_interleaved = input_config.get("interleaved")
+                if yaml_interleaved not in (None, "", False):
+                    config.interleaved = normalize_interleaved_groups(yaml_interleaved)
                 yaml_qc_flags = input_config.get("qc_flags")
                 if yaml_qc_flags:
                     config.qc_flags = str(yaml_qc_flags)
@@ -909,6 +1428,9 @@ class PipelineConfig:
             manifest = load_manifest(parent)
             if manifest and (manifest.get("input") or {}).get("kind") == "fastq-bootstrap":
                 config.input_dir = str(Path(config.output_dir) / "initial")
+                child_manifest = Path(config.output_dir) / 'reads_manifest.tsv'
+                if child_manifest.is_file():
+                    config.reads_manifest = str(child_manifest)
                 rewritten = Path(config.output_dir) / ".log" / "bootstrap_truth.tsv"
                 if rewritten.is_file():
                     config.initial_ground_truth_table = str(rewritten)
@@ -925,7 +1447,20 @@ class PipelineConfig:
             found = references_from_generate(config.output_dir)
             if found:
                 config.profile_references = found
-        if config.input_dir:
+        if getattr(args, "_use_branch_initial", False):
+            config.input_dir = str((Path(config.output_dir) / "initial").resolve())
+        if not config.reads_manifest:
+            generated = Path(config.output_dir) / "reads_manifest.tsv"
+            if generated.is_file():
+                config.reads_manifest = str(generated)
+        if config.reads_manifest:
+            config.reads_rows = load_reads_manifest(config.reads_manifest)
+        from samovar.seqio import configure_pool_groups, validate_annotation_routing, validate_routing_resume
+
+        validate_annotation_routing(config.routing)
+        validate_routing_resume(config)
+        configure_pool_groups(config, input_config.get('pool_groups'))
+        if config.input_dir and not config.reads_rows:
             from samovar.seqio import link_or_copy_reads
 
             link_or_copy_reads(config.input_dir, Path(config.output_dir) / "initial", validate_only=True)
@@ -1005,6 +1540,12 @@ class PipelineConfig:
                     ):
                         type_name = "kmer_encoder"
                         cmd = f"{shlex.quote(python_path())} -m samovar.kmer_encoder"
+                    if (run_name.lower().replace("-", "_") == "kmer_cluster"
+                        or type_name.lower().replace("-", "_") == "kmer_cluster"
+                        or "samovar.kmer_cluster" in cmd_join
+                        or cmd == str(Path(__file__).with_name("kmer_cluster.py"))):
+                        type_name = "kmer_cluster"
+                        cmd = f"{shlex.quote(python_path())} -m samovar.kmer_cluster"
                     # Konstantaza CLI: --custom-test "metauto /path/to/db"
                     if run_name.lower() in {"custom", "custom-test", "custom_test"}:
                         run_name = type_name
@@ -1112,6 +1653,8 @@ class PipelineConfig:
             n_reads = getattr(args, "n_reads", None)
         if n_reads is not None:
             config.regeneration_n_reads = int(n_reads)
+        if getattr(args, "seed", None) is not None:
+            config.regeneration_seed = int(args.seed)
         regen_n = getattr(args, "regeneration_n", None)
         if regen_n is not None:
             config.regeneration_n = int(regen_n)
@@ -1251,6 +1794,16 @@ class PipelineConfig:
         )
         if cli_reprofiler:
             config.reprofiler = require_known_reprofiler(cli_reprofiler)
+        resampling_config = getattr(args, "resampling_config", None)
+        if resampling_config:
+            with open(resampling_config, "r", encoding="utf-8") as stream:
+                block = yaml.safe_load(stream) or {}
+            if not isinstance(block, dict):
+                raise ValueError("--resampling-config must contain a YAML mapping")
+            config.resampling = dict(block.get("resampling", block))
+            from samovar.resample import validate_resampling_block
+
+            validate_resampling_block(config.resampling, config.output_dir)
         if getattr(args, "no_gpu", False):
             config.gpu = False
             config.no_gpu = True
@@ -1398,6 +1951,11 @@ class PipelineConfig:
             config.qc_generated = require_known_qc(cli_qc_g)
         elif config.qc and not config.qc_generated:
             config.qc_generated = config.qc
+        cli_interleaved = getattr(args, "interleaved", None)
+        if cli_interleaved:
+            from samovar.seqio import normalize_interleaved_groups
+
+            config.interleaved = normalize_interleaved_groups(cli_interleaved)
         cli_qc_pf = getattr(args, "qc_postfix", None)
         if cli_qc_pf:
             parsed_pf = parse_qc_postfix(cli_qc_pf)
@@ -1509,6 +2067,8 @@ class PipelineConfig:
             if value is not None:
                 viz[key] = value
         config.viz = normalize_viz_config(viz)
+        from samovar.scores import normalize_consensus_config
+        config.consensus = normalize_consensus_config(input_config.get('consensus'))
 
         cli_start = getattr(args, "startpoint", None)
         if cli_start:
@@ -1634,6 +2194,28 @@ class PipelineConfig:
                 config.regeneration_modes = filtered
                 config.regeneration_mode = filtered[0]
         config._reject_unused_initial_ground_truth()
+        from samovar.regenerate import validate_regeneration_resume
+        validate_regeneration_resume(config)
+        if config.regeneration and (not isinstance(config.regeneration, dict) or set(config.regeneration) - {'template', 'library_weights'}):
+            raise ValueError('regeneration accepts template and library_weights')
+        from samovar.exec_control import step_in_window
+        if step_in_window('regenerate_reads', config.startpoint, config.endpoint):
+            from samovar.regenerate import validate_legacy_hybrid_template
+            rows = config.reads_rows
+            if rows is None:
+                rows = [{'sample_id': sample, 'technology': record['identity'].get('library', {}).get('technology', '')}
+                        for record in iter_generations(Path(config.output_dir))
+                        for sample in record['identity'].get('samples', [])]
+            validate_legacy_hybrid_template(rows, config.regeneration)
+        if config.routing:
+            known = {"annotator"} | {ann.run_name for ann in config.annotators} | {ann.type for ann in config.annotators}
+            for stage, routes in config.routing.items():
+                unknown = set(routes) - known
+                if unknown:
+                    raise ValueError(f"routing {stage} refers to unknown tools: {', '.join(sorted(unknown))}")
+                for ann in config.annotators:
+                    if ann.output_level == "profile" and routes:
+                        raise ValueError("native profiler depooling is not supported in a routed per-read stage; run native profiles separately")
         return config
 
     def _fastq_for_ground_truth(self) -> bool:
@@ -1670,9 +2252,14 @@ class PipelineConfig:
 
     def generate_configs(self, base_dir: str) -> Dict[str, str]:
         """Generate all necessary config files and return their paths"""
+        from samovar.genome_cache import run_genome_view
         from samovar.taxdump import require_metax_taxdump
 
         require_metax_taxdump(self.annotators)
+        from samovar.regenerate import require_concat_community_count
+
+        for mode in self.regeneration_modes or []:
+            require_concat_community_count(mode, self.regeneration_n)
         base_path = Path(absolute_path(base_dir))
         configs_dir = base_path / '.log' / 'configs'
         configs_dir.mkdir(parents=True, exist_ok=True)
@@ -1680,9 +2267,24 @@ class PipelineConfig:
 
         init_trimmed = str(base_path / "initial_trimmed")
         regen_trimmed = str(base_path / "regenerated_trimmed")
+        generated_manifest = str(base_path / 'reads_manifest.tsv') if (base_path / '.generate' / 'generate.sh').is_file() else ''
+        inherited_init = configs_dir / 'config_init.yaml'
+        if not self.reads_manifest and generated_manifest and not Path(generated_manifest).is_file() and inherited_init.is_file():
+            recorded = str((yaml.safe_load(inherited_init.read_text()) or {}).get('reads_manifest') or '')
+            if recorded and Path(recorded).is_file():
+                generated_manifest = recorded
+        manifest_annotations = bool(self.reads_manifest or generated_manifest)
+        from samovar.branch import is_branch_dir
+        if is_branch_dir(base_path) and (base_path / 'initial_annotations' / 'combined_annotation_table.csv').is_file() and inherited_init.is_file():
+            previous = yaml.safe_load(inherited_init.read_text()) or {}
+            manifest_annotations = bool(previous.get('manifest_annotations', False))
 
         # Generate initial annotator config
         init_annotator_config = {
+            'pool_groups': self.pool_groups,
+            'reads_manifest': str(base_path / '.log' / 'inputs' / 'pooled_reads_manifest.tsv') if self.pool_groups else (self.reads_manifest or generated_manifest),
+            'manifest_annotations': manifest_annotations,
+            'routing': (self.routing or {}).get('initial', {}),
             'mag_catalog_root': str(base_path / 'MAG'),
             'mag_catalog_phase': 'initial',
             'r1_dir': init_trimmed,
@@ -1718,10 +2320,14 @@ class PipelineConfig:
         # Generate annotation2iss config
         annotation2iss_config = {
             'viz': self.viz,
+            'run_dir': str(base_path),
+            'initial_reads_manifest': init_annotator_config['reads_manifest'] or str(base_path / 'reads_manifest.tsv'),
+            'regeneration': self.regeneration or {},
+            'source_tools': init_annotator_config['run_config'],
             'annotation_dir': str(base_path / 'initial_annotations'),
             'observed_abundance_dir': str(base_path / 'initial_abundance'),
             'abundance_dir': str(base_path / 'regenerated' / '.regenerated_abundance'),
-            'genome_dir': str(base_path / 'genomes'),
+            'genome_dir': str(run_genome_view(base_path)),
             'output_dir': str(base_path / 'regenerated'),
             'email': self.email,
             'read_length': self.read_length,
@@ -1788,6 +2394,7 @@ class PipelineConfig:
         scoring_config = {
             'output_dir': str(base_path),
             'viz': self.viz,
+            'consensus': self.consensus,
             'seed': self.regeneration_seed,
             'cores': int(self.cores),
             'profile_truth': self.profile_truth,
@@ -1802,6 +2409,13 @@ class PipelineConfig:
         if self.scoring_tools is not None:
             scoring_config['scoring_tools'] = self.scoring_tools
         scoring_path = configs_dir / 'config_scoring.yaml'
+        if scoring_path.is_file():
+            from samovar.scores import normalize_consensus_config
+            previous = yaml.safe_load(scoring_path.read_text()) or {}
+            if normalize_consensus_config(previous.get('consensus')) != self.consensus:
+                from samovar.exec_control import clear_checkpoints
+                for stage in ('viz_initial', 'viz_regenerated', 'viz_reprofiled'):
+                    clear_checkpoints(str(base_path), stage)
         with open(scoring_path, 'w') as f:
             yaml.dump(scoring_config, f)
         configs['scoring'] = str(scoring_path)
@@ -1831,6 +2445,8 @@ class PipelineConfig:
             'reprofiler': self.reprofiler,
             'reprofiler_flags': self.reprofiler_flags or "",
             'reprofiler_tool_flags': self.reprofiler_tool_flags or {},
+            'resampling': self.resampling or {},
+            'mode': self.mode,
             'cores': int(self.cores),
             'mem_mb': int(self.mem_mb or 0),
             'gpu': bool(self.gpu),
@@ -1864,6 +2480,9 @@ class PipelineConfig:
 
         # Generate reannotate config
         reannotate_config = {
+            'reads_manifest': str(base_path / 'regenerated' / 'reads_manifest.tsv'),
+            'manifest_annotations': True,
+            'routing': (self.routing or {}).get('regenerated', (self.routing or {}).get('initial', {})),
             'mag_catalog_root': str(base_path / 'MAG'),
             'mag_catalog_phase': 'regenerated',
             'r1_dir': regen_trimmed,
@@ -1971,6 +2590,48 @@ class PipelineConfig:
             f"    {tos}"
         )
 
+    def _stage_reads_line(self) -> str:
+        if self.pool_groups:
+            import json
+
+            source = shlex.quote(str(self.reads_manifest)) if self.reads_manifest else '"$out_dir/reads_manifest.tsv"'
+            groups = shlex.quote(json.dumps(self.pool_groups))
+            return (
+                '"$PYTHON_PATH" -c \'import sys,json; from samovar.seqio import stage_pool_groups; '
+                'stage_pool_groups(sys.argv[1],sys.argv[2],json.loads(sys.argv[3]))\' '
+                f'{source} "$out_dir" {groups}\n'
+            )
+        if self.reads_rows and self.reads_manifest:
+            quoted = shlex.quote(str(self.reads_manifest))
+            return (
+                "\"$PYTHON_PATH\" -c 'import sys; from samovar.config import load_reads_manifest; "
+                "from samovar.seqio import stage_manifest_rows; "
+                "stage_manifest_rows(load_reads_manifest(sys.argv[1]), sys.argv[2])' "
+                f"{quoted} \"$out_dir/initial\"\n"
+            )
+        return """if [ -n "$SAMOVAR_INPUT_DIR" ] && [ -d "$SAMOVAR_INPUT_DIR" ]; then
+    src_dir=$(readlink -f "$SAMOVAR_INPUT_DIR" || realpath "$SAMOVAR_INPUT_DIR")
+    dst_dir=$(readlink -f "$out_dir/initial" || realpath "$out_dir/initial")
+    if [ "$src_dir" != "$dst_dir" ]; then
+        "$PYTHON_PATH" -c 'import sys; from samovar.seqio import link_or_copy_reads; link_or_copy_reads(sys.argv[1], sys.argv[2])' "$src_dir" "$dst_dir"
+    fi
+fi
+"""
+
+    def _deinterleave_line(self) -> str:
+        line = (
+            "\"$PYTHON_PATH\" -c 'import sys; from samovar.seqio import deinterleave_unmarked; "
+            "deinterleave_unmarked(sys.argv[1])' \"$out_dir/initial\"\n"
+        )
+        groups = list(self.interleaved or [])
+        if not groups:
+            return line
+        quoted = " ".join(shlex.quote(group) for group in groups)
+        return line + (
+            "\"$PYTHON_PATH\" -c 'import sys; from samovar.seqio import deinterleave_marked_groups; "
+            f"deinterleave_marked_groups(sys.argv[1], sys.argv[2:])' \"$out_dir/initial\" {quoted}\n"
+        )
+
     def generate_pipeline(self, base_dir: str, script_name: str = "samovar.sh") -> str:
         """Generate the pipeline script and return its path"""
         base_dir = absolute_path(base_dir)
@@ -2046,7 +2707,7 @@ class PipelineConfig:
         if regen_mode == GROUND_TRUTH_TABLE:
             gt_regen = f' \\\n    --truth-table "{regen_truth}"'
             regen_prefix = f""""$PYTHON_PATH" -m samovar.ground_truth from-genomes \\
-    --genome-dir "$out_dir/genomes" --output "{regen_truth}" --overwrite
+    --genome-dir "$SAMOVAR_RUN_GENOMES" --output "{regen_truth}" --overwrite
 """
             regen_batch = f""""$PYTHON_PATH" {shlex.quote(str(wf / 'combine_annotation_tables.py'))} \\
     -i "$out_dir/regenerated_reports" \\
@@ -2080,6 +2741,7 @@ class PipelineConfig:
         # SAMOVAR_START / SAMOVAR_END select a slice; exec may override them.
         header = f"""# Setup
 set -e
+{_CHECKPOINT_HOOKS}
 export SAMOVAR_ROOT="{root}"
 export NCBI_EMAIL="${{NCBI_EMAIL:-{email}}}"
 # Prefer the current install env (other-HPC reinstall) when present.
@@ -2107,24 +2769,13 @@ mkdir -p "$CKPT"
 # Checkpoint names: {step_names}
 export SAMOVAR_START="${{SAMOVAR_START:-{start_s}}}"
 export SAMOVAR_END="${{SAMOVAR_END:-{end_s}}}"
+ckpt_event configuration {shlex.quote(self.mode)} {shlex.quote(step_names)}
 if [ -z "${{SAMOVAR_INPUT_DIR:-}}" ]; then
   SAMOVAR_INPUT_DIR={shlex.quote(input_dir_export)}
 fi
 export SAMOVAR_INPUT_DIR
 export SAMOVAR_MAG_CATALOG="$out_dir/MAG/catalog.tsv"
 export SAMOVAR_MAG_MODE="${{SAMOVAR_MAG_MODE:-homology}}"
-
-ckpt_skip() {{
-  if ! "$PYTHON_PATH" -m samovar.exec_control active "$1"; then
-    return 0
-  fi
-  "$PYTHON_PATH" -m samovar.exec_control skip "$out_dir" "$1"
-}}
-
-ckpt_finish() {{
-  "$PYTHON_PATH" -m samovar.exec_control mark "$out_dir" "$1"
-  echo "[checkpoint] done $1"
-}}
 
 cleanup_tmp_if_requested() {{
   if [ "${{SAMOVAR_CLEANUP_TMP:-0}}" != "0" ]; then
@@ -2144,25 +2795,24 @@ export SAMOVAR_GENOME_DIRS="${{SAMOVAR_GENOME_DIRS:+$SAMOVAR_GENOME_DIRS:}}{extr
 export SAMOVAR_RUN_DIR="$out_dir"
 export SAMOVAR_REGENERATED_METAGENOMES="{regen_mode}"
 export SAMOVAR_INJECT_TAXID="${{SAMOVAR_INJECT_TAXID:-{inject_taxid}}}"
-export SAMOVAR_RUN_GENOMES="$out_dir/genomes"
+# Ordinary $out_dir/genomes is not created. An old run that already has files
+# there remains the view; otherwise this is $out_dir/.genomes, created later
+# only when a selected genome is linked.
+export SAMOVAR_RUN_GENOMES="$("$PYTHON_PATH" -c 'from samovar.genome_cache import run_genome_view; import sys; print(run_genome_view(sys.argv[1]))' "$out_dir")"
 # Non-genome caches stay under the run dir. Genome downloads use the install
 # library (SAMOVAR_DATABASE / genomes.samovar_database) unless the caller
 # already exported SAMOVAR_GENOMES or SAMOVAR_PROCESSED_GENOMES.
 export XDG_CACHE_HOME="${{XDG_CACHE_HOME:-$out_dir/.cache}}"
-mkdir -p "$XDG_CACHE_HOME" "$SAMOVAR_RUN_GENOMES"
+mkdir -p "$XDG_CACHE_HOME"
 """
 
         setup_reads = _checkpoint_block(
             "setup_reads",
             f"""# Link/copy source reads into output initial/ when input_dir is provided
 # and is not already the destination (generate→preprocess sets input_dir=initial).
-if [ -n "$SAMOVAR_INPUT_DIR" ] && [ -d "$SAMOVAR_INPUT_DIR" ]; then
-    src_dir=$(readlink -f "$SAMOVAR_INPUT_DIR" || realpath "$SAMOVAR_INPUT_DIR")
-    dst_dir=$(readlink -f "$out_dir/initial" || realpath "$out_dir/initial")
-    if [ "$src_dir" != "$dst_dir" ]; then
-        "$PYTHON_PATH" -c 'import sys; from samovar.seqio import link_or_copy_reads; link_or_copy_reads(sys.argv[1], sys.argv[2])' "$src_dir" "$dst_dir"
-    fi
-fi
+{self._stage_reads_line()}
+{self._deinterleave_line()}
+"$PYTHON_PATH" -c 'import sys; from samovar.seqio import normalize_single_end_read_ids; normalize_single_end_read_ids(sys.argv[1])' "$out_dir/initial"
 "$PYTHON_PATH" -c 'import sys; from samovar.seqio import validate_fastq_directory; validate_fastq_directory(sys.argv[1])' "$out_dir/initial"
 """,
         )
@@ -2291,8 +2941,7 @@ fi
             """# Reuse NCBI/user genome libraries (never the truncated data/test_genomes
 # stubs, unless this run's ISS/CAMISIM generate YAML pointed at them or
 # SAMOVAR_ALLOW_TEST_GENOMES / --test-genomes is set).
-mkdir -p "$out_dir/genomes"
-"$PYTHON_PATH" -m samovar.genome_cache seed --dest "$out_dir/genomes" --generate-dir "$out_dir" --genome-dirs "$SAMOVAR_GENOME_DIRS"
+"$PYTHON_PATH" -m samovar.genome_cache seed --dest "$SAMOVAR_RUN_GENOMES" --generate-dir "$out_dir" --genome-dirs "$SAMOVAR_GENOME_DIRS"
 """,
         )
 
@@ -2306,16 +2955,28 @@ mkdir -p "$out_dir/genomes"
 "$PYTHON_PATH" -m samovar.exec_control cleanup "$out_dir" || true""",
         )
 
-        early_exit = """if "$PYTHON_PATH" -m samovar.exec_control needs-regen; then
+        first_tail_step = CHECKPOINT_STEPS.index("regenerate_reads") + 1
+        tail_steps = " ".join(name for name in CHECKPOINT_STEPS[first_tail_step:] if name in listed_steps)
+        early_exit = f"""if "$PYTHON_PATH" -m samovar.exec_control needs-regen; then
   if "$PYTHON_PATH" -m samovar.exec_control regen-reads "$out_dir"; then
     :
   else
     rc=$?
     if [ "$rc" -eq 3 ]; then
       echo "No regenerated reads were produced; skipping re-annotation and reprofiling."
+      if [ -n "${{SAMOVAR_EXEC_EVENTS:-}}" ]; then
+        for _samovar_step in {tail_steps}; do
+          if "$PYTHON_PATH" -m samovar.exec_control active "$_samovar_step"; then
+            ckpt_event skipped "$_samovar_step" "no regenerated reads"
+          else
+            ckpt_event skipped "$_samovar_step" "outside window"
+          fi
+        done
+      fi
       cleanup_tmp_if_requested
       exit 0
     fi
+    ckpt_event gate_failed regenerate_reads "$rc" "regenerated reads check failed"
     exit "$rc"
   fi
 fi
@@ -2528,6 +3189,7 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
                 root,
                 args.input_dir or config.input_dir,
                 getattr(config, "initial_ground_truth_table", None),
+                rows=config.reads_rows,
             )
             manifest = load_manifest(root)
         for row in manifest["repeats"]:
@@ -2546,6 +3208,12 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
             setup_pipeline(child_args)
         print(f"Repeat package: {repeat_manifest}")
         return {"repeats": str(repeat_manifest)}
+    if config.reads_rows:
+        record_reads_manifest(config.output_dir, config.reads_manifest, config.reads_rows)
+        from samovar.seqio import stage_manifest_rows
+        from samovar.exec_control import should_skip
+        if not should_skip(config.output_dir, 'setup_reads'):
+            stage_manifest_rows(config.reads_rows, Path(config.output_dir) / 'initial')
     try:
         from samovar.genome_cache import remember_prepare_genome_paths
 
@@ -2588,12 +3256,37 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
         record_argv = sys.argv[1:]
         if added or branched:
             record_argv = _argv_from_args("prepare", _ns_to_dict(args))
+        elif getattr(args, '_repeat_child', False):
+            from samovar.repro import drop_argv_options, rewrite_output_dir_argv
+            record_argv = drop_argv_options(record_argv, {'--repeat'})
+            record_argv = rewrite_output_dir_argv(record_argv, config.output_dir)
+        from samovar.table_regenerators import attach_regenerator_flags
+        from samovar.reads_generators import attach_reads_flags
+        from samovar.reprofilers import attach_reprofiler_flags
+
+        stage_configs = {name: yaml.safe_load(Path(path).read_text()) or {} for name, path in configs.items()
+                         if Path(path).suffix in {".yaml", ".yml"}}
+        effective_seeds = {"shared": config.regeneration_seed,
+                           "table_generators": {mode: attach_regenerator_flags(mode, stage_configs['annotation2iss']).get('seed')
+                                                for mode in config.regeneration_modes},
+                           "reads_generator": attach_reads_flags(config.reads_generator, stage_configs['annotation2iss']).get('seed'),
+                           "reprofiler": attach_reprofiler_flags(config.reprofiler, stage_configs['reprofiling']).get('seed')}
         record_stage(
             "prepare",
             config.output_dir,
             args=args,
             argv=record_argv,
-            extra={"viz": config.viz, "multiqc": config.multiqc},
+            extra={
+                "effective_seeds": effective_seeds,
+                "stage_configs": stage_configs,
+                "viz": config.viz,
+                "consensus": config.consensus,
+                "multiqc": config.multiqc,
+                "reads_manifest": config.reads_manifest,
+                "routing": config.routing or {},
+                "pool_groups": config.pool_groups,
+                "regeneration": config.regeneration or {},
+            },
         )
     except Exception as exc:
         print(f"Warning: could not write Hydra snapshot: {exc}", file=sys.stderr)
@@ -2601,4 +3294,4 @@ def setup_pipeline(args: Optional[argparse.Namespace] = None) -> Dict[str, str]:
     return {
         'configs': configs,
         'pipeline': pipeline_path
-    } 
+    }

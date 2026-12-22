@@ -11,15 +11,21 @@ samovar_setup_env
 output_dir="$(samovar_example_outdir)"
 rm -rf "$output_dir/"
 
-samovar_ensure_toy_annotators "$(samovar_toy_database_dir)"
+for tool in kraken2 kaiju; do
+  samovar build --type "$tool" --config_path "$SAMOVAR/examples/toy/database.yaml" \
+    --db_path "$SAMOVAR/examples_outdir/toy/.database/${tool}_db" \
+    --index toy --if-missing --example-omit --threads "${SAMOVAR_CORES:-2}"
+done
 
 samovar generate \
     --genome_dir "$SAMOVAR/data/test_genomes/meta" \
     --host_genome "$SAMOVAR/data/test_genomes/host/9606.fna" \
-    --output_dir "$output_dir"
+    --output_dir "$output_dir" \
+    "${samovar_example_generate_limits[@]}"
 
 samovar prepare \
     --output_dir "$output_dir" \
+    "${samovar_example_prepare_limits[@]}" \
     --test-genomes \
     --kraken2-test "kraken2 toy" \
     --kaiju-test "kaiju toy"

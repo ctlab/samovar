@@ -17,6 +17,45 @@ def test_repeat_seed_is_stable_and_distinct():
     assert repeat_seed(42, 1, "repeat") != repeat_seed(7, 1, "repeat")
 
 
+def test_accession_repeat_identity_stays_compatible_with_run_local_layout(tmp_path):
+    from samovar.genome_index import run_processed_dir
+    from samovar.repeats import generated_identity
+
+    args = argparse.Namespace(
+        accessions=["GCF_000819615.1"],
+        output_dir=str(tmp_path / "run"),
+        genome_dir=str(tmp_path / "shared" / "processed"),
+        reads_generator="iss",
+        metagenome_generator="",
+        n_samples=1,
+        total_reads=10,
+        abundance_table="",
+    )
+    assert generated_identity(args).split("|", 1)[0] == str(
+        run_processed_dir(args.output_dir).resolve()
+    )
+
+
+def test_summary_does_not_combine_score_schemas_or_truth_sources():
+    from samovar.repeats import statistics_rows
+
+    base = dict(sample_id="A", phase="regenerated", run_name="tool", metric="f1",
+                rank="genus", unit="fragment", value="0.5")
+    rows = [{**base, "repeat_id": "0001", "schema": "kraken2-rank-v1",
+             "ground_truth": "reads", "truth_source": "realized reads"},
+            {**base, "repeat_id": "0002", "schema": "legacy-read-quality",
+             "ground_truth": "reads", "truth_source": "realized reads"},
+            {**base, "repeat_id": "0003", "schema": "kraken2-rank-v1",
+             "ground_truth": "requested", "truth_source": "pre-simulation abundance"}]
+    result = statistics_rows([], rows, n_expected=3, n_success=3, base_seed=42)
+    assert len(result) == 3
+    assert {(row["schema"], row["ground_truth"], row["truth_source"]) for row in result} == {
+        ("kraken2-rank-v1", "reads", "realized reads"),
+        ("legacy-read-quality", "reads", "realized reads"),
+        ("kraken2-rank-v1", "requested", "pre-simulation abundance")}
+    assert all(row["n_valid"] == 1 for row in result)
+
+
 def test_parse_repeat_rejects_bad_counts():
     from samovar.repeats import parse_repeat
 
@@ -169,7 +208,8 @@ def test_prepare_cli_overrides_yaml_and_skips_root_pipeline(tmp_path, monkeypatc
     assert single.repeat is None
 
 
-def test_generate_repeat_package_and_single_seed(tmp_path):
+@pytest.mark.parametrize("seed", [0, 123])
+def test_generate_repeat_package_and_single_seed(tmp_path, seed):
     import argparse
 
     from samovar.iss_config import setup_iss_test
@@ -183,13 +223,13 @@ def test_generate_repeat_package_and_single_seed(tmp_path):
             n_samples=1,
             total_reads=100,
             host_fraction="0",
-            seed=123,
+            seed=seed,
             model="hiseq",
         )
     )
     assert not (single / ".log" / "repeats.json").exists()
     text = (single / ".generate" / "configs" / "iss_config.yaml").read_text(encoding="utf-8")
-    assert "seed: 123" in text
+    assert f"seed: {seed}" in text
 
     batch = tmp_path / "batch dir"
     setup_iss_test(
@@ -200,14 +240,14 @@ def test_generate_repeat_package_and_single_seed(tmp_path):
             n_samples=1,
             total_reads=100,
             host_fraction="0",
-            seed=123,
+            seed=seed,
             model="hiseq",
             repeat=1,
         )
     )
     manifest = json.loads((batch / ".log" / "repeats.json").read_text(encoding="utf-8"))
     assert manifest["repeat"] == 1
-    assert manifest["base_seed"] == 123
+    assert manifest["base_seed"] == seed
     assert (batch / "out_0001").is_dir()
     assert (batch / ".generate" / "generate.sh").is_file()
     with pytest.raises(SystemExit, match="does not match"):
@@ -219,7 +259,7 @@ def test_generate_repeat_package_and_single_seed(tmp_path):
                 n_samples=1,
                 total_reads=100,
                 host_fraction="0",
-                seed=123,
+                seed=seed,
                 model="hiseq",
                 repeat=3,
             )
@@ -509,7 +549,9 @@ def test_long_tables_keep_successful_repeats(tmp_path):
     plots = root / "out_0001" / "initial_annotations_plots"
     plots.mkdir()
     (plots / "profile_quality_scores.csv").write_text(
-        "annotator,reason\nkraken,no profile gold standard available\n", encoding="utf-8"
+        "annotator,ground_truth,truth_source,reason\n"
+        "kraken,reads,realized reads,no profile gold standard available\n",
+        encoding="utf-8",
     )
     runtime = root / "out_0001" / "initial_reports" / "runtime" / "samples" / "kraken" / "classify"
     runtime.mkdir(parents=True)
@@ -525,6 +567,7 @@ def test_long_tables_keep_successful_repeats(tmp_path):
     before = marker.read_bytes()
 
     written = write_long_tables(root)
+    assert json.loads((root / "summary" / "tables.json").read_text())["schema"] == 2
     first = written["profiles"].read_bytes()
     assert write_long_tables(root)["profiles"].read_bytes() == first
     assert marker.read_bytes() == before
@@ -557,6 +600,9 @@ def test_long_tables_keep_successful_repeats(tmp_path):
         results = list(csv.DictReader(handle))
     absent = [row for row in results if row["reason"] == "no profile gold standard available"]
     assert len(absent) == 1 and absent[0]["value"] == "" and absent[0]["metric"] == ""
+    assert absent[0]["schema"] == "legacy-profile"
+    assert absent[0]["ground_truth"] == "reads"
+    assert absent[0]["truth_source"] == "realized reads"
     assert absent[0]["rank"] == "species" and absent[0]["normalization"] == "all"
     rss = [float(row["value"]) for row in results if row["metric"] == "max_rss_mb"]
     assert rss == [10.0, 20.0]
@@ -912,3 +958,75 @@ def test_fastq_bootstrap_draws_with_replacement_and_keeps_pairs(tmp_path, monkey
     assert not (package / "out_0001" / "initial" / "S_illumina_R1.fastq").is_symlink()
     assert (reads / "S_illumina_R1.fastq").read_bytes() == before["S_illumina_R1.fastq"]
     assert (package / "out_0001" / ".log" / "fastq_bootstrap.tsv").is_file()
+
+
+def test_manifest_repeat_preserves_libraries_pools_and_interleaved_pairs(tmp_path):
+    from argparse import Namespace
+    from samovar.config import setup_pipeline, write_reads_manifest, load_reads_manifest
+    from samovar.seqio import iter_fastq_records, fastq_record_id
+    reads = tmp_path/'input'
+    reads.mkdir()
+    def fq(path, count, interleaved=False):
+        path.write_text(''.join(f'@r{i}/{mate}\nACGT\n+\nIIII\n' for i in range(count)
+                                for mate in ((1,2) if interleaved else (1,))))
+    rows=[]
+    for lib,technology,layout,count in [('short','illumina','pe',3),('long','ont','se',2),('inter','illumina','interleaved',4)]:
+        for mate in ('R1','R2') if layout=='pe' else ('',):
+            path=reads/f'{lib}_{mate}.fastq'
+            fq(path,count,layout=='interleaved')
+            rows.append({'sample_id':'S','library_id':lib,'technology':technology,
+                         'layout':layout,'mate':mate,'path':str(path),'pool':'p','hybrid':technology})
+    manifest=write_reads_manifest(str(reads/'reads.tsv'),rows)
+    original={r['path']:Path(r['path']).read_bytes() for r in rows}
+    yaml=tmp_path/'input.yaml'
+    yaml.write_text(f'reads_manifest: {manifest}\nrouting:\n  initial:\n    annotator: {{pool: pool}}\n')
+    out=tmp_path/'batch'
+    setup_pipeline(Namespace(input_config=str(yaml),input_dir=None,output_dir=str(out),
+                             repeat=2,mode='benchmark',cores=1,autoimport=0,run_multiqc=False))
+    for child in ('out_0001','out_0002'):
+        loaded=load_reads_manifest(str(out/child/'reads_manifest.tsv'))
+        assert len(loaded)==5 and {r['sample_id'] for r in loaded}=={'S'}
+        assert {r['pool'] for r in loaded}=={'p'}
+        assert all(r['layout']!='interleaved' and str(out/child) in r['path'] for r in loaded)
+        seen=set()
+        for library in ('short','long','inter'):
+            parts=[r for r in loaded if r['library_id']==library]
+            ids=[fastq_record_id(rec[0]) for rec in iter_fastq_records(parts[0]['path'])]
+            assert not seen.intersection(ids)
+            seen.update(ids)
+            if len(parts)==2:
+                assert ids==[fastq_record_id(rec[0]) for rec in iter_fastq_records(parts[1]['path'])]
+    assert all(Path(p).read_bytes()==content for p,content in original.items())
+    from samovar.config import PipelineConfig
+    from samovar.repeats import prepare_package
+    resumed = PipelineConfig(output_dir=str(out), repeat=None)
+    assert prepare_package(resumed) == out / '.log/repeats.json'
+    assert resumed.reads_rows and resumed.reads_rows[0]['sample_id'] == 'S'
+    changed = Path(rows[0]['path'])
+    changed.write_text(changed.read_text().replace('ACGT', 'TGCA'))
+    with pytest.raises(ValueError, match='source files changed'):
+        prepare_package(resumed)
+
+
+def test_generator_flag_seed_is_repeat_base_not_fixed_child_seed(tmp_path):
+    import argparse
+    import yaml
+    from samovar.iss_config import setup_iss_test
+    from samovar.repeats import repeat_seed
+    from samovar.tool_spec import seed_from_argv
+    from samovar.table_regenerators import extra_flags_argv
+
+    args = argparse.Namespace(genome_dir=str(tmp_path / 'genomes'), output_dir=str(tmp_path / 'run'),
+                              host_genome='', n_samples=1, total_reads=100, host_fraction='0',
+                              seed=123, model='hiseq', repeat=2, tool_flags=[['iss', '--seed 0']])
+    original = vars(args).copy()
+    setup_iss_test(args)
+    manifest = json.loads((tmp_path / 'run/.log/repeats.json').read_text())
+    assert manifest['base_seed'] == 0
+    for index in (1, 2):
+        child = tmp_path / f'run/out_{index:04d}/.generate/configs/iss_config.yaml'
+        cfg = yaml.safe_load(child.read_text())
+        expected = repeat_seed(0, index, 'community')
+        assert cfg['seed'] == expected
+        assert seed_from_argv(extra_flags_argv(cfg['extra_flags']), cfg['seed']) == expected
+    setup_iss_test(argparse.Namespace(**original))  # same CLI request remains resumable

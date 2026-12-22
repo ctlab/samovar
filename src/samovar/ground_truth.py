@@ -227,6 +227,41 @@ def append_from_genome_dir(genome_dir: PathLike, dest: PathLike) -> int:
     return n
 
 
+def truth_lookup(pairs):
+    """Same read-id matching as the annotation combiner."""
+    from samovar.seqio import strip_mate_suffix
+
+    exact = {}
+    prefixes = {}
+    for key, tax in pairs:
+        if not key or not tax or tax == "0":
+            continue
+        canonical = strip_mate_suffix(key)
+        if canonical in exact and exact[canonical] != tax:
+            raise ValueError(f"ambiguous truth for read id {canonical}")
+        exact[key] = tax
+        exact[canonical] = tax
+        if "/" not in key and len(key) >= 4:
+            prefixes[key] = tax
+
+    def lookup(seq):
+        if seq in exact:
+            return exact[seq]
+        token = seq.split()[0]
+        if token in exact:
+            return exact[token]
+        canonical = strip_mate_suffix(token)
+        if canonical in exact:
+            return exact[canonical]
+        for length in range(len(token), 3, -1):
+            value = prefixes.get(token[:length])
+            if value is not None:
+                return value
+        return ""
+
+    return lookup
+
+
 def write_normalized_table(src: PathLike, dest: PathLike) -> int:
     dest_path = Path(dest)
     dest_path.parent.mkdir(parents=True, exist_ok=True)

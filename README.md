@@ -4,7 +4,7 @@
 [![ITMO](https://raw.githubusercontent.com/aimclub/open-source-ops/43bb283758b43d75ec1df0a6bb4ae3eb20066323/badges/ITMO_badge.svg)](https://itmo.ru/)
 [![conda](https://github.com/ctlab/samovar/actions/workflows/python-package.yml/badge.svg?branch=main)](https://github.com/ctlab/samovar/actions/workflows/python-package.yml?label=conda)
 [![stability testing](https://img.shields.io/github/actions/workflow/status/ctlab/samovar/full-integration.yml?label=stability)](https://github.com/ctlab/samovar/actions/workflows/full-integration.yml)
-[![version](https://img.shields.io/badge/version-0.16-blue)](pyproject.toml)
+[![version](https://img.shields.io/badge/version-0.17-blue)](pyproject.toml)
 [![license](https://img.shields.io/github/license/ctlab/samovar)](LICENSE.md)
 [![conda](https://img.shields.io/badge/conda-environment.yml-44A833?logo=anaconda&logoColor=white)](environment.yml)
 
@@ -57,7 +57,11 @@ Use `--ide codex`, `cursor`, or `claude` if your IDE terminal is not detected.
 Workflow:
 
 1. Annotate real or ISS-simulated reads with every configured tool.
-2. Cross-validate taxIDs across tools (CV heatmaps) and against known truth when available (F1 / R²).
+2. Cross-validate per-read taxIDs across tools and score known read/fragment truth
+   with rank-aware binning metrics. Score sample profiles separately: presence
+   precision/recall/F1/Jaccard and, for quantitative truth, R²/L1/Bray–Curtis.
+   Requested pre-simulation abundance and realized read composition remain
+   separate references.
 3. Re-simulate a community from the annotation table (annotation2iss).
 4. Re-annotate the synthetic reads and train a RandomForest reprofiler (`workflow/ML.py`; AdaBoost only with `--reprofiler adaboost` or `ensemble`; `--gpu` uses cuML on CUDA for RandomForest and logistic regression) that maps tool votes → corrected taxID.
 
@@ -132,6 +136,25 @@ repeated styles are rendered once. Style selection does not enable the external
 OPAL scorer (`--viz-opal` on prepare, `--opal` on score), change CSV or MultiQC
 results, or combine per-read and profile scores. Use a fresh output directory to
 compare styles: existing files from earlier runs are not deleted.
+
+### Saved run summary
+
+```bash
+samovar summary samovar_out
+samovar summary 'samovar_out/.log/exec/<attempt-id>/events.tsv'
+samovar summary saved-exec.log
+```
+
+The directory and journal forms write `samovar_out/summary.md` for the latest
+attempt or the selected attempt, respectively. A stand-alone log gets
+`<log-name>.summary.md` alongside it. The report uses saved results and timings;
+it does not rerun scoring.
+
+`exec` appends checkpoint outcomes and exit codes to the journal. Stdout and
+stderr go directly to the caller. `skipped` means a skip was recorded;
+`unavailable` means an outcome or error detail was not saved. Older logs show
+explicit checkpoint markers only; run `prepare` again to enable checkpoint
+events in future executions.
 
 ## R package
 

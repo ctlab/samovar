@@ -805,10 +805,12 @@ def write_config(data: Dict[str, Any], also_repo_build: bool = True) -> Path:
 
 
 def shell_source_install_env_snippet(*, root_expr: str = '"$SAMOVAR_ROOT"') -> str:
-    """Bash: source the selected config's env, honoring an explicit override."""
+    """Bash: source the selected config env, preserving explicit taxdump overrides."""
     return f"""# Load the explicit config's env, else the recorded install env.
 XDG_CONFIG_HOME="${{XDG_CONFIG_HOME:-$HOME/.config}}"
 _SAMOVAR_CALLER_PATH="$PATH"
+_SAMOVAR_CALLER_TAXDUMP="${{SAMOVAR_TAXDUMP-}}"
+_SAMOVAR_CALLER_TAXDUMP_SET="${{SAMOVAR_TAXDUMP+x}}"
 _SAMOVAR_CFG="${{SAMOVAR_CONFIG:-}}"
 if [ -z "$_SAMOVAR_CFG" ] && [ -f {root_expr}/build/config_path ]; then
   _SAMOVAR_CFG="$(cat {root_expr}/build/config_path)"
@@ -819,14 +821,20 @@ if [ -n "$_SAMOVAR_CFG" ]; then
     # shellcheck disable=SC1090
     . "$(dirname "$_SAMOVAR_CFG")/env"
   fi
-  # An env file may still export the path of an older installation.
+  # Caller-provided taxonomy takes precedence over a stale install-env path.
+  if [ -n "$_SAMOVAR_CALLER_TAXDUMP_SET" ]; then
+    export SAMOVAR_TAXDUMP="$_SAMOVAR_CALLER_TAXDUMP"
+  fi
   export SAMOVAR_CONFIG="$_SAMOVAR_CFG"
 elif [ -f "$XDG_CONFIG_HOME/samovar/env" ]; then
   # shellcheck disable=SC1090
   . "$XDG_CONFIG_HOME/samovar/env"
+  if [ -n "$_SAMOVAR_CALLER_TAXDUMP_SET" ]; then
+    export SAMOVAR_TAXDUMP="$_SAMOVAR_CALLER_TAXDUMP"
+  fi
 fi
 export PATH="$_SAMOVAR_CALLER_PATH"
-unset _SAMOVAR_CFG _SAMOVAR_CALLER_PATH
+unset _SAMOVAR_CFG _SAMOVAR_CALLER_PATH _SAMOVAR_CALLER_TAXDUMP _SAMOVAR_CALLER_TAXDUMP_SET
 """
 
 

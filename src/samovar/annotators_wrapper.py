@@ -186,6 +186,19 @@ class BaseAnnotator:
         )
 
 
+def _metaphlan_bowtie2() -> str:
+    from samovar.paths import resolve_executable
+
+    found = resolve_executable("bowtie2", tool_key="bowtie2")
+    path = Path(command_argv(found)[0]) if found else Path()
+    if path.is_file() and os.access(path, os.X_OK):
+        return str(path)
+    raise FileNotFoundError(
+        "bowtie2 was not found for MetaPhlAn. "
+        "Import it with `samovar tools import -n bowtie2 -t aligner` or `./install.sh full ask`."
+    )
+
+
 @lru_cache(maxsize=32)
 def _metaphlan_modern_cli(command):
     import subprocess
@@ -278,16 +291,18 @@ class ProfileAnnotator(BaseAnnotator):
             modern = _metaphlan_modern_cli(self.cmd)
             db_flag, map_flag = ("--db_dir", "--mapout") if modern else ("--bowtie2db", "--bowtie2out")
             extra_parts = shlex.split(self.extra or "")
-            extra_parts = [db_flag if p == "--bowtie2db" else p for p in extra_parts]
+            extra_parts = [
+                db_flag if p == "--bowtie2db" else map_flag if p == "--bowtie2out" else p
+                for p in extra_parts
+            ]
             if db_flag in extra_parts:
                 at = extra_parts.index(db_flag)
                 if at + 1 >= len(extra_parts) or Path(extra_parts[at + 1]) != db:
                     raise ValueError("MetaPhlAn database flags disagree with selected database")
                 del extra_parts[at:at + 2]
-            extra = shlex.join(extra_parts)
             if not any(p == "--bowtie2_exe" or p.startswith("--bowtie2_exe=") for p in extra_parts):
-                from samovar.paths import resolve_executable
-                extra += " --bowtie2_exe " + shlex.quote(resolve_executable("bowtie2", tool_key="bowtie2"))
+                extra_parts.extend(["--bowtie2_exe", _metaphlan_bowtie2()])
+            extra = shlex.join(extra_parts)
             if "--index" not in shlex.split(extra):
                 prefixes = sorted({p.name.split(".1.bt2")[0] for p in db.glob("*.1.bt2*") if ".rev.1.bt2" not in p.name})
                 if len(prefixes) != 1:
@@ -393,6 +408,49 @@ KAIJU_MULTI_MIN_SAMPLES = 2
 
 def use_kaiju_multi(n_samples: int) -> bool:
     return int(n_samples or 0) >= KAIJU_MULTI_MIN_SAMPLES
+
+
+def _annotation_dir_for_reports(output_dir: str, config: Optional[Dict] = None) -> str:
+    explicit = str((config or {}).get("annotation_dir") or "").strip()
+    if explicit:
+        return explicit
+    reports = str(output_dir).rstrip("/")
+    parent, name = os.path.split(reports)
+    if name.endswith("_reports"):
+        return os.path.join(parent, name[: -len("_reports")] + "_annotations")
+    return ""
+
+
+def kaiju_batch_groups(samples, run_name: str, output_dir: str, annotation_dir: str = ""):
+    """Split a cohort into samples kaiju-multi must not own, and the rest.
+
+    A sample already ingested, or with a non-empty output, is not an output of
+    the shared job. One metadata failure there would delete every sentinel.
+    """
+    settled = []
+    pending = []
+    for sample in samples:
+        out_path = os.path.join(output_dir, f"{sample}_{run_name}.kaiju.out")
+        if _kaiju_output_settled(annotation_dir, sample, out_path):
+            settled.append(sample)
+        else:
+            pending.append(sample)
+    return settled, pending
+
+
+def _kaiju_output_settled(annotation_dir: str, sample: str, out_path: str) -> bool:
+    """Skip kaiju-multi when this sample is already ingested or its output is kept."""
+    if annotation_dir:
+        from samovar.combine_tables import _tool_already_ingested, annotation_csv_path
+
+        if _tool_already_ingested(
+            annotation_csv_path(annotation_dir, sample), os.path.basename(out_path)
+        ):
+            return True
+    try:
+        return os.path.isfile(out_path) and os.path.getsize(out_path) > 0
+    except OSError:
+        return False
 
 
 def _comma_paths(paths: Sequence[str]) -> str:
@@ -514,6 +572,7 @@ class KaijuAnnotator(BaseAnnotator):
 
         database, nodes = self._database_and_nodes()
         binary = command_argv(resolve_executable("kaiju-multi") or "kaiju-multi")[0]
+        ann_dir = _annotation_dir_for_reports(output_dir, self.config)
         active_r1: List[str] = []
         active_r2: List[str] = []
         active_out: List[str] = []
@@ -523,6 +582,8 @@ class KaijuAnnotator(BaseAnnotator):
             r1 = find_fastq_mate(r1_dir, sample, "R1")
             r2 = find_fastq_mate(r2_dir, sample, "R2")
             out = os.path.join(output_dir, f"{sample}_{self.run_name}.kaiju.out")
+            if _kaiju_output_settled(ann_dir, sample, out):
+                continue
             if r1 is None or not fastq_has_reads(str(r1)):
                 empty.append(out)
                 continue
@@ -604,6 +665,47 @@ class MetaPhlanAnnotator(BaseAnnotator):
         self, input_r1: str, input_r2: str, outputs: List[str]
     ) -> str:
         out_file, raw_file, bowtie_file = outputs
+        db = Path(self.db_path)
+        modern = _metaphlan_modern_cli(self.cmd)
+        db_flag, map_flag = (
+            ("--db_dir", "--mapout") if modern else ("--bowtie2db", "--bowtie2out")
+        )
+        extra_parts = shlex.split(self.extra or "")
+        extra_parts = [
+            db_flag if p == "--bowtie2db" else map_flag if p == "--bowtie2out" else p
+            for p in extra_parts
+        ]
+        if db_flag in extra_parts:
+            at = extra_parts.index(db_flag)
+            if at + 1 >= len(extra_parts) or Path(extra_parts[at + 1]) != db:
+                raise ValueError("MetaPhlAn database flags disagree with selected database")
+            del extra_parts[at : at + 2]
+        if map_flag in extra_parts:
+            at = extra_parts.index(map_flag)
+            del extra_parts[at : at + 2]
+        if "--index" not in extra_parts:
+            prefixes = sorted(
+                {
+                    p.name.split(".1.bt2")[0]
+                    for p in db.glob("*.1.bt2*")
+                    if ".rev.1.bt2" not in p.name
+                }
+            )
+            if len(prefixes) != 1:
+                raise ValueError(
+                    "MetaPhlAn profiler needs a pinned --index or exactly one installed "
+                    "Bowtie2 index"
+                )
+            extra_parts.extend(["--index", prefixes[0]])
+        # MetaPhlAn 4.x requires an explicit paired-read ceiling; this skips subsampling.
+        if modern and _has_r2(input_r2):
+            extra_parts.extend(["--subsampling_paired", "1000000000"])
+        if not any(
+            p == "--bowtie2_exe" or p.startswith("--bowtie2_exe=")
+            for p in extra_parts
+        ):
+            extra_parts.extend(["--bowtie2_exe", _metaphlan_bowtie2()])
+        extra = shlex.join(extra_parts)
         cmd = (
             f"{self.cmd} "
             f"--input_type fastq "
@@ -613,9 +715,10 @@ class MetaPhlanAnnotator(BaseAnnotator):
                 if _has_r2(input_r2)
                 else f"{shlex.quote(str(input_r1))} "
             )
-            + f"--bowtie2out {shlex.quote(str(bowtie_file))} "
+            + f"{db_flag} {shlex.quote(str(self.db_path))} "
+            f"{map_flag} {shlex.quote(str(bowtie_file))} "
             f"-o {shlex.quote(str(raw_file))} "
-            f"{self.extra} "
+            f"{extra} "
             f"&& "
             f"bzcat {shlex.quote(str(bowtie_file))} | awk -F'\\t' '{{print $1 \"\\t\" $3}}' > {shlex.quote(str(out_file))}"
         )
@@ -901,6 +1004,8 @@ class AssemblyAnnotator(BaseAnnotator):
             os.path.basename(out_file).replace(".out", ""),
         )
         extra = self.extra or ""
+        if getattr(self, "mapping_manifest", ""):
+            extra += " --mapping-manifest " + shlex.quote(self.mapping_manifest)
         cmd = self.cmd or self.default_cmd
         # Prepare stores the bare name (`assembly_profiling`). That is not a
         # PATH binary; the implementation is this module.
@@ -1086,6 +1191,121 @@ class KmerEncoderAnnotator(BaseAnnotator):
         return read_custom_raw(file_path)
 
 
+
+class KmerClusterAnnotator(KmerEncoderAnnotator):
+    """Categorical k-mer cluster feature backed by a shared cohort model."""
+
+    @property
+    def default_cmd(self):
+        return f"{shlex.quote(python_path())} -m samovar.kmer_cluster"
+
+    def get_expected_outputs(self, sample, output_dir):
+        return [os.path.join(output_dir, f"{sample}_{self.run_name}.kmer_cluster.out")]
+
+    def get_snakemake_shell_cmd(self, input_r1, input_r2, outputs):
+        cmd = self.default_cmd
+        run = (f"{cmd} -i {shlex.quote(str(input_r1))} {_r2_flag('-I', input_r2)}"
+               f"-d {shlex.quote(str(self.db_path or ''))} "
+               f"-o {shlex.quote(str(outputs[0]))} -t {int(self.threads)}")
+        return skip_empty_reads_cmd(input_r1, outputs, run)
+
+
+def run_pooled_annotation(run_config, config, groups, sentinel, log_path, *, environment=""):
+    """Execute planned pools with the existing adapter and ingest per sample."""
+    import subprocess
+    import tempfile
+    from itertools import zip_longest
+    from samovar.seqio import _pooled_fastq, iter_fastq_records, fastq_record_id
+    from samovar.annotation_io import pool_membership
+    from samovar.combine_tables import ingest_pooled_annotators
+
+    ann = get_annotator_instance(run_config["type"], run_config, config)
+    annotation_dir = Path(config["annotation_dir"])
+    scratch = Path(config["output_dir"]) / ".tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    outputs = []
+    with tempfile.TemporaryDirectory(prefix="pooling_", dir=scratch) as workspace:
+        workspace = Path(workspace)
+        for index, rows in enumerate(groups):
+            rows = sorted(rows, key=lambda row: (row["sample_id"], row["library_id"], row["mate"]))
+            left = [row for row in rows if row["mate"] == "R1"]
+            right = [row for row in rows if row["mate"] == "R2"]
+            if not left:
+                raise ValueError("pooled library has no R1")
+            if right:
+                paired_left = [row for row in left if row["layout"] == "pe"]
+                if [(r["sample_id"], r["library_id"]) for r in paired_left] != [(r["sample_id"], r["library_id"]) for r in right]:
+                    raise ValueError("pooled paired libraries do not match")
+                for one, two in zip(paired_left, right):
+                    for a, b in zip_longest(iter_fastq_records(one["path"]), iter_fastq_records(two["path"])):
+                        if a is None or b is None or fastq_record_id(a[0]) != fastq_record_id(b[0]):
+                            raise ValueError(f"pooled paired FASTQ IDs/order differ for {one['sample_id']}/{one['library_id']}")
+            folder = workspace / str(index)
+            library_rows = []
+            if isinstance(ann, AssemblyAnnotator):
+                from samovar.seqio import assembly_pool_inputs
+                r1, r2, library_rows = assembly_pool_inputs(rows, folder)
+            else:
+                r1 = _pooled_fastq(left, folder / "reads_R1.fastq", "R1")
+                r2 = _pooled_fastq(right, folder / "reads_R2.fastq", "R2") if right else ""
+                library_rows = [{**rows[0], "path": path, "mate": mate, "library_id": "input"}
+                                for path, mate in ((r1, "R1"), (r2, "R2")) if path]
+            from samovar.config import write_reads_manifest
+
+            # Preserve technology/layout for nested assembly and mapping adapters.
+            write_reads_manifest(str(folder / "reads_manifest.tsv"), [
+                {**row, "sample_id": "pool", "pool": "", "hybrid": ""} for row in library_rows
+            ])
+            members = [Path(row["path"] + ".membership.tsv") for row in library_rows]
+            with pool_membership(members, workspace):
+                pass  # Validate identities before spending time in the external tool.
+            report_folder = Path(config["output_dir"]) / "pools" / run_config["run_name"] / str(index)
+            if isinstance(ann, AssemblyAnnotator):
+                report_folder.mkdir(parents=True, exist_ok=True)
+            expected = ann.get_expected_outputs(rows[0]["sample_id"] if isinstance(ann, AssemblyAnnotator) else "pool",
+                                                str(report_folder if isinstance(ann, AssemblyAnnotator) else folder))
+            if isinstance(ann, AssemblyAnnotator):
+                from samovar.seqio import _library_scope
+
+                mapping_rows = []
+                mapping_libraries = {}
+                for row in rows:
+                    library = folder / "mapping" / _library_scope(row["sample_id"], row["library_id"])
+                    path = _pooled_fastq([row], library / f"reads_{row['mate']}.fastq", row["mate"])
+                    mapped = {**row, "path": path, "pool": ""}
+                    mapping_rows.append(mapped)
+                    mapping_libraries.setdefault(library, []).append(mapped)
+                for library, library_members in mapping_libraries.items():
+                    write_reads_manifest(str(library / "reads_manifest.tsv"), library_members)
+                mapping_manifest = folder / "mapping_libraries.tsv"
+                write_reads_manifest(str(mapping_manifest), mapping_rows)
+                # Assembly sees the pool; mapping receives each original library.
+                ann.mapping_manifest = str(mapping_manifest)
+            command = environment + ann.get_snakemake_shell_cmd(r1, r2, expected)
+            Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+            with Path(log_path).open("a", encoding="utf-8") as log:
+                print(f"pool {rows[0]['pool']}: {command}", file=log, flush=True)
+                subprocess.run(command, shell=True, executable="/bin/bash", check=True,
+                               stdout=log, stderr=subprocess.STDOUT)
+            raw = [Path(path) for path in expected if path.endswith(".out")]
+            if len(raw) != 1:
+                raise ValueError("pooled binning requires exactly one per-read output, not a native profile")
+            for path in map(Path, expected):
+                if not str(path).endswith(".out"):
+                    import shutil
+                    report = report_folder / path.name
+                    report.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, report)
+            outputs.append((raw[0], members))
+        ingest_pooled_annotators(outputs, annotation_dir, sentinel, truth_table=config.get("truth_table") or None,
+                                 require_complete=not isinstance(ann, AssemblyAnnotator),
+                                 logical_name=f"routed_{run_config['run_name']}.{outputs[0][0].name.split('.')[-2]}.out",
+                                 reports_dir=(config["output_dir"] if str(config.get("incremental_annotations", True)).lower()
+                                              in {"0", "false", "no", "off"} else None))
+        for source, _ in outputs:
+            source.unlink()
+
+
 def get_annotator_instance(
     tool_type: str, run_config: Dict, config: Dict
 ) -> BaseAnnotator:
@@ -1121,6 +1341,8 @@ def get_annotator_instance(
         "kmer_counter": Kmer2Annotator,
         "dinuc": Kmer2Annotator,
         "dinucleotide": Kmer2Annotator,
+        "kmer_cluster": KmerClusterAnnotator,
+        "kmer-cluster": KmerClusterAnnotator,
         "kmer_encoder": KmerEncoderAnnotator,
         "kmer-encoder": KmerEncoderAnnotator,
         "kmerenc": KmerEncoderAnnotator,

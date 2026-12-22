@@ -539,6 +539,7 @@ def _try_python_callable(path: Path, name: str) -> Optional[Callable]:
         if spec is None or spec.loader is None:
             return None
         module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
     except Exception:
         return None
@@ -659,6 +660,9 @@ class ConcatTableRegenerator(TableRegenerator):
         if n_reads is not None:
             n_reads = int(n_reads)
         name = "concat_weighted" if self.weighted else "concat"
+        from samovar.regenerate import require_concat_community_count
+
+        require_concat_community_count(name, cfg.get("N"))
         return regenerate_concat(
             annotation,
             weighted=self.weighted,

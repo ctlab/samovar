@@ -160,7 +160,7 @@ def load_pipeline_state(pipeline_dir: PathLike) -> PipelineState:
             regen = regen_path
         else:
             regen = None
-    seed = int(repro.get("seed") or 42)
+    seed = int(42 if repro.get("seed") is None else repro["seed"])
     return PipelineState(
         root=root,
         start=start,
@@ -176,6 +176,14 @@ def load_pipeline_state(pipeline_dir: PathLike) -> PipelineState:
         regenerated_annotations=regen if regen is not None and Path(regen).exists() else None,
         seed=seed,
     )
+
+
+def saved_group_models(root: Path) -> List[Path]:
+    """Grouped reprofile models written beside a missing single joblib."""
+    folder = Path(root) / "reprofiled_annotations"
+    if not folder.is_dir():
+        return []
+    return sorted(path for path in folder.glob("trained_model_*.joblib") if path.is_file())
 
 
 def configured_steps(state: PipelineState, *, full: bool) -> List[str]:
@@ -236,6 +244,11 @@ def _retarget_init_config(
     out["r2_dir"] = str(trimmed)
     out["output_dir"] = str(dest / "initial_reports")
     out["annotation_dir"] = str(dest / "initial_annotations")
+    out["truth_table"] = ""
+    out["profile_inputs"] = {}
+    # The new sample must never inherit the training run's read membership.
+    out['reads_manifest'] = ''
+    out['manifest_annotations'] = False
     if cfg.get("mag_catalog_root"):
         out["mag_catalog_root"] = str(dest / "MAG")
         # New samples are queries against the trained run's frozen reference,
@@ -260,6 +273,8 @@ def _retarget_annotation2iss(cfg: Dict[str, Any], dest: Path, cores: int) -> Dic
     out["abundance_dir"] = str(dest / "regenerated" / ".regenerated_abundance")
     out["output_dir"] = str(dest / "regenerated")
     out["cores"] = cores
+    out['run_dir'] = str(dest)
+    out['initial_reads_manifest'] = str(dest / 'reads_manifest.tsv')
     return out
 
 
@@ -270,6 +285,10 @@ def _combine_initial(dest: Path, cfg: Dict[str, Any]) -> None:
     parts = list(ann.glob("*.annotation.csv")) if ann.is_dir() else []
     ingested = reports.is_dir() and any(reports.glob("*.ingested"))
     truth = str(cfg.get("truth_table") or "").strip() or None
+    has_read_tools = any(run.get("output_level", "read") != "profile"
+                         for run in cfg.get("run_config") or [])
+    if not has_read_tools:
+        return
     if parts or ingested:
         finalize_annotations(ann, truth_table=truth)
         return
@@ -287,7 +306,8 @@ def _run_annotators(
     cfg_path = dest / ".log" / "configs" / "config_init.yaml"
     _dump_yaml(cfg_path, config)
     snakefile = repo_root() / "workflow" / "annotators" / "Snakefile"
-    snakemake = shutil.which("snakemake")
+    from samovar.paths import resolve_executable
+    snakemake = resolve_executable('snakemake', tool_key='snakemake')
     if snakemake:
         cmd = [
             snakemake,
@@ -368,10 +388,11 @@ def _viz_and_score(
             csv_file=str(combined) if combined else None,
             show_top=0,
             rank="none",
-            types=("f1", "R2", "cv", "scores") if viz["full"] else ("scores",),
+            types=("f1", "cv", "scores") if viz["full"] else ("scores",),
             styles=viz["style"],
             opal=viz["opal"],
             metrics_sample=viz["metrics_sample"],
+            consensus=scoring_cfg.get('consensus'),
             metrics=viz["metrics"],
             seed=int(scoring_cfg.get("seed", 42)),
             threads=int(scoring_cfg.get("cores", 1)),
@@ -407,11 +428,23 @@ def apply_pipeline(
             "apply --output_dir must not be the source --pipeline directory "
             "(that would overwrite the trained run)"
         )
-    if not full and state.model_path is None:
+    runs = state.init_config.get("run_config") or []
+    has_read_tools = any(run.get("output_level", "read") != "profile" for run in runs)
+    has_profilers = any(run.get("output_level") == "profile" for run in runs)
+    profile_settings = state.scoring_config.get("profile_settings") or {}
+    method = state.scoring_config.get("profile_corrector", profile_settings.get("profile_corrector", "profile_ratio"))
+    profile_model = state.root / "reprofiled_profiles" / f"{method}.json"
+    has_profile_work = has_profilers or profile_model.is_file()
+    if has_profilers and method != "none" and not full and not profile_model.is_file():
+        raise MissingModelError(f"normal apply requires saved profile model {profile_model}")
+    group_models = saved_group_models(state.root)
+    if not full and has_read_tools and state.model_path is None and group_models:
+        raise MissingModelError('Grouped models require an explicit new-sample group assignment; use a single saved model for apply')
+    if not full and has_read_tools and state.model_path is None and not group_models:
         raise MissingModelError(
             f"normal apply requires {state.root}/reprofiled_annotations/trained_model.joblib"
         )
-    if full and state.regenerated_annotations is None:
+    if full and has_read_tools and state.regenerated_annotations is None:
         raise ApplyError(
             f"--full requires regenerated annotation tables with known true taxids "
             f"under {state.root}/regenerated_annotations"
@@ -428,6 +461,14 @@ def apply_pipeline(
 
     scoring_cfg = dict(state.scoring_config)
     scoring_cfg["output_dir"] = str(dest)
+    scoring_cfg["profile_inputs"] = {}
+    scoring_cfg["profile_truth"] = None
+    scoring_cfg["initial_ground_truth_table"] = ""
+    if isinstance(scoring_cfg.get("profile_settings"), dict):
+        scoring_cfg["profile_settings"] = {
+            k: v for k, v in scoring_cfg["profile_settings"].items()
+            if k not in {"profile_inputs", "profile_truth", "initial_ground_truth_table"}
+        }
     _dump_yaml(dest / ".log" / "configs" / "config_scoring.yaml", scoring_cfg)
     qc_cfg = dict(state.qc_config)
     qc_cfg["output_dir"] = str(dest)
@@ -447,7 +488,21 @@ def apply_pipeline(
 
     if (state.root / "MAG").is_dir():
         shutil.copytree(state.root / "MAG", dest / "MAG", dirs_exist_ok=True)
+    if (state.root / "kmer_cluster_models").is_dir():
+        shutil.copytree(state.root / "kmer_cluster_models", dest / "kmer_cluster_models", dirs_exist_ok=True)
     init_cfg = _retarget_init_config(state.init_config, dest, cores, limit)
+    manifest = src_reads / 'reads_manifest.tsv'
+    if (not manifest.is_file() and src_reads.name == 'initial'
+            and (src_reads.parent / '.generate').is_dir()):
+        # generate publishes its manifest beside initial/, not inside it.
+        manifest = src_reads.parent / 'reads_manifest.tsv'
+    if manifest.is_file():
+        from samovar.config import load_reads_manifest, write_reads_manifest
+        rows = load_reads_manifest(str(manifest))
+        init_cfg['reads_manifest'] = write_reads_manifest(str(dest / 'reads_manifest.tsv'), rows)
+        init_cfg['manifest_annotations'] = True
+    elif init_cfg.get('routing'):
+        raise IncompatibleInputError('Routed apply requires reads_manifest.tsv for the new input; training sample pools cannot be inherited')
     reference = (
         Path(state.regenerated_annotations)
         if state.regenerated_annotations is not None
@@ -459,7 +514,11 @@ def apply_pipeline(
     for step in steps:
         if step == "setup_reads":
             (dest / "initial").mkdir(parents=True, exist_ok=True)
-            link_or_copy_reads(src_reads, dest / "initial")
+            if init_cfg.get('reads_manifest'):
+                from samovar.seqio import stage_manifest_rows
+                stage_manifest_rows(rows, dest / 'initial')
+            else:
+                link_or_copy_reads(src_reads, dest / "initial")
             validate_fastq_directory(dest / "initial")
         elif step == "qc_initial":
             trim_stage(dest, "initial", qc_cfg)
@@ -467,14 +526,18 @@ def apply_pipeline(
             _run_annotators(init_cfg, dest, cores, env, limit)
         elif step == "combine_initial":
             _combine_initial(dest, init_cfg)
-            _export_stage(
-                dest,
-                "initial",
-                "initial_annotations",
-                export_cfg,
-                reference=reference,
-                model=applied_model,
-            )
+            if has_profilers:
+                from samovar.profile_pipeline import collect
+                collect(dest, "initial", scoring_cfg)
+            if has_read_tools:
+                _export_stage(
+                    dest,
+                    "initial",
+                    "initial_annotations",
+                    export_cfg,
+                    reference=reference,
+                    model=applied_model,
+                )
         elif step == "viz_initial":
             _viz_and_score(
                 dest,
@@ -484,7 +547,11 @@ def apply_pipeline(
                 "viz_initial",
             )
         elif step == "abundance_tables":
-            materialize_observed_abundance(dest)
+            if has_profilers:
+                from samovar.profile_pipeline import materialize
+                materialize(dest, {**a2iss, **scoring_cfg})
+            else:
+                materialize_observed_abundance(dest)
         elif step == "regenerate_tables":
             stage_regenerate_tables(dest, a2iss)
         elif step == "score_sample_qc_full":
@@ -517,7 +584,7 @@ def apply_pipeline(
             ):
                 stage_filter_sample_qc(dest, a2iss, phase="final")
         elif step == "reprofile":
-            if full:
+            if has_read_tools and full:
                 # Train from the source run's labeled tables. Do not copy them
                 # into dest: that would collide on ``samovar merge regenerated``.
                 regen_src = Path(state.regenerated_annotations)
@@ -538,22 +605,51 @@ def apply_pipeline(
                 trained = True
                 applied_model = dest / "reprofiled_annotations" / "trained_model.joblib"
                 reference = regen_src
-            else:
-                apply_saved_reprofiler(
-                    model_path=state.model_path,
-                    initial_dir=dest / "initial_annotations",
-                    output_dir=dest / "reprofiled_annotations",
-                    config=repro_cfg,
+            elif has_read_tools:
+                if state.model_path is not None:
+                    apply_saved_reprofiler(
+                        model_path=state.model_path,
+                        initial_dir=dest / "initial_annotations",
+                        output_dir=dest / "reprofiled_annotations",
+                        config=repro_cfg,
+                    )
+                    applied_model = dest / "reprofiled_annotations" / "trained_model.joblib"
+                else:
+                    copied = dest / "reprofiled_annotations"
+                    copied.mkdir(parents=True, exist_ok=True)
+                    for path in group_models:
+                        shutil.copy2(path, copied / path.name)
+                    applied_model = copied / group_models[0].name
+            if has_profile_work:
+                from samovar.profile_pipeline import ground_truth, stage_annotation
+                from samovar.abundance_correctors import run_export
+                if method == "none":
+                    from samovar.profiles import read_profiles, write_profiles
+                    tables, metas = read_profiles(dest / "initial_profiles")
+                    write_profiles(dest / "reprofiled_profiles", tables, metas)
+                else:
+                    profile_cfg = {**scoring_cfg.get("profile_settings", {}), **scoring_cfg, "run_root": str(dest),
+                                   "profile_model": str(dest / "reprofiled_profiles" / f"{method}.json")}
+                    if full:
+                        truth = ground_truth(state.root, "regenerated", state.scoring_config)
+                        if truth is None:
+                            raise ApplyError("--full needs actual regenerated profile truth")
+                        profile_cfg.update(reference=stage_annotation(state.root, "regenerated"), reference_truth=truth)
+                        trained = True
+                    else:
+                        profile_cfg["profile_model"] = str(profile_model)
+                    run_export(method, stage_annotation(dest, "initial"), dest / "reprofiled_profiles", profile_cfg)
+                    if not full:
+                        shutil.copy2(profile_model, dest / "reprofiled_profiles" / profile_model.name)
+            if has_read_tools:
+                _export_stage(
+                    dest,
+                    "reprofiled",
+                    "reprofiled_annotations",
+                    export_cfg,
+                    reference=reference,
+                    model=applied_model,
                 )
-                applied_model = dest / "reprofiled_annotations" / "trained_model.joblib"
-            _export_stage(
-                dest,
-                "reprofiled",
-                "reprofiled_annotations",
-                export_cfg,
-                reference=reference,
-                model=applied_model,
-            )
         elif step == "viz_reprofiled":
             combined = dest / "reprofiled_annotations" / "combined_annotation_table.csv"
             _viz_and_score(
@@ -576,6 +672,8 @@ def apply_pipeline(
         "output_dir": str(dest),
         "model": str(applied_model) if applied_model else "",
         "source_model": str(state.model_path) if state.model_path else "",
+        "profile_model": str(dest / "reprofiled_profiles" / f"{method}.json") if has_profile_work and method != "none" else "",
+        "source_profile_model": str(profile_model) if profile_model.is_file() else "",
         "seed": state.seed,
         "cores": cores,
         "steps": steps,

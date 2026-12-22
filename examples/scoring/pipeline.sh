@@ -18,8 +18,11 @@ samovar tools import -n counts \
   --inputs '*annotations' \
   --flags "--min-files 0"
 
-toy_db="$(samovar_toy_database_dir)"
-samovar_ensure_toy_annotators "$toy_db"
+for tool in kraken2 kaiju; do
+  samovar build --type "$tool" --config_path "$SAMOVAR/examples/toy/database.yaml" \
+    --db_path "$SAMOVAR/examples_outdir/toy/.database/${tool}_db" \
+    --index toy --if-missing --example-omit --threads "${SAMOVAR_CORES:-2}"
+done
 
 samovar generate \
     --genome_dir "$SAMOVAR/data/test_genomes/meta" \
@@ -30,6 +33,7 @@ samovar generate \
 
 samovar prepare \
     --output_dir "$output_dir" \
+    "${samovar_example_prepare_limits[@]}" \
     --test-genomes \
     --kraken2-test "kraken2 toy" \
     --kaiju-test "kaiju toy"

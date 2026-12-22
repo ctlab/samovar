@@ -15,6 +15,8 @@ different contract and is not used here.
 
 from __future__ import annotations
 
+import sys
+
 import json
 import math
 import re
@@ -174,6 +176,52 @@ def shannon_vector_from_annotation_annotator(data: pd.DataFrame, annotator: str)
     return np.array([], dtype=float)
 
 
+IDENTITY_REASON = "identity copy is not comparable with itself"
+
+
+def _fractions(table: Any) -> Optional[pd.DataFrame]:
+    from samovar.abundance import abundance_to_matrix
+
+    if not isinstance(table, pd.DataFrame) or table.empty:
+        return None
+    matrix = abundance_to_matrix(table)
+    if matrix.empty:
+        return None
+    totals = matrix.sum(axis=0)
+    fractions = matrix.div(totals.where(totals > 0), axis=1).fillna(0.0)
+    fractions.index = fractions.index.astype(str)
+    return fractions.sort_index()
+
+
+def compositions_match(observed: Any, generated: Any) -> bool:
+    """True when two abundance tables have the same sample composition."""
+    left = _fractions(observed)
+    right = _fractions(generated)
+    if left is None or right is None:
+        return False
+    if {str(column) for column in left.columns} != {str(column) for column in right.columns}:
+        return False
+    right = right[list(left.columns)]
+    if set(left.index) != set(right.index):
+        return False
+    right = right.reindex(left.index)
+    return bool(
+        np.allclose(
+            left.to_numpy(dtype=float),
+            right.to_numpy(dtype=float),
+            atol=1e-8,
+            equal_nan=True,
+        )
+    )
+
+
+def _mark_identity(score: Dict[str, Any], observed: Any, generated: Any) -> Dict[str, Any]:
+    if compositions_match(observed, generated):
+        score["ok"] = False
+        score["reason"] = IDENTITY_REASON
+    return score
+
+
 def ks_shannon(
     observed: np.ndarray,
     generated: np.ndarray,
@@ -216,6 +264,81 @@ def ks_shannon(
         observed_shannon=[float(x) for x in obs],
         generated_shannon=[float(x) for x in gen],
     )
+
+
+_FORBIDDEN_DISTRIBUTION_COLUMNS = frozenset({"true", "taxid_samovar"})
+
+
+def _distribution_frame(source: Any) -> pd.DataFrame:
+    if isinstance(source, pd.DataFrame):
+        return source
+    frame = getattr(source, "DataFrame", None)
+    if isinstance(frame, pd.DataFrame):
+        return frame
+    raise TypeError("distribution score expects a DataFrame or an Annotation")
+
+
+def _distribution_token(value: Any) -> str:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, (bool, np.bool_)):
+        return str(value)
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)) and math.isfinite(float(value)):
+        number = float(value)
+        if number.is_integer():
+            return str(int(number))
+    return str(value).strip()
+
+
+def _bray_curtis_frequencies(left: pd.Series, right: pd.Series) -> float:
+    """Bray–Curtis on normalized value frequencies. Identical proportions score 0."""
+    left_counts = left.map(_distribution_token).value_counts()
+    right_counts = right.map(_distribution_token).value_counts()
+    keys = left_counts.index.union(right_counts.index)
+    observed = left_counts.reindex(keys, fill_value=0).to_numpy(dtype=float)
+    generated = right_counts.reindex(keys, fill_value=0).to_numpy(dtype=float)
+    observed_total = float(observed.sum())
+    generated_total = float(generated.sum())
+    if observed_total <= 0 or generated_total <= 0:
+        raise ValueError("distribution score needs rows in both annotations")
+    observed /= observed_total
+    generated /= generated_total
+    denominator = float(observed.sum() + generated.sum())
+    return float(np.abs(observed - generated).sum() / denominator)
+
+
+def score_annotation_distributions(left: Any, right: Any, columns: Sequence[str]) -> float:
+    """Mean Bray–Curtis distance between value distributions of the named columns.
+
+    ``left`` and ``right`` are annotation tables or ``Annotation`` objects
+    (``initial`` against the regenerated table used to train). ``columns`` are
+    the training features to compare. ``true`` and ``taxid_SAMOVAR`` are not
+    features. A column that is not listed does not affect the score. 0 means
+    the selected distributions match.
+    """
+    selected = [str(column) for column in columns]
+    if not selected:
+        raise ValueError("distribution score needs at least one column")
+    for name in selected:
+        if name.strip().lower() in _FORBIDDEN_DISTRIBUTION_COLUMNS:
+            raise ValueError(f"{name} cannot be a distribution column")
+    left_frame = _distribution_frame(left)
+    right_frame = _distribution_frame(right)
+    if left_frame.empty or right_frame.empty:
+        raise ValueError("distribution score needs rows in both annotations")
+    distances = []
+    for name in selected:
+        if name not in left_frame.columns or name not in right_frame.columns:
+            raise ValueError(f"distribution column {name} is missing from one annotation")
+        distances.append(_bray_curtis_frequencies(left_frame[name], right_frame[name]))
+    return float(np.mean(distances))
 
 
 def _candidate_row(
@@ -438,6 +561,12 @@ def score_shannon_ks_annotator(
     annotator: str,
     modes: Sequence[str],
 ) -> Dict[str, Any]:
+    from samovar.abundance import input_to_abundance_tables
+
+    observed_tables = input_to_abundance_tables(annotation)
+    observed_table = observed_tables.get(annotator)
+    if observed_table is None and len(observed_tables) == 1:
+        observed_table = next(iter(observed_tables.values()))
     observed = shannon_vector_from_annotation_annotator(annotation, annotator)
     generated_by_mode: Dict[str, np.ndarray] = {}
     rows: List[Dict[str, Any]] = []
@@ -445,10 +574,10 @@ def score_shannon_ks_annotator(
         table = (tables_by_mode.get(mode) or {}).get(annotator)
         generated = shannon_vector_from_table(table) if table is not None else np.array([])
         generated_by_mode[mode] = generated
-        score = ks_shannon(observed, generated)
+        score = _mark_identity(ks_shannon(observed, generated), observed_table, table)
         score["mode"] = mode
         score["annotator"] = annotator
-        score["ok"] = bool(table is not None and not getattr(table, "empty", True))
+        score["ok"] = bool(table is not None and not getattr(table, "empty", True)) and score.get("ok", True)
         rows.append(score)
     grid: Dict[str, Dict[str, Any]] = {m: {} for m in modes}
     for mode_i in modes:
@@ -524,10 +653,14 @@ def score_bray_ks_annotator(
     for mode in modes:
         table = (tables_by_mode.get(mode) or {}).get(annotator)
         generated_by_mode[mode] = table if table is not None else pd.DataFrame()
-        score = ks_bray(observed if observed is not None else pd.DataFrame(), generated_by_mode[mode])
+        score = _mark_identity(
+            ks_bray(observed if observed is not None else pd.DataFrame(), generated_by_mode[mode]),
+            observed,
+            table,
+        )
         score["mode"] = mode
         score["annotator"] = annotator
-        score["ok"] = bool(table is not None and not getattr(table, "empty", True))
+        score["ok"] = bool(table is not None and not getattr(table, "empty", True)) and score.get("ok", True)
         rows.append(score)
     grid: Dict[str, Dict[str, Any]] = {m: {} for m in modes}
     for mode_i in modes:
@@ -568,6 +701,7 @@ def _load_imported_table_scorer(name: str) -> Any:
     if loaded is None or loaded.loader is None:
         raise ValueError(f"Cannot load table scorer {path}")
     module = importlib.util.module_from_spec(loaded)
+    sys.modules[loaded.name] = module
     loaded.loader.exec_module(module)
     return module
 
@@ -700,6 +834,11 @@ def rank_methods_per_annotator(
                 mixed[annotator] = table
         if annotator not in mixed:
             for mode in mode_list:
+                if any(
+                    row.get("mode") == mode and row.get("reason") == IDENTITY_REASON
+                    for row in block.get("candidates") or []
+                ):
+                    continue
                 table = (tables_by_mode.get(mode) or {}).get(annotator)
                 if table is not None and not table.empty:
                     mixed[annotator] = table

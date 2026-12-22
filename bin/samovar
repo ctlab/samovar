@@ -72,6 +72,7 @@ show_usage() {
     echo "  build       Build Kaiju, Kraken2, KrakenUniq, Centrifuge, MetaPhlAn, Sylph, Bracken or KMCP database (alias: build_database)"
     echo "  exec        Execute the pipeline(s) (resumes from checkpoints; --redo reruns all)"
     echo "              Optional --startpoint / --endpoint slice the run (same names as prepare)"
+    echo "  summary     Write a Markdown report from a saved log or run directory"
     echo "  checkup     Verify outdir has inputs for --start-point (does not run the pipeline)"
     echo "  branch      Copy a run up to --start-point; prepare in the copy continues from there"
     echo "  multiqc     Rebuild the report from a finished run (--sections/--exclude/--stages/--annotators; MultiQC flags after --)"
@@ -87,11 +88,13 @@ show_usage() {
     echo "  apply       Apply a completed pipeline to one new sample (optional --full to refit)"
     echo "  merge       Combine two or more run directories (modes: initial, regenerated)"
     echo "  methods     Write methods.md from a prepared run (alias: samovar-method)"
-    echo "  score       Score annotators or profiles in a finished run (score annotators | score profiles)"
+    echo "  score       Score annotators, profiles or raw/corrected abundances (score annotators | profiles | correction)"
     echo "  help        Show this help message (also: -h, --help)"
     echo ""
     echo "Examples:"
     echo "  samovar generate --genome_dir [...] --directory [...] --host_genome [...]"
+    echo "  samovar generate --generation ont --reads-generator ont --directory [...]  # add; same name resumes"
+    echo "  samovar generate --accessions GCF_... --reindex 1 --directory [...]  # shared processed store; no run copy"
     echo "  samovar generate --simulator camisim --camisim-mode table --outdir samovar/camisim-table ..."
     echo "  samovar prepare --input_dir [...] --directory [...] --cores 16 --mem 16G"
     echo "  samovar prepare --to-mpa --to-cami --directory [...]"
@@ -170,12 +173,16 @@ for candidate in /usr/bin/python3 /usr/local/bin/python3; do
     if [ -x "$candidate" ]; then BOOTSTRAP="$candidate"; break; fi
 done
 _CALLER_PATH="$PATH"
+_CALLER_TAXDUMP="${SAMOVAR_TAXDUMP-}"
+_CALLER_TAXDUMP_SET="${SAMOVAR_TAXDUMP+x}"
 if [ -f "$(dirname "$CFG")/env" ]; then
     . "$(dirname "$CFG")/env"
 fi
-# Older install env files prepend every classifier env; keep the caller's PATH.
+# Caller-provided taxdump outranks the install env.
+if [ -n "$_CALLER_TAXDUMP_SET" ]; then export SAMOVAR_TAXDUMP="$_CALLER_TAXDUMP"; fi
+# Restore caller PATH after loading install env.
 export PATH="$_CALLER_PATH"
-unset _CALLER_PATH
+unset _CALLER_PATH _CALLER_TAXDUMP _CALLER_TAXDUMP_SET
 if [ -z "$BOOTSTRAP" ] && [ -x "${PYTHON_PATH:-}" ]; then
     BOOTSTRAP="$PYTHON_PATH"
 fi
@@ -208,6 +215,10 @@ case "${1:-}" in
             set -- "$@" "--directory" "."
         fi
         "$SCRIPT_DIR/samovar_exec" "$@"
+        ;;
+    "summary")
+        shift
+        "$PYTHON" -m samovar.stage_report summary "$@"
         ;;
     "checkup")
         shift
@@ -325,12 +336,12 @@ case "${1:-}" in
                     "$PYTHON" -c 'import sys; from samovar.genome_fetcher import download_cli; raise SystemExit(download_cli(sys.argv[1:]))' "$@"
                 ;;
             help|-h|--help|"")
-                echo "Usage: samovar genome download [--output-dir DIR] ACCESSION_OR_TAXID ..."
+                echo "Usage: samovar genome download [--link] [--output-dir DIR] ACCESSION_OR_TAXID ..."
                 echo "  samovar genome download --output-dir genomes GCF_000819615.1 562"
                 ;;
             *)
                 echo "Error: Unknown genome command '${1:-}'"
-                echo "Usage: samovar genome download [--output-dir DIR] ACCESSION_OR_TAXID ..."
+                echo "Usage: samovar genome download [--link] [--output-dir DIR] ACCESSION_OR_TAXID ..."
                 exit 1
                 ;;
         esac

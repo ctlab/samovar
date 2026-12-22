@@ -1,4 +1,7 @@
 import os
+import shlex
+import subprocess
+import sys
 import pytest
 import argparse
 from pathlib import Path
@@ -18,6 +21,15 @@ def test_pipeline_config_from_args_file(tmp_path):
     multiqc:
       sections: [composition, alpha]
       stages: [initial]
+    resampling:
+      tool: builtin
+      columns: [taxID_kraken2, feat_kmer_cluster]
+      groups:
+        - name: all
+          samples: [sample]
+          dataset: regenerated
+          size: 10
+          mode: separate
     annotators:
       - run_name: k2-test
         type: kraken2
@@ -46,6 +58,8 @@ def test_pipeline_config_from_args_file(tmp_path):
     assert config.read_length == 100
     assert config.coverage == 20
     assert config.email == "test@example.com"
+    assert config.resampling["columns"] == ["taxID_kraken2", "feat_kmer_cluster"]
+    assert config.resampling["groups"][0]["size"] == 10
     assert len(config.annotators) == 2
     k2 = next(a for a in config.annotators if a.type == "kraken2")
     assert k2.run_name == "k2-test"
@@ -141,6 +155,38 @@ def test_prepare_rejects_collision_with_existing_run(tmp_path, monkeypatch):
             input_config=None, input_dir=str(second), output_dir=str(out),
         ))
     assert not (out / ".log").exists()
+
+
+def test_generate_configs_preserves_existing_merge_manifest(tmp_path):
+    configs = tmp_path / '.log' / 'configs'
+    configs.mkdir(parents=True)
+    merged = tmp_path / '.log' / 'inputs' / 'initial_merged_manifest.tsv'
+    merged.parent.mkdir(parents=True)
+    merged.write_text('manifest\n')
+    (configs / 'config_init.yaml').write_text(yaml.safe_dump({'reads_manifest': str(merged)}))
+    generator = tmp_path / '.generate'
+    generator.mkdir()
+    (generator / 'generate.sh').touch()
+    config = PipelineConfig(input_dir='', output_dir=str(tmp_path))
+    result = yaml.safe_load(Path(config.generate_configs(str(tmp_path))['init_annotator']).read_text())
+    assert result['reads_manifest'] == str(merged)
+    assert result['manifest_annotations'] is True
+
+
+@pytest.mark.parametrize('inherited', [False, True])
+def test_branch_preserves_inherited_manifest_annotation_mode(tmp_path, inherited):
+    from samovar.branch import write_branch_meta
+
+    configs = tmp_path / '.log' / 'configs'
+    configs.mkdir(parents=True)
+    (configs / 'config_init.yaml').write_text(yaml.safe_dump({'manifest_annotations': inherited}))
+    annotations = tmp_path / 'initial_annotations'
+    annotations.mkdir()
+    (annotations / 'combined_annotation_table.csv').write_text('sample,seq\nA,r1\n')
+    write_branch_meta(tmp_path, {'startpoint': 'reprofile'})
+    config = PipelineConfig(input_dir='', output_dir=str(tmp_path), reads_manifest=str(tmp_path / 'reads_manifest.tsv'))
+    path = config.generate_configs(str(tmp_path))['init_annotator']
+    assert yaml.safe_load(Path(path).read_text())['manifest_annotations'] is inherited
 
 
 def test_generate_configs(tmp_path):
@@ -328,9 +374,19 @@ def test_generate_pipeline(tmp_path):
         assert "--seed 42" in pipeline_content
         assert "samovar.seqio" in pipeline_content
         assert "link_or_copy_reads" in pipeline_content
+        assert "normalize_single_end_read_ids" in pipeline_content
         assert "validate_fastq_directory" in pipeline_content
         assert "cp data/test_genomes" not in pipeline_content
         assert "samovar.genome_cache seed" in pipeline_content
+        assert 'mkdir -p "$out_dir/genomes"' not in pipeline_content
+        assert 'mkdir -p "$XDG_CACHE_HOME" "$SAMOVAR_RUN_GENOMES"' not in pipeline_content
+        assert '--dest "$SAMOVAR_RUN_GENOMES"' in pipeline_content
+        iss_yaml = yaml.safe_load(
+            (Path(test_output_dir) / ".log" / "configs" / "config_annotation2iss.yaml").read_text()
+        )
+        assert iss_yaml["genome_dir"].endswith("/.genomes")
+        assert not (Path(test_output_dir) / "genomes").exists()
+        assert not (Path(test_output_dir) / ".genomes").exists()
         assert "export PYTHONPATH=" in pipeline_content
         assert "export SAMOVAR_ROOT=" in pipeline_content
         assert "samovar.exec_control" in pipeline_content
@@ -645,6 +701,7 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
     assert saved["viz"] == config.viz
     for stage in ("annotation2iss", "reprofiling"):
         assert yaml.safe_load(Path(configs[stage]).read_text())["viz"] == config.viz
+    assert saved['consensus'] == config.consensus == {'strategy': 'abstain'}
     assert saved["cores"] == 2 and saved["seed"] == 42
     script = Path(config.generate_pipeline(config.output_dir)).read_text()
     calls = [line for line in script.splitlines() if line.strip().startswith("--config ")]
@@ -695,3 +752,258 @@ def test_prepare_offers_resolved_default_generator(tmp_path, monkeypatch):
     setup_pipeline(args)
     assert offered[-1].reads_generator == "iss"
     assert offered[-1].workflow == "snakemake"
+
+
+def test_interleaved_group_is_split_in_setup_reads(tmp_path):
+    out = tmp_path / "run"
+    out.mkdir()
+    config = PipelineConfig(output_dir=str(out), interleaved=["illumina"])
+    script = Path(config.generate_pipeline(str(out))).read_text()
+    assert "deinterleave_marked_groups" in script
+    assert script.count("illumina") >= 1
+    plain = PipelineConfig(output_dir=str(tmp_path / "plain"))
+    plain_script = Path(plain.generate_pipeline(str(tmp_path / "plain"))).read_text()
+    assert "deinterleave_unmarked" in plain_script
+    assert "deinterleave_marked_groups" not in plain_script
+    conf = tmp_path / "in.yaml"
+    conf.write_text("interleaved: [ont, ont]\n", encoding="utf-8")
+    loaded = PipelineConfig.from_args(argparse.Namespace(
+        input_config=str(conf), input_dir=None, output_dir=str(out), interleaved=None,
+    ))
+    assert loaded.interleaved == ["ont"]
+
+
+def _fastq(path):
+    path.write_text("@a\nACGT\n+\nIIII\n")
+    return path
+
+
+def _manifest(directory, rows):
+    header = (
+        "sample_id\tpath\tlibrary_id\ttechnology\tlayout\tmate\t"
+        "generation_id\trepeat_id\tpool\thybrid\n"
+    )
+    body = "".join(
+        "\t".join([
+            row["sample_id"], row["path"], row["library_id"], row["technology"],
+            row["layout"], row.get("mate", ""), row.get("generation_id", ""),
+            row.get("repeat_id", ""), row.get("pool", ""), row.get("hybrid", ""),
+        ]) + "\n"
+        for row in rows
+    )
+    path = directory / "reads.tsv"
+    path.write_text(header + body)
+    return path
+
+
+def test_reads_manifest_keeps_one_sample_with_two_libraries(tmp_path):
+    illumina_r1 = _fastq(tmp_path / "s_ont_looking_R1.fastq")
+    illumina_r2 = _fastq(tmp_path / "s_R2.fastq")
+    ont = _fastq(tmp_path / "s_illumina.fastq")
+    manifest = _manifest(tmp_path, [
+        {"sample_id": "s", "path": illumina_r1.name, "library_id": "short",
+         "technology": "illumina", "layout": "pe", "mate": "R1", "hybrid": "illumina"},
+        {"sample_id": "s", "path": illumina_r2.name, "library_id": "short",
+         "technology": "illumina", "layout": "pe", "mate": "R2", "hybrid": "illumina"},
+        {"sample_id": "s", "path": ont.name, "library_id": "long",
+         "technology": "ont", "layout": "se", "hybrid": "ont"},
+    ])
+    conf = tmp_path / "input.yaml"
+    conf.write_text(f"reads_manifest: {manifest.name}\nannotators: []\n")
+    config = PipelineConfig.from_args(argparse.Namespace(
+        input_config=str(conf), input_dir=None, output_dir=str(tmp_path / "out"),
+    ))
+    assert [row["library_id"] for row in config.reads_rows] == ["short", "short", "long"]
+    assert config.reads_rows[0]["technology"] == "illumina"
+    assert config.reads_rows[2]["technology"] == "ont"
+    assert {row["sample_id"] for row in config.reads_rows} == {"s"}
+
+
+def test_reads_manifest_rejects_duplicate_incomplete_and_unknown(tmp_path):
+    read = _fastq(tmp_path / "s_R1.fastq")
+    conf = tmp_path / "input.yaml"
+
+    def load(rows):
+        manifest = _manifest(tmp_path, rows)
+        conf.write_text(f"reads_manifest: {manifest.name}\nannotators: []\n")
+        return PipelineConfig.from_args(argparse.Namespace(
+            input_config=str(conf), input_dir=None, output_dir=str(tmp_path / "out"),
+        ))
+
+    with pytest.raises(ValueError, match="duplicate path"):
+        load([
+            {"sample_id": "s", "path": read.name, "library_id": "a",
+             "technology": "illumina", "layout": "se"},
+            {"sample_id": "s", "path": read.name, "library_id": "b",
+             "technology": "ont", "layout": "se"},
+        ])
+    with pytest.raises(ValueError, match="needs both R1 and R2"):
+        load([{
+            "sample_id": "s", "path": read.name, "library_id": "short",
+            "technology": "illumina", "layout": "pe", "mate": "R1",
+        }])
+    with pytest.raises(ValueError, match="unknown hybrid"):
+        load([{
+            "sample_id": "s", "path": read.name, "library_id": "a",
+            "technology": "illumina", "layout": "se", "hybrid": "hic",
+        }])
+    with pytest.raises(ValueError, match="file not found"):
+        load([{
+            "sample_id": "s", "path": "missing.fastq", "library_id": "a",
+            "technology": "ont", "layout": "se",
+        }])
+    with pytest.raises(ValueError, match="technology is required"):
+        load([{
+            "sample_id": "s", "path": read.name, "library_id": "a",
+            "technology": "", "layout": "se",
+        }])
+
+
+def test_generated_manifest_roundtrip_and_stage(tmp_path):
+    from samovar.config import load_reads_manifest, write_generated_reads_manifest
+    from samovar.seqio import stage_manifest_rows
+
+    initial = tmp_path / "initial"
+    initial.mkdir()
+    (initial / "1_illumina_R1.fastq").write_text("@a/1\nAA\n+\nII\n")
+    (initial / "1_illumina_R2.fastq").write_text("@a/2\nTT\n+\nII\n")
+    (initial / "1_ont.fastq").write_text("@long\nGGG\n+\nIII\n")
+    (initial / "half_R1.fastq").write_text("@x\nA\n+\nI\n")
+    args = argparse.Namespace(reads_generator="iss", seed=7, model="hiseq")
+    written = write_generated_reads_manifest(str(tmp_path), args)
+    assert written == str(tmp_path / "reads_manifest.tsv")
+    assert write_generated_reads_manifest(str(tmp_path), args) is None
+    rows = load_reads_manifest(written)
+    assert [(row["sample_id"], row["library_id"], row["layout"], row["mate"]) for row in rows] == [
+        ("1", "illumina", "pe", "R1"),
+        ("1", "illumina", "pe", "R2"),
+        ("1", "ont", "se", ""),
+    ]
+    assert rows[0]["settings"] == "base_seed=7;model=hiseq"
+    assert "half" not in {row["sample_id"] for row in rows}
+    for path in stage_manifest_rows(rows, initial):
+        # QC materializes staged symlinks; these copies are not new libraries.
+        contents = path.read_bytes()
+        path.unlink()
+        path.write_bytes(contents)
+    assert write_generated_reads_manifest(str(tmp_path), args) is None
+    assert load_reads_manifest(written) == rows
+    staged = tmp_path / "staged"
+    mixed = tmp_path / "mix.fastq"
+    mixed.write_text("@a/1\nAA\n+\nII\n@a/2\nTT\n+\nII\n")
+    stage_manifest_rows([
+        *rows,
+        {"sample_id": "s", "library_id": "short", "path": str(mixed), "layout": "interleaved", "mate": ""},
+    ], staged)
+    assert (staged / "1__illumina_R1.fastq").is_symlink()
+    assert (staged / "1__ont.fastq").is_symlink()
+    assert (staged / "s__short_R1.fastq").read_text().splitlines()[0] == "@a/1"
+    assert (staged / "s__short_R2.fastq").read_text().splitlines()[0] == "@a/2"
+    assert not (staged / "mix.fastq").exists()
+    assert mixed.read_text().startswith("@a/1")
+    config = PipelineConfig.from_args(argparse.Namespace(
+        input_config=None, input_dir=None, output_dir=str(tmp_path),
+    ))
+    assert config.reads_rows[0]["sample_id"] == "1"
+    script = Path(config.generate_pipeline(str(tmp_path / "pipe"))).read_text()
+    assert "stage_manifest_rows" in script
+    assert "link_or_copy_reads" not in script
+    from samovar.repro import record_stage
+    from omegaconf import OmegaConf
+    record_stage("prepare", str(tmp_path / "pipe"), extra={"reads_manifest": written})
+    saved = OmegaConf.to_container(OmegaConf.load(tmp_path / "pipe" / ".hydra" / "config.yaml"), resolve=False)
+    assert saved["reads_manifest"] == written
+    from samovar.iss_config import ISSTestConfig
+    iss = ISSTestConfig(
+        genome_dir="", output_dir=str(tmp_path / "iss"), host_genome="", n_samples=1,
+    ).generate_pipeline(str(tmp_path / "iss"))
+    assert "write_generated_reads_manifest" in Path(iss).read_text()
+
+    from samovar.config import commit_generation
+    hybrid = tmp_path / "hybrid"
+    reads = hybrid / "generations" / "hybrid"
+    reads.mkdir(parents=True)
+    (reads / "1_full.fastq").write_text("@short|read_type:illumina\nAA\n+\nII\n@long|read_type:ont\nGGG\n+\nIII\n")
+    commit_generation(hybrid, {"name": "hybrid", "samples": ["1"],
+                      "library": {"technology": "hybrid", "layout": "se"}})
+    generated = write_generated_reads_manifest(str(hybrid), argparse.Namespace(
+        generation="hybrid", reads_generator="hybrid"))
+    hybrid_rows = load_reads_manifest(generated)
+    assert len(hybrid_rows) == 1
+    assert hybrid_rows[0]["technology"] == "hybrid"
+    assert hybrid_rows[0]["hybrid"] == ""
+    with pytest.raises(ValueError, match="Legacy mixed hybrid.*separate samovar generate"):
+        PipelineConfig.from_args(argparse.Namespace(input_config=None, input_dir=None, output_dir=str(hybrid)))
+    benchmark = PipelineConfig.from_args(argparse.Namespace(
+        input_config=None, input_dir=None, output_dir=str(hybrid), mode="benchmark"))
+    assert benchmark.mode == "benchmark"
+
+
+def test_generate_pipeline_manifest_command_survives_the_shell(tmp_path):
+    from samovar.iss_config import ISSTestConfig
+
+    out = tmp_path / "run"
+    out.mkdir()
+    (out / "1_illumina_R1.fastq").write_text("@a/1\nAA\n+\nII\n", encoding="utf-8")
+    (out / "1_illumina_R2.fastq").write_text("@a/2\nTT\n+\nII\n", encoding="utf-8")
+    script = Path(ISSTestConfig(
+        genome_dir="", output_dir=str(out), host_genome="", n_samples=1,
+        reads_generator="iss", seed=7, model="hiseq",
+    ).generate_pipeline(str(out)))
+    line = next(
+        row for row in script.read_text(encoding="utf-8").splitlines()
+        if "write_generated_reads_manifest" in row
+    )
+    assert "-c \"" in line
+    subprocess.run(
+        ["bash", "-c", f'out_dir={shlex.quote(str(out))}\nPYTHON_PATH={shlex.quote(sys.executable)}\n{line}'],
+        check=True,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    manifest = (out / "reads_manifest.tsv").read_text(encoding="utf-8")
+    assert "iss" in manifest
+    assert "base_seed=7;model=hiseq" in manifest
+
+
+def test_directory_input_without_a_manifest_is_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setenv("SAMOVAR_CONFIG", str(tmp_path / "config.json"))
+    reads = tmp_path / "reads"
+    reads.mkdir()
+    (reads / "sample_R1.fastq").write_text("@a\nA\n+\nI\n")
+    config = PipelineConfig.from_args(argparse.Namespace(
+        input_config=None, input_dir=str(reads), output_dir=str(tmp_path / "out"),
+    ))
+    assert config.reads_manifest is None
+    assert config.reads_rows is None
+    assert config.input_dir == str(reads.resolve())
+
+
+def test_consensus_policy_change_only_invalidates_report_checkpoints(tmp_path):
+    from samovar.exec_control import mark_done, listed_done
+    config = PipelineConfig(input_dir=str(tmp_path / 'reads'), output_dir=str(tmp_path))
+    config.generate_configs(str(tmp_path))
+    checkpoints = ['setup_reads', 'annotate_initial', 'reprofile',
+                   'viz_initial', 'viz_regenerated', 'viz_reprofiled']
+    for name in checkpoints:
+        mark_done(tmp_path, name)
+    config.consensus = {'strategy': 'mean', 'confidence': {
+        'taxID_a': {'scale': 'probability', 'calibration': 'contract-probability-v1'}}}
+    config.generate_configs(str(tmp_path))
+    assert set(listed_done(tmp_path)) == {'setup_reads', 'annotate_initial', 'reprofile'}
+    saved = yaml.safe_load((tmp_path / '.log/configs/config_scoring.yaml').read_text())
+    assert saved['consensus'] == config.consensus
+
+
+def test_prepare_seed_overrides_are_recorded_in_hydra(tmp_path):
+    from samovar.config import setup_pipeline
+    source = tmp_path / 'input.yaml'
+    source.write_text(yaml.safe_dump({'input_dir': str(tmp_path / 'reads'), 'seed': 17}))
+    args = argparse.Namespace(input_config=str(source), input_dir=None, output_dir=str(tmp_path / 'run'),
+                              seed=0, tool_flags=[['table', '--seed 7'], ['reads', '--seed 11'], ['ml', '--seed 19']])
+    setup_pipeline(args)
+    snapshot = yaml.safe_load((tmp_path / 'run/.hydra/config.yaml').read_text())
+    assert snapshot['effective_seeds'] == {'shared': 0, 'table_generators': {'concat_weighted': 7},
+                                           'reads_generator': 11, 'reprofiler': 19}
+    for key in ('annotation2iss', 'reprofiling', 'scoring'):
+        assert snapshot['stage_configs'][key]['seed'] == 0

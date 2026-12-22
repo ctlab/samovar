@@ -208,6 +208,9 @@ def test_ready_catalog_database_needs_index_files(tmp_path):
     assert ready_catalog_database("kraken2", "toy", cfg) == ""
     assert ready_catalog_database("kraken2", "missing", cfg) == ""
     (empty / "hash.k2d").write_text("x")
+    assert ready_catalog_database("kraken2", "toy", cfg) == ""
+    (empty / "taxo.k2d").write_text("x")
+    (empty / "opts.k2d").write_text("x")
     assert ready_catalog_database("kraken2", "toy", cfg) == str(empty)
     kaiju = tmp_path / "kaiju_db"
     kaiju.mkdir()

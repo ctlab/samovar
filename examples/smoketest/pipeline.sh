@@ -23,33 +23,10 @@ export SAMOVAR_CORES
 output_dir="$(samovar_example_outdir)"
 rm -rf "$output_dir/"
 
-# Build a missing toy index with prepare's thread count (kaiju-mkbwt -n).
-samovar_build_toy_index() {
-  local kind="$1"
-  local dest yaml
-  dest="$(samovar_toy_database_dir)"
-  mkdir -p "$dest"
-  yaml="$dest/config.yaml"
-  cat > "$yaml" << EOF
-input_dir:
-  - "${SAMOVAR}/data/test_genomes/meta"
-  - "${SAMOVAR}/data/test_genomes/host"
-output_dir: "${dest}/database_prep"
-mutation_rate: 0.02
-include_percent: 70.0
-EOF
-  echo "Building ${kind} toy index with ${SAMOVAR_CORES} threads"
-  samovar build_database --type "$kind" --config_path "$yaml" \
-    --db_path "$dest/${kind}_db" --example-omit --index toy --flags "" \
-    --threads "$SAMOVAR_CORES"
-}
-
-for kind in kraken2 kaiju; do
-  if [[ -z "$(samovar_catalog_database_path "$kind" toy)" ]]; then
-    samovar_build_toy_index "$kind"
-  else
-    echo "Reusing catalog database ${kind}/toy"
-  fi
+for tool in kraken2 kaiju; do
+  samovar build --type "$tool" --config_path "$SAMOVAR/examples/toy/database.yaml" \
+    --db_path "$SAMOVAR/examples_outdir/toy/.database/${tool}_db" \
+    --index toy --if-missing --example-omit --threads "${SAMOVAR_CORES:-2}"
 done
 
 # Two genomes, no host. A host genome starts a second ISS pass, and a third

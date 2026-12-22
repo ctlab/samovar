@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -46,7 +47,7 @@ def _benchmark_row(path: Path) -> Optional[tuple]:
         elapsed = float(fields[header.index("s")])
     except (ValueError, IndexError):
         return None
-    if elapsed < 0:
+    if not math.isfinite(elapsed) or elapsed < 0:
         return None
     rss = None
     if "max_rss" in header:
@@ -54,7 +55,7 @@ def _benchmark_row(path: Path) -> Optional[tuple]:
             rss = float(fields[header.index("max_rss")])
         except (ValueError, IndexError):
             rss = None
-        if rss is not None and rss < 0:
+        if rss is not None and (not math.isfinite(rss) or rss < 0):
             rss = None
     return elapsed, rss
 
@@ -75,7 +76,7 @@ def publish_shared_benchmark(source: Path, destinations: Iterable[Path]) -> None
         dest.write_text(text, encoding="utf-8")
 
 
-def load_sample_runtimes(root: Path) -> List[Dict[str, Any]]:
+def load_sample_runtimes(root: Path, *, include_dependencies: bool = True) -> List[Dict[str, Any]]:
     """One row per sample job. ``run_name`` is the annotator or profiler identity."""
     rows: List[Dict[str, Any]] = []
     for phase, base in (
@@ -85,7 +86,12 @@ def load_sample_runtimes(root: Path) -> List[Dict[str, Any]]:
         if not base.is_dir():
             continue
         for path in sorted(base.glob("*/*/*.tsv")):
-            measured = _benchmark_row(path)
+            if not path.is_file():
+                continue
+            try:
+                measured = _benchmark_row(path)
+            except (OSError, UnicodeError):
+                continue
             if measured is None:
                 continue
             elapsed, rss = measured
@@ -99,7 +105,7 @@ def load_sample_runtimes(root: Path) -> List[Dict[str, Any]]:
                     "max_rss_mb": rss,
                 }
             )
-    return _add_bracken_kraken(root, rows)
+    return _add_bracken_kraken(root, rows) if include_dependencies else rows
 
 
 def _add_bracken_kraken(root: Path, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -138,12 +144,16 @@ def load_stage_runtimes(root: Path) -> List[Dict[str, Any]]:
         return []
     rows = []
     for path in sorted(folder.glob("*.json")):
+        if not path.is_file():
+            continue
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload["elapsed_s"], bool):
+                continue
             elapsed = float(payload["elapsed_s"])
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        except (OSError, UnicodeError, KeyError, TypeError, ValueError, OverflowError):
             continue
-        if elapsed < 0:
+        if not math.isfinite(elapsed) or elapsed < 0:
             continue
         rows.append({"stage": str(payload.get("stage") or path.stem), "elapsed_s": elapsed})
     return rows

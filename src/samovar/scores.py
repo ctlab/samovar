@@ -17,7 +17,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from samovar.annotation_columns import is_feat_column, select_scoring_annotators
+from samovar.annotation_columns import is_feat_column, is_meta_column, select_scoring_annotators
 
 
 def profile_scores(predicted, reference, predicted_metadata, reference_metadata):
@@ -29,16 +29,25 @@ def profile_scores(predicted, reference, predicted_metadata, reference_metadata)
     compatible(pm, rm)
     if set(n_sample_columns(predicted)) != set(n_sample_columns(reference)):
         raise ValueError("Profile and gold standard sample identities differ")
-    pred = predicted.set_index("taxid").drop(index="0", errors="ignore")
-    ref = reference.set_index("taxid").drop(index="0", errors="ignore")
-    if any(str(t).startswith("unmapped:") for t in set(pred.index) | set(ref.index)):
-        raise ValueError("Profile contains unresolved taxa; supply a taxonomy mapping before benchmarking")
+    # Unresolved native labels are not false species calls. Presence drops
+    # them with taxid 0. Quantitative fractions keep their mass.
+    pred_full = predicted.set_index("taxid")
+    ref_full = reference.set_index("taxid")
+    unresolved = [
+        idx
+        for idx in pred_full.index.union(ref_full.index)
+        if str(idx).startswith("unmapped:")
+    ]
+    pred = pred_full.drop(index=["0", *unresolved], errors="ignore")
+    ref = ref_full.drop(index=["0", *unresolved], errors="ignore")
     ids = pred.index.union(ref.index)
     pred, ref = pred.reindex(ids, fill_value=0), ref.reindex(ids, fill_value=0)
     quantitative = rm["kind"] == "abundance"
     if quantitative:
-        px = fractions(predicted, pm).set_index("taxid").drop(index="0", errors="ignore").reindex(ids, fill_value=0)
-        ry = fractions(reference, rm).set_index("taxid").drop(index="0", errors="ignore").reindex(ids, fill_value=0)
+        px = fractions(predicted, pm).set_index("taxid")
+        ry = fractions(reference, rm).set_index("taxid")
+        quantitative_ids = px.index.union(ry.index)
+        px, ry = px.reindex(quantitative_ids, fill_value=0), ry.reindex(quantitative_ids, fill_value=0)
     def ratio(a, b):
         return float(a / b) if b else float("nan")
     rows = []
@@ -51,15 +60,32 @@ def profile_scores(predicted, reference, predicted_metadata, reference_metadata)
             f1 = ratio(2 * tp, 2 * tp + fp + fn)
         row = dict(sample=col[2:], tp=tp, fp=fp, fn=fn, precision=precision,
                    recall=recall, f1=f1,
-                   jaccard=ratio(tp, tp + fp + fn), l1_norm=float("nan"), bray_curtis=float("nan"),
-                   reason="undefined ratios have zero denominator")
-        if quantitative and px[col].sum() > 0 and ry[col].sum() > 0:
+                   jaccard=ratio(tp, tp + fp + fn), r2=float("nan"), l1_norm=float("nan"), bray_curtis=float("nan"),
+                   reason="")
+        reasons = []
+        held_unresolved = False
+        for frame in (pred_full, ref_full):
+            held = frame.index.intersection(unresolved)
+            if len(held) and float(frame.loc[list(held), col].fillna(0).sum()) > 0:
+                held_unresolved = True
+                break
+        if held_unresolved:
+            reasons.append("unresolved taxa excluded from presence")
+        if any(pd.isna(row[key]) for key in ("precision", "recall", "f1", "jaccard")):
+            reasons.append("presence metric undefined: zero denominator")
+        if quantitative and ry[col].sum() > 0:
             l1 = float((px[col] - ry[col]).abs().sum())
-            row.update(l1_norm=l1, bray_curtis=l1 / float(px[col].sum() + ry[col].sum()), reason="")
+            residual = float(((px[col] - ry[col]) ** 2).sum())
+            variance = float(((ry[col] - ry[col].mean()) ** 2).sum())
+            r2 = 1 - residual / variance if variance else float("nan")
+            row.update(r2=r2, l1_norm=l1, bray_curtis=l1 / float(px[col].sum() + ry[col].sum()))
+            if not variance:
+                reasons.append("R² undefined: reference abundance has zero variance")
         elif not quantitative:
-            row["reason"] = "presence gold standard; quantitative metrics not defined"
+            reasons.append("presence gold standard; quantitative metrics not defined")
         else:
-            row["reason"] = "empty abundance has no quantitative composition"
+            reasons.append("empty abundance has no quantitative composition")
+        row["reason"] = "; ".join(reasons)
         rows.append(row)
     frame = pd.DataFrame(rows)
     frame["scorer"] = "profile_scores"
@@ -89,9 +115,11 @@ COMBINATION_ANNOTATORS = frozenset({"samovar", "consensus"})
 PLATFORM_READ_TYPE_RE = re.compile(r"^[a-z][a-z0-9_+-]{1,31}$", re.I)
 INVALID_READ_TYPES = frozenset({"", "nan", "none", "na", "all", "0", "unclassified"})
 
-READ_QUALITY_SCHEMA = "read-quality-v1"
-PROFILE_SCHEMA = "profile-v1"
+READ_QUALITY_SCHEMA = "read-quality-v2"
+PROFILE_SCHEMA = "profile-v2"
 LEGACY_CLOSED_SET_F1 = "legacy_closed_set_f1_accuracy"
+LEGACY_READ_R2 = "legacy_read_count_r2"
+LEGACY_READ_R2_WARNING = "stored read-count R² was not recalculated as a profile metric"
 LEGACY_READ_WARNING = (
     "Column f1 is closed-set accuracy (TP/N), not rank F1 or profile set-F1. "
     "The stored value was not recalculated."
@@ -110,22 +138,119 @@ SCORE_COLUMNS = (
     "f1_macro",
     "f1_weighted",
     LEGACY_CLOSED_SET_F1,
-    "r2",
 )
 
 
-def majority_vote(frame: pd.DataFrame, annotators: Sequence[str]) -> pd.Series:
-    """Per-read consensus: mode of non-unclassified votes, else unclassified."""
-    is_special_taxon, normalize_taxon_token = _taxon_helpers()
-    if not annotators:
-        return pd.Series(dtype=str)
-    cols = [c for c in annotators if c in frame.columns]
-    if not cols:
-        return pd.Series(dtype=str)
-    if len(frame) == 0:
-        return pd.Series(dtype=object)
+def normalize_consensus_config(settings=None) -> dict:
+    """Validate the consensus decision policy independently of ML prediction."""
+    out = {'strategy': 'abstain'}
+    if settings is not None:
+        if not isinstance(settings, dict) or set(settings) - {'strategy', 'confidence', 'fallback', 'min_confidence'}:
+            raise ValueError('consensus must be a mapping with strategy and optional confidence')
+        out.update(settings)
+    if out['strategy'] not in ('abstain', 'mean', 'local'):
+        raise ValueError('Unsupported consensus.strategy; available: abstain, mean, local')
+    if out['strategy'] == 'local':
+        out.setdefault('fallback', 'mean')
+    if out.get('fallback', 'mean') != 'mean':
+        raise ValueError('Unsupported consensus.fallback; available: mean')
+    minimum = out.get('min_confidence')
+    if minimum is None:
+        out.pop('min_confidence', None)
+    elif (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
+          or not np.isfinite(minimum) or not 0 <= minimum <= 1):
+        raise ValueError('consensus.min_confidence must be finite in [0, 1] or null')
+    elif out['strategy'] == 'abstain':
+        raise ValueError('consensus.min_confidence requires mean or local strategy')
+    declarations = out.get('confidence', {})
+    if not isinstance(declarations, dict):
+        raise ValueError('consensus.confidence must map output names to scale/calibration')
+    for output, info in declarations.items():
+        if (not isinstance(info, dict) or set(info) != {'scale', 'calibration'}
+                or info['scale'] not in ('probability', 'percent')
+                or not isinstance(info['calibration'], str) or not info['calibration'].strip()):
+            raise ValueError(f'Consensus confidence {output!r} requires scale probability/percent and nonempty calibration')
+    return out
 
-    # Same tie-break as the row walk: the first column among the tied labels.
+
+def _consensus_confidence(frame, columns, policy):
+    """Normalize internal confidence and summarize the full sample without truth."""
+    samples = (frame['sample'].astype('string').fillna('') if 'sample' in frame
+               else pd.Series('', index=frame.index))
+    means = np.full((len(frame), len(columns)), np.nan)
+    local = np.full_like(means, np.nan)
+    calibrations, context = [], []
+    for j, col in enumerate(columns):
+        info = policy.get('confidence', {}).get(col, {})
+        calibrations.append(info.get('calibration', ''))
+        bound = str(col) + '_confidence'
+        values = (pd.to_numeric(frame[bound], errors='coerce').astype(float)
+                  if info and bound in frame else pd.Series(np.nan, index=frame.index))
+        if info.get('scale') == 'percent':
+            values = values / 100
+        values = values.where(np.isfinite(values) & values.between(0, 1))
+        local[:, j] = values.to_numpy(dtype=float, na_value=np.nan)
+        summary = values.groupby(samples, sort=True).agg(['mean', 'count', 'size'])
+        means[:, j] = samples.map(summary['mean']).to_numpy(dtype=float, na_value=np.nan)
+        for sample, row in summary.iterrows():
+            context.append(dict(sample=sample, output=col, scale=info.get('scale', ''),
+                                calibration=info.get('calibration', ''),
+                                context='sample_before_truth_filter_and_sampling',
+                                mean_confidence=row['mean'], n_observed=int(row['count']),
+                                n_context=int(row['size']), coverage=row['count'] / row['size']))
+    return local, means, np.asarray(calibrations, dtype=object), context
+
+
+def _summarize_consensus(result, policy):
+    """Count assignments on the original rows, not the scored truth subset."""
+    result['abstained'] = result['taxID_consensus'].eq('0')
+    samples = (result['sample'].astype('string').fillna('') if 'sample' in result
+               else pd.Series('', index=result.index))
+    # Group only the counts, without copying context metadata for every sample.
+    counts = pd.DataFrame({'sample': samples.to_numpy(),
+                           'abstained': result['abstained'].to_numpy(),
+                           'reason': result['reason'].to_numpy()})
+    summary = []
+    for sample, group in counts.groupby('sample', sort=True):
+        n = len(group)
+        abstained = int(group['abstained'].sum())
+        row = dict(sample=sample, strategy=policy['strategy'],
+                   min_confidence=policy.get('min_confidence'), n_reads=n,
+                   n_classified=n - abstained, n_abstained=abstained,
+                   coverage=(n - abstained) / n, abstention_rate=abstained / n)
+        for reason in ('no_votes', 'unresolved_tie', 'missing_confidence',
+                       'incompatible_calibration', 'low_confidence'):
+            row['n_' + reason] = int(group['reason'].eq(reason).sum())
+        summary.append(row)
+    result.attrs['consensus_summary'] = summary
+    return result
+
+
+def resolve_consensus(frame: pd.DataFrame, annotators: Sequence[str], settings=None) -> pd.DataFrame:
+    """One decision per read; only classified maximum-count candidates compete.
+
+    Output order never breaks a tie. Confidence is not an extra taxonomic vote
+    and evaluation truth is never used to select a prediction.
+    """
+    policy = normalize_consensus_config(settings)
+    is_special_taxon, _ = _taxon_helpers()
+    result = frame.loc[:, [c for c in ('seq', 'sample', 'library_id', 'read_id') if c in frame]].copy()
+    result['taxID_consensus'] = '0'
+    result['strategy'] = policy['strategy']
+    result['source'] = 'abstain'
+    result['reason'] = 'no_votes'
+    result['fallback'] = ''
+    result['selected_output'] = ''
+    result['confidence'] = np.nan
+    result['min_confidence'] = np.nan
+    cols = sorted(set(c for c in annotators if c in frame
+                             and not is_meta_column(c) and not is_feat_column(c)
+                             and not _is_combination(c)
+                             and 'confidence' not in str(c).lower()
+                             and not str(c).lower().endswith(('_conf', '_abstain_reason'))), key=str)
+    if not cols or frame.empty:
+        return _summarize_consensus(result, policy)
+
     k = len(cols)
     toks = np.empty((len(frame), k), dtype=object)
     for j, c in enumerate(cols):
@@ -135,13 +260,61 @@ def majority_vote(frame: pd.DataFrame, annotators: Sequence[str]) -> pd.Series:
     special = np.array([is_special_taxon(u) for u in uniq], dtype=bool)[codes]
     valid = ~special
     no_classified = ~valid.any(axis=1)
-    valid[no_classified] = True
     counts = np.zeros((len(frame), k), dtype=np.int32)
     for j in range(k):
         counts[:, j] = ((codes == codes[:, [j]]) & valid).sum(axis=1)
     counts[~valid] = -1
     best = codes[np.arange(len(frame)), counts.argmax(axis=1)]
-    return pd.Series(np.asarray(uniq, dtype=object)[best], index=frame.index)
+    tied = (counts == counts.max(axis=1)[:, None]) & valid
+    ambiguous = (tied & (codes != best[:, None])).any(axis=1)
+    unique = ~no_classified & ~ambiguous
+    result.loc[unique, 'taxID_consensus'] = np.asarray(uniq, dtype=object)[best[unique]]
+    result.loc[unique, ['source', 'reason']] = ['vote_count', 'unique_majority']
+    result.loc[ambiguous, 'reason'] = 'unresolved_tie'
+    if policy['strategy'] in ('mean', 'local'):
+        local, means, calibrations, context = _consensus_confidence(frame, cols, policy)
+        result.attrs['confidence_context'] = context
+        use_mean = np.ones(len(frame), dtype=bool)
+        if policy['strategy'] == 'local':
+            complete = (~tied | np.isfinite(local)).all(axis=1)
+            first = calibrations[tied.argmax(axis=1)]
+            calibrated = (first != '') & (~tied | (calibrations == first[:, None])).all(axis=1)
+            use_mean = ~complete | ~calibrated
+            result.loc[ambiguous & ~complete, 'fallback'] = 'missing_local_confidence'
+            result.loc[ambiguous & complete & ~calibrated, 'fallback'] = 'incompatible_local_calibration'
+        values = np.where(use_mean[:, None], means, local)
+        usable = tied & np.isfinite(values)
+        have = usable.any(axis=1)
+        first = calibrations[usable.argmax(axis=1)]
+        comparable = (~usable | (calibrations == first[:, None])).all(axis=1)
+        ranked = np.where(usable, values, -np.inf)
+        maximum = ranked.max(axis=1)
+        top = usable & (ranked == maximum[:, None])
+        output = top.argmax(axis=1)
+        selected = codes[np.arange(len(frame)), output]
+        same_taxon = (~top | (codes == selected[:, None])).all(axis=1)
+        resolved = ambiguous & have & comparable & same_taxon
+        result.loc[ambiguous, 'source'] = np.where(use_mean[ambiguous], 'mean_confidence', 'local_confidence')
+        result.loc[ambiguous & ~have, 'reason'] = 'missing_confidence'
+        result.loc[ambiguous & have & ~comparable, 'reason'] = 'incompatible_calibration'
+        if policy.get('min_confidence') is not None:
+            minimum = float(policy['min_confidence'])
+            result.loc[ambiguous, 'min_confidence'] = minimum
+            low = ambiguous & have & comparable & (maximum < minimum)
+            resolved &= ~low
+            result.loc[low, 'reason'] = 'low_confidence'
+        result.loc[resolved, 'taxID_consensus'] = np.asarray(uniq, dtype=object)[selected[resolved]]
+        result.loc[resolved, 'reason'] = result.loc[resolved, 'source']
+        result.loc[resolved, 'confidence'] = maximum[resolved]
+        # The taxon is already resolved. A stable representative only identifies
+        # the source when equal-confidence outputs support that same taxon.
+        result.loc[resolved, 'selected_output'] = np.asarray(cols, dtype=object)[output[resolved]]
+    return _summarize_consensus(result, policy)
+
+
+def majority_vote(frame: pd.DataFrame, annotators: Sequence[str], *, settings=None) -> pd.Series:
+    """Compatibility API for the shared deterministic consensus resolver."""
+    return resolve_consensus(frame, annotators, settings)['taxID_consensus']
 
 
 def _confusion(true: Iterable, pred: Iterable) -> pd.DataFrame:
@@ -215,28 +388,6 @@ def standard_classification_metrics(true: Iterable, pred: Iterable) -> Dict[str,
         "f1_macro": float(f1.mean()),
         "f1_weighted": float(np.dot(f1, support) / n),
     }
-
-
-def _r2_abundance(true: pd.Series, pred: pd.Series) -> float:
-    _, normalize_taxon_token = _taxon_helpers()
-    t = normalize_series(true)
-    p = normalize_series(pred)
-    true_n = t.value_counts()
-    pred_n = p.value_counts()
-    true_n = true_n[true_n > 0]
-    pred_n = pred_n[pred_n > 0]
-    taxa = sorted(set(true_n.index) | set(pred_n.index))
-    if not taxa:
-        return float("nan")
-    y = np.array([float(true_n.get(x, 0)) for x in taxa])
-    x = np.array([float(pred_n.get(x, 0)) for x in taxa])
-    ss_tot = float(((y - y.mean()) ** 2).sum())
-    ss_res = float(((x - y) ** 2).sum())
-    if ss_tot == 0:
-        # A flat truth has no variance. Matching it is a perfect fit; any
-        # other prediction cannot be compared with the usual ratio.
-        return 1.0 if ss_res == 0 else float("nan")
-    return float(1.0 - ss_res / ss_tot)
 
 
 def purity_by_taxon(true: Iterable, pred: Iterable) -> pd.DataFrame:
@@ -341,12 +492,44 @@ def f1_purity(true: Iterable, pred: Iterable) -> float:
 def adapt_quality_scores(table: pd.DataFrame) -> pd.DataFrame:
     """Read a saved read-quality table without turning its old ``f1`` into set-F1."""
     work = table.copy()
-    if "schema" in work.columns and work["schema"].astype(str).eq(READ_QUALITY_SCHEMA).all():
-        return work
+    warnings = []
+    if "r2" in work.columns and LEGACY_READ_R2 not in work.columns:
+        work = work.rename(columns={"r2": LEGACY_READ_R2})
+        warnings.append(LEGACY_READ_R2_WARNING)
     if "f1" in work.columns and LEGACY_CLOSED_SET_F1 not in work.columns:
         work = work.rename(columns={"f1": LEGACY_CLOSED_SET_F1})
         work["schema"] = "legacy-read-quality"
-        work["warning"] = LEGACY_READ_WARNING
+        warnings.append(LEGACY_READ_WARNING)
+    if warnings:
+        previous = work["warning"].fillna("").astype(str) if "warning" in work else pd.Series("", index=work.index)
+        work["warning"] = [
+            "; ".join(part for part in (old, *warnings) if part)
+            for old in previous
+        ]
+    return work
+
+
+def adapt_profile_scores(table: pd.DataFrame) -> pd.DataFrame:
+    """Tag unversioned profile scores without changing their stored metrics."""
+    work = table.copy()
+    if "schema" not in work.columns:
+        work["schema"] = ""
+    missing = work["schema"].fillna("").astype(str).str.strip().eq("")
+    work.loc[missing, "schema"] = "legacy-profile"
+    if missing.any():
+        work.loc[missing, "warning"] = "unversioned profile metrics were not recalculated"
+    return work
+
+
+def adapt_binning_scores(table: pd.DataFrame) -> pd.DataFrame:
+    """Tag unversioned binning scores without changing their stored metrics."""
+    work = table.copy()
+    if "schema" not in work.columns:
+        work["schema"] = ""
+    missing = work["schema"].fillna("").astype(str).str.strip().eq("")
+    work.loc[missing, "schema"] = "legacy-binning"
+    if missing.any():
+        work.loc[missing, "warning"] = "unversioned binning metrics were not recalculated"
     return work
 
 
@@ -365,7 +548,6 @@ def annotation_scores(true: Iterable, pred: Iterable, *, include_opal: bool = Fa
     }
     if include_classification:
         stats[LEGACY_CLOSED_SET_F1] = _f1_accuracy(true_s, pred_s)
-        stats["r2"] = _r2_abundance(true_s, pred_s)
         stats.update(standard_classification_metrics(true_s, pred_s))
     return stats
 
@@ -458,12 +640,14 @@ def score_annotators(
     metrics_sample: int = 0,
     seed: int = 0,
     _split_read_types: bool = True,
+    consensus=None,
 ) -> pd.DataFrame:
     """Score each annotator plus optional majority-vote SAMOVAR ensemble.
 
     When ``SAMOVAR`` is already a column (re-profiled tables), majority vote is
-    not added again. When ground truth is missing or all-unclassified, F1 / R²
-    and related metrics are left as NaN; ``n_reads`` / ``n_taxa`` are still filled.
+    not added again. When ground truth is missing or all-unclassified,
+    truth-dependent read metrics are left as NaN; ``n_reads`` / ``n_taxa`` are
+    still filled.
 
     Profile presence and abundance are not copied here. ``opal`` is accepted
     for existing callers and does not add a second profile table.
@@ -471,9 +655,15 @@ def score_annotators(
     names them. ``metrics_sample`` above 0 draws a seeded subset and records
     ``n_sampled``; 0 scores every row.
     """
+    consensus = normalize_consensus_config(consensus)
     names = [n for n in annotators if str(n).lower() != "read_type" and not is_feat_column(n)]
     names = select_scoring_annotators(work, names)
     tools = tool_annotators(names)
+    if (include_consensus and work is not None and len(tools) >= 2
+            and not any(_is_combination(n) for n in names)):
+        work = work.copy()
+        work[ENSEMBLE_NAME] = majority_vote(work, tools, settings=consensus)
+        names.append(ENSEMBLE_NAME)
     frame = work
     n_sampled = 0
     if (
@@ -517,8 +707,6 @@ def score_annotators(
             stats = {"n_reads": n_reads, "n_taxa": n_taxa}
         if wanted is None or LEGACY_CLOSED_SET_F1 in wanted:
             stats[LEGACY_CLOSED_SET_F1] = _f1_accuracy(true, aligned)
-        if wanted is None or "r2" in wanted:
-            stats["r2"] = _r2_abundance(true, aligned)
         if wanted is None or wanted & {"accuracy", "precision_macro", "recall_macro", "f1_micro", "f1_macro", "f1_weighted"}:
             stats.update(standard_classification_metrics(true, aligned))
         if wanted is not None and wanted & set(_RATE_COLUMNS):
@@ -532,9 +720,6 @@ def score_annotators(
         stats["n_sampled"] = float(len(scored) if scored is not None else n_sampled)
         rows.append({"annotator": label, **stats})
 
-    have_ensemble_col = any(
-        _is_combination(n) and n in frame.columns for n in names
-    ) if frame is not None else False
     seen_labels = set()
     for name in names:
         if frame is None or name not in frame.columns:
@@ -544,16 +729,6 @@ def score_annotators(
             continue
         seen_labels.add(label.lower())
         _add(name, frame[name])
-
-    have = {str(r["annotator"]).lower() for r in rows}
-    if (
-        include_consensus
-        and len(tools) >= 2
-        and ENSEMBLE_NAME.lower() not in have
-        and not have_ensemble_col
-        and frame is not None
-    ):
-        _add(ENSEMBLE_NAME, majority_vote(frame, tools))
 
     table = pd.DataFrame(rows)
     if table.empty:
@@ -590,6 +765,7 @@ def score_annotators(
                     metrics_sample=0,
                     seed=seed,
                     _split_read_types=False,
+                    consensus=consensus,
                 )
                 if sub_tab.empty:
                     continue
@@ -901,16 +1077,9 @@ def format_f1_caption(f1: float, std: Dict[str, float], rank: Optional[str] = No
     )
 
 
-def format_r2_caption(r2: float, rank: Optional[str] = None) -> str:
-    """Two-line caption for abundance R² scatter plots (current formula)."""
-    tag = f" ({rank})" if rank else ""
-    return (
-        f"R² (current){tag} = 1 − Σ(n̂_t − n_t)² / Σ(n_t − n̄)² = {r2:.3f}\n"
-        f"n_t = true read count of taxid t; n̂_t = predicted count (labels not in truth → other)"
-    )
-
-
-def save_scores_altair(table: pd.DataFrame, path, display=None, title="Annotation quality") -> None:
+def save_scores_altair(
+    table: pd.DataFrame, path, display: Optional[Dict[str, str]] = None, title: str = "Annotation quality"
+) -> None:
     import altair as alt
     from samovar.viz_annotation import _save_altair
 
@@ -1124,6 +1293,40 @@ def write_rank_scores(path, rows) -> None:
         writer = csv.DictWriter(handle, fieldnames=_RANK_FIELDS, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
+
+
+def report_rank_fragments(frame, output_dir, *, rank="genus", paired_samples=()):
+    """Publish the existing rank scorer once for the annotation stage."""
+    import hashlib
+    import json
+    from pathlib import Path
+    from samovar.annotation_columns import tax_annotator_columns
+    from samovar.kreport import KReportTaxonomy
+    from samovar.taxdump import nodes_dmp
+
+    nodes = nodes_dmp()
+    if nodes is None:
+        raise FileNotFoundError("Binning scores require configured NCBI nodes.dmp")
+    tree = KReportTaxonomy.from_taxdump(nodes)
+    version = hashlib.sha256(nodes.read_bytes()).hexdigest()[:12]
+    rows = []
+    for column in tax_annotator_columns(frame.columns):
+        results = score_rank_fragments(frame, tree, rank=rank, pred_col=column,
+                                       tool=column, truth_source="annotation:true",
+                                       taxonomy_version=version)
+        for row in results:
+            # Combining drops /1 and /2, so the remaining row is the pair's call.
+            if row["sample"] in paired_samples and row["unit"] == "read":
+                row["unit"] = "fragment"
+        rows.extend(results)
+    if not rows:
+        return
+    output = Path(output_dir)
+    write_rank_scores(output / "binning_scores.csv", rows)
+    payload = {"id": "binning_scores", "section_name": "Taxonomic binning",
+               "description": "Rank-aware read/fragment scores; unknown truth is unscorable.",
+               "plot_type": "table", "data": {str(i): row for i, row in enumerate(rows)}}
+    (output / "binning_scores_mqc.json").write_text(json.dumps(payload, indent=2) + "\n")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

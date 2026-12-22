@@ -578,3 +578,22 @@ def test_shell_install_env_preserves_config_selection(tmp_path, explicit):
     script = shell_source_install_env_snippet() + '\nprintf "%s\\n%s\\n" "$SAMOVAR_CONFIG" "$SELECTED_TEST_ENV"\n'
     output = subprocess.check_output(["bash", "-eu", "-c", script], env=env, text=True)
     assert output.splitlines() == ([str(override), "override"] if explicit else [str(default), "default"])
+
+
+def test_shell_install_env_preserves_explicit_taxdump_override(tmp_path):
+    import subprocess
+    from samovar.paths import shell_source_install_env_snippet
+
+    root = tmp_path / "repo"
+    config = tmp_path / "cfg" / "config.json"
+    (root / "build").mkdir(parents=True)
+    config.parent.mkdir()
+    config.write_text("{}")
+    (root / "build" / "config_path").write_text(str(config))
+    (config.parent / "env").write_text("export SAMOVAR_TAXDUMP=/stale/taxdump" + chr(10))
+    env = os.environ.copy()
+    env["SAMOVAR_ROOT"] = str(root)
+    env["SAMOVAR_TAXDUMP"] = "/fixture/taxdump"
+    script = shell_source_install_env_snippet() + "\nprintf \"%s\\n\" \"$SAMOVAR_TAXDUMP\"\n"
+    actual = subprocess.check_output(["bash", "-eu", "-c", script], env=env, text=True).strip()
+    assert actual == "/fixture/taxdump"

@@ -496,6 +496,9 @@ def run_metaflye(
     if len(selected_modes) > 1:
         raise ValueError("Flye requires exactly one read mode")
     read_mode = next(iter(selected_modes), "--nano-raw")
+    from samovar.tool_contracts import validate_native_hybrid
+
+    validate_native_hybrid("flye", ["pacbio" if read_mode.startswith("--pacbio") else "ont"])
     extra_args = [arg for arg in extra_args if arg not in read_modes]
     cmd = [which_tool("flye", exe), "--meta", "-o", str(work), "-t", str(int(threads))]
     cmd.extend(_mem_argv("flye", threads, extra_args))
@@ -534,6 +537,9 @@ def run_spades(r1, r2, ont, dest, threads=1, extra=None):
     """Assemble short reads with an optional ONT library through native SPAdes."""
     if not r1:
         raise ValueError("SPAdes hybrid assembly requires short reads")
+    from samovar.tool_contracts import validate_native_hybrid
+
+    validate_native_hybrid("spades", ["illumina"] + (["ont"] if ont else []))
     threads = _job_threads("spades", threads)
     out = as_path(dest)
     work = out.parent / (out.stem + ".spades")
@@ -587,7 +593,7 @@ def run_assembler(
         _main(["-i", str(r1), "-I", str(r2 or ""), "-o", str(dest_path), "-t", str(int(threads))])
         return dest_path
     if key in {"megahit", "assembler", "", "metaflye", "flye", "meta-flye", "spades"}:
-        with assembly_read_libraries(r1, r2) as (short, mate, ont, typed):
+        with assembly_read_libraries(r1, r2, pool=True) as (short, mate, ont, typed):
             if key == "spades":
                 return run_spades(short, mate, ont, dest, threads=threads, extra=extra)
             if key in {"metaflye", "flye", "meta-flye"}:
@@ -1002,6 +1008,39 @@ def run_binner(
     return mag_dir
 
 
+def _checkm2_dmnd(db: str) -> str:
+    """Diamond file for CheckM2. The assembly ``-d`` path is GTDB, not this DB."""
+
+    def from_path(raw: str) -> str:
+        if not raw:
+            return ""
+        path = Path(raw).expanduser()
+        if path.is_file() and path.suffix == ".dmnd":
+            return str(path)
+        if path.is_dir():
+            hits = sorted(path.rglob("*.dmnd"))
+            if hits:
+                return str(hits[0])
+        return ""
+
+    found = from_path(db) or from_path(os.environ.get("CHECKM2DB", ""))
+    if found:
+        return found
+    try:
+        from samovar.paths import load_config
+
+        group = (load_config().get("databases") or {}).get("checkm2") or {}
+    except Exception:
+        return ""
+    if isinstance(group, dict):
+        for item in group.values():
+            if isinstance(item, dict):
+                found = from_path(str(item.get("path") or ""))
+                if found:
+                    return found
+    return ""
+
+
 def run_checkm2(
     mag_dir: str,
     dest: str,
@@ -1011,6 +1050,11 @@ def run_checkm2(
 ) -> Path:
     threads = _job_threads("checkm2", threads)
     out = as_path(dest)
+    fastas = _iter_mag_fastas(as_path(mag_dir))
+    if not fastas:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("mag_id\tcompleteness\tcontamination\tscore\n", encoding="utf-8")
+        return out
     work = out.parent / (out.stem + ".checkm2")
     work.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -1024,10 +1068,27 @@ def run_checkm2(
         str(int(threads)),
         "--force",
     ]
-    if db:
-        cmd.extend(["--database_path", str(db)])
-    cmd.extend(str(x) for x in (extra or []))
-    _run(cmd)
+    extras = [str(x) for x in (extra or [])]
+    if "-x" not in extras and "--extension" not in extras:
+        extras = ["-x", fastas[0].suffix] + extras
+    diamond = _checkm2_dmnd(db)
+    if diamond and "--database_path" not in extras:
+        extras.extend(["--database_path", diamond])
+    cmd.extend(extras)
+    try:
+        _run(cmd)
+    except subprocess.CalledProcessError:
+        log = work / "checkm2.log"
+        text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+        if "No DIAMOND annotation was generated" not in text:
+            raise
+        # A short smoke assembly can call genes and still have no KO hit.
+        # CheckM2 treats that as fatal; the catalog only needs a score row.
+        rows = ["mag_id\tcompleteness\tcontamination\tscore"]
+        rows.extend(f"{fasta.stem}\t0\t0\t0" for fasta in fastas)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        return out
     report = work / "quality_report.tsv"
     out.parent.mkdir(parents=True, exist_ok=True)
     rows = ["mag_id\tcompleteness\tcontamination\tscore"]
@@ -1736,17 +1797,47 @@ def run_read_assigner(
     """
     tax = load_mag_taxonomy(as_path(taxonomy))
     mapping = contig_to_mag_map(as_path(mag_dir)) if mag_dir else {}
+    from .seqio import strip_mate_suffix
+
     dest_path = as_path(dest)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    rows = [f"seq\ttaxID\t{feature}"]
+    assignments = {}
     for seq, rname in _iter_sam_alignments(as_path(bam)):
         if rname in {"*", ""}:
             continue
         mag = mapping.get(rname, rname.split("~", 1)[0])
         taxid = tax.get(mag, tax.get(rname, "0"))
-        rows.append(f"{seq}\t{taxid}\t{mag}")
+        seq = strip_mate_suffix(seq)
+        if seq in assignments:
+            previous_taxid, previous_mag = assignments[seq]
+            # Mates form one fragment; conflicting MAGs remain unresolved.
+            taxid = taxid if previous_taxid == taxid else "0"
+            mag = mag if previous_mag == mag else ""
+        assignments[seq] = (taxid, mag)
+    rows = [f"seq\ttaxID\t{feature}"]
+    rows.extend(f"{seq}\t{taxid}\t{mag}" for seq, (taxid, mag) in sorted(assignments.items()))
     dest_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
     return dest_path
+
+
+def _assign_libraries(r1, r2, work, out, mapping_manifest, assign):
+    if not mapping_manifest:
+        return assign(r1, r2, work, out)
+    from samovar.config import load_reads_manifest
+    from samovar.seqio import _library_scope
+
+    libraries = {}
+    for row in load_reads_manifest(mapping_manifest):
+        libraries.setdefault((row["sample_id"], row["library_id"]), {})[row["mate"] or "R1"] = row["path"]
+    with out.open("w", encoding="utf-8") as combined:
+        combined.write("seq\ttaxID\tMAG_ID\n")
+        for (sample, library), mates in sorted(libraries.items()):
+            folder = work / "mapping" / _library_scope(sample, library)
+            target = assign(mates["R1"], mates.get("R2", ""), folder, folder / "reads.tsv")
+            with target.open(encoding="utf-8") as handle:
+                next(handle)
+                shutil.copyfileobj(handle, combined)
+    return out
 
 
 def run_assembly_annotator(
@@ -1767,6 +1858,7 @@ def run_assembly_annotator(
     work_dir: str = "",
     mag_mode: str = "",
     keep_candidate_vector: bool = False,
+    mapping_manifest: str = "",
 ) -> Path:
     """Full nested pipeline; writes headered seq/taxID/MAG_ID TSV at dest."""
     out = as_path(dest)
@@ -1805,10 +1897,13 @@ def run_assembly_annotator(
         from samovar.MAG.mapping import write_mapping_table
 
         validate_mapping_catalog(catalog_early)
-        return write_mapping_table(r1, r2, str(_catalog_fasta_dir(catalog_early)),
-                                   str(catalog_early.parent / "taxonomy.tsv"), str(out),
-                                   threads=threads, markers=str(catalog_early.parent / "markers.tsv"),
-                                   keep_vector=bool(keep_candidate_vector or slots.get("keep_candidate_vector")))
+        def assign(one, two, folder, target):
+            folder.mkdir(parents=True, exist_ok=True)
+            return write_mapping_table(one, two, str(_catalog_fasta_dir(catalog_early)),
+                                       str(catalog_early.parent / "taxonomy.tsv"), str(target),
+                                       threads=threads, markers=str(catalog_early.parent / "markers.tsv"),
+                                       keep_vector=bool(keep_candidate_vector or slots.get("keep_candidate_vector")))
+        return _assign_libraries(r1, r2, work, out, mapping_manifest, assign)
     selected = work / "bins_selected"
     run_assembler(r1, r2, str(contigs), threads=threads, name=assembler)
     if not _fasta_has_records(contigs):
@@ -1887,15 +1982,16 @@ def run_assembly_annotator(
         for fasta in _iter_mag_fastas(selected):
             rows.append(f"{fasta.stem}\t0\t")
         tax_table.write_text("\n".join(rows) + "\n", encoding="utf-8")
-    bam = work / "reads_to_mag.bam"
-    run_aligner(r1, r2, str(selected), str(bam), threads=threads, name=aligner)
-    mag_abund = work / "mag_abundance.tsv"
-    run_mag_quantifier(str(bam), str(selected), str(mag_abund), name=mag_quantifier)
-    taxon_abund = work / "taxon_abundance.tsv"
-    run_taxon_quantifier(str(mag_abund), str(tax_table), str(taxon_abund))
-    return run_read_assigner(
-        str(bam), str(tax_table), str(out), mag_dir=str(selected), feature=feature
-    )
+    def assign(one, two, folder, target):
+        folder.mkdir(parents=True, exist_ok=True)
+        bam = folder / "reads_to_mag.bam"
+        run_aligner(one, two, str(selected), str(bam), threads=threads, name=aligner)
+        mag_abund = folder / "mag_abundance.tsv"
+        run_mag_quantifier(str(bam), str(selected), str(mag_abund), name=mag_quantifier)
+        run_taxon_quantifier(str(mag_abund), str(tax_table), str(folder / "taxon_abundance.tsv"))
+        return run_read_assigner(str(bam), str(tax_table), str(target), mag_dir=str(selected), feature=feature)
+
+    return _assign_libraries(r1, r2, work, out, mapping_manifest, assign)
 
 
 def _stage_parser() -> argparse.ArgumentParser:
@@ -1923,6 +2019,7 @@ def _stage_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mag-mode", dest="mag_mode", default="")
     parser.add_argument("--keep-candidate-vector", dest="keep_candidate_vector", action="store_true")
     parser.add_argument("--work-dir", dest="work_dir", default="")
+    parser.add_argument("--mapping-manifest", default="")
     return parser
 
 
@@ -1975,6 +2072,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             work_dir=args.work_dir,
             mag_mode=args.mag_mode,
             keep_candidate_vector=args.keep_candidate_vector,
+            mapping_manifest=args.mapping_manifest,
         )
     return 0
 

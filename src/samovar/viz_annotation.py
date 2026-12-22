@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from samovar.viz_style import add_viz_style_argument, normalize_styles, render_plot, resolve_styles
-from samovar.annotation_io import annotator_columns, read_annotation_dir
+from samovar.annotation_io import annotator_columns, read_annotation_dir, write_annotation_csv
 from samovar.annotation_columns import is_feat_column, is_tax_column
 from samovar.parse_annotators import (
     ensure_taxid_name_map,
@@ -273,24 +273,6 @@ def _f1_from_counts(counts: pd.DataFrame) -> float:
     if precision + recall == 0:
         return 0.0
     return float(2 * precision * recall / (precision + recall))
-
-
-def _r2_table(true: pd.Series, pred: pd.Series) -> Tuple[pd.DataFrame, float]:
-    counts = _confusion_counts(true, pred)
-    true_tot = counts.groupby("true", as_index=False)["Freq"].sum().rename(columns={"Freq": "true_n"})
-    pred_tot = counts.groupby("pred", as_index=False)["Freq"].sum().rename(columns={"Freq": "pred_n"})
-    pred_tot = pred_tot.rename(columns={"pred": "true"})
-    table = true_tot.merge(pred_tot, on="true", how="outer").fillna(0)
-    if table.empty:
-        return table, 0.0
-    ss_tot = ((table["true_n"] - table["true_n"].mean()) ** 2).sum()
-    ss_res = ((table["pred_n"] - table["true_n"]) ** 2).sum()
-    if ss_tot == 0:
-        # A flat truth has no variance. Matching it is a perfect fit.
-        r2 = 1.0 if ss_res == 0 else float("nan")
-    else:
-        r2 = float(1 - ss_res / ss_tot)
-    return table, r2
 
 
 def _clip_taxon_label(text: str, max_len: int = 25) -> str:
@@ -631,7 +613,7 @@ def _pivot_matrix(counts: pd.DataFrame, x_col: str, y_col: str, x_levels: List[s
 
 def viz_annotation(
     data: pd.DataFrame,
-    type: Sequence[str] = ("f1", "R2", "cv", "conf", "scores"),
+    type: Sequence[str] = ("f1", "cv", "conf", "scores"),
     show_top: int = 10,
     output_dir: Optional[str] = None,
     plot: bool = False,
@@ -645,9 +627,10 @@ def viz_annotation(
     metrics: Optional[Sequence[str]] = None,
     seed: int = 42,
     threads: Optional[int] = None,
+    consensus=None,
     styles: Optional[Sequence[str]] = None,
 ) -> dict:
-    """Mirror ``viz_annotation()`` in R: F1 / R2 / CV / confidence / scores plots."""
+    """Mirror ``viz_annotation()`` in R: F1 / CV / confidence / scores plots."""
     results: dict = {}
     if data is None or data.empty:
         return results
@@ -663,6 +646,31 @@ def viz_annotation(
         cache_name = "taxid_genera_map.tsv" if rank_key in {"genus", "genera", "g"} else f"taxid_{rank_key}_map.tsv"
         cache_file = str(out_dir / cache_name)
     work = data.copy()
+    from samovar.scores import (
+        ENSEMBLE_NAME, canonical_annotator_name, normalize_consensus_config,
+        resolve_consensus, tool_annotators,
+    )
+    consensus = normalize_consensus_config(consensus)
+    selected = annotator_columns(work)
+    tools = tool_annotators(selected)
+    if len(tools) >= 2 and not any(canonical_annotator_name(c) == ENSEMBLE_NAME for c in selected):
+        decisions = resolve_consensus(work, tools, consensus)
+        # Remap the chosen prediction together with all other outputs; scoring
+        # and purity plots below consume it rather than resolving a second tie.
+        work['taxID_SAMOVAR'] = decisions['taxID_consensus']
+        results['consensus'] = decisions
+        if out_dir:
+            decisions.to_csv(out_dir / 'consensus_assignments.csv', index=False)
+            pd.DataFrame(decisions.attrs['consensus_summary']).to_csv(
+                out_dir / 'consensus_summary.csv', index=False)
+            context_path = out_dir / 'consensus_confidence.csv'
+            if decisions.attrs.get('confidence_context'):
+                pd.DataFrame(decisions.attrs['confidence_context']).to_csv(context_path, index=False)
+            else:
+                context_path.unlink(missing_ok=True)
+    elif out_dir:
+        for filename in ('consensus_assignments.csv', 'consensus_confidence.csv', 'consensus_summary.csv'):
+            (out_dir / filename).unlink(missing_ok=True)
     if not skip_rank:
         work = remap_taxid_dataframe(work, rank=rank, cache_path=cache_file)
     rank_used = None if skip_rank else str(rank)
@@ -716,7 +724,6 @@ def viz_annotation(
         ENSEMBLE_NAME,
         has_usable_truth,
         is_platform_read_type,
-        majority_vote,
         rows_with_usable_truth,
         tool_annotators,
     )
@@ -740,7 +747,8 @@ def viz_annotation(
         )
 
         scores_table = score_annotators(
-            work, annotators, opal=opal, metrics_sample=metrics_sample, metrics=metrics, seed=seed
+            work, annotators, opal=opal, metrics_sample=metrics_sample, metrics=metrics,
+            seed=seed, consensus=consensus,
         )
         results["scores"] = scores_table
         if out_dir and not scores_table.empty:
@@ -752,14 +760,17 @@ def viz_annotation(
             render_scores(scores_table, out_dir / "scores", styles, title=title)
             if truth_frame is not None and metrics is not None and set(metrics) & {"accuracy_purity", "f1_purity"}:
                 taxon_frames = []
-                tools = tool_annotators(annotators)
+                ensemble_col = next((c for c in annotators
+                                     if canonical_annotator_name(c) == ENSEMBLE_NAME), None)
                 seen = set()
                 for name in scores_table["annotator"].astype(str):
                     if name in seen:
                         continue
                     seen.add(name)
                     if name == ENSEMBLE_NAME and name not in work.columns:
-                        pred = majority_vote(work, tools).reindex(truth_frame.index)
+                        if ensemble_col is None:
+                            continue
+                        pred = work[ensemble_col].reindex(truth_frame.index)
                     elif name not in work.columns:
                         continue
                     else:
@@ -872,57 +883,6 @@ def viz_annotation(
                         ylab=taxid_ylab,
                     )
 
-    if truth_frame is not None and types & {"r2"}:
-        from samovar.scores import format_r2_caption
-
-        gglist = {}
-        r2_work = truth_frame
-        for name in annotators:
-            pred = normalize_series(r2_work[name])
-            true = normalize_series(r2_work["true"])
-            table, r2 = _r2_table(true, pred)
-            if np.isnan(r2):
-                continue
-            gglist[name] = {"r2": r2, "table": table}
-            if out_dir:
-                render_plot(
-                    out_dir / f"R2_{name}", styles,
-                    html=lambda path: _save_altair(_altair_scatter(table, name), path),
-                    png=lambda path: _save_scatter_png(table, path, name, format_r2_caption(r2, rank_used)),
-                )
-                from samovar.stage_report import write_scatter_mqc
-
-                write_scatter_mqc(
-                    table,
-                    out_dir / f"R2_{name}_mqc.json",
-                    section_name=f"Abundance R² — {name}",
-                    description="",
-                    xlab="Predicted taxon",
-                    ylab="True taxon",
-                )
-        results["R2"] = gglist
-        if out_dir and len(platform_types) >= 2 and "read_type" in r2_work.columns:
-            from samovar.stage_report import write_scatter_mqc
-
-            for rt in platform_types:
-                sub = r2_work[r2_work["read_type"].astype(str).str.strip().str.lower() == rt]
-                if sub.empty:
-                    continue
-                for name in annotators:
-                    pred = normalize_series(sub[name])
-                    true = normalize_series(sub["true"])
-                    table, r2 = _r2_table(true, pred)
-                    if np.isnan(r2):
-                        continue
-                    write_scatter_mqc(
-                        table,
-                        out_dir / f"R2_{name}.{rt}_mqc.json",
-                        section_name=f"Abundance R² — {name}",
-                        description="",
-                        xlab="Predicted taxon",
-                        ylab="True taxon",
-                    )
-
     if types & {"cv", "cross-validation", "correlation", "spearman", "corr"}:
         from samovar.annotation_correlation import plot_spearman_annotation_correlation
 
@@ -989,6 +949,7 @@ def compare_annotations(
     metrics: Optional[Sequence[str]] = None,
     seed: int = 42,
     threads: Optional[int] = None,
+    consensus=None,
     styles: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """CLI analog of ``workflow/compare_annotations.R``."""
@@ -1009,8 +970,7 @@ def compare_annotations(
             file=sys.stderr,
         )
         if csv_file:
-            Path(csv_file).parent.mkdir(parents=True, exist_ok=True)
-            data.to_csv(csv_file, index=False)
+            write_annotation_csv(data, csv_file)
         return data
     tax_cols = [c for c in data.columns if is_tax_column(c)]
     if not tax_cols:
@@ -1019,8 +979,7 @@ def compare_annotations(
             file=sys.stderr,
         )
         if csv_file:
-            Path(csv_file).parent.mkdir(parents=True, exist_ok=True)
-            data.to_csv(csv_file, index=False)
+            write_annotation_csv(data, csv_file)
         return data
     type_list = list(types)
     if not annotation_stage_allows_correlation(annotation_dir, output_dir):
@@ -1040,10 +999,10 @@ def compare_annotations(
         metrics=metrics,
         seed=seed,
         threads=threads,
+        consensus=consensus,
     )
     if csv_file:
-        Path(csv_file).parent.mkdir(parents=True, exist_ok=True)
-        data.to_csv(csv_file, index=False)
+        write_annotation_csv(data, csv_file)
     return data
 
 
@@ -1071,12 +1030,12 @@ def _viz_from_args(args):
 def _run_annotator_compare(args, config, viz) -> None:
     if args.output_dir:
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)
-    compare_annotations(
+    data = compare_annotations(
         annotation_dir=args.annotation_dir,
         output_dir=args.output_dir,
         csv_file=args.csv_file,
         show_top=args.show_top,
-        types=("f1", "R2", "cv", "scores") if viz["full"] else ("scores",),
+        types=("f1", "cv", "scores") if viz["full"] else ("scores",),
         rank=args.rank,
         split=args.split,
         spearman_full=True if args.spearman_full else None,
@@ -1086,7 +1045,18 @@ def _run_annotator_compare(args, config, viz) -> None:
         metrics=viz["metrics"],
         seed=args.seed if args.seed is not None else int(config.get("seed", 42)),
         threads=args.threads if args.threads is not None else int(config.get("cores", 1)),
+        consensus=config.get('consensus'),
     )
+    if args.output_dir and data is not None and not data.empty and "true" in data.columns:
+        from samovar.scores import report_rank_fragments
+        from samovar.profile_pipeline import _read_folder
+        from samovar.seqio import find_fastq_mate, list_fastq_samples
+
+        root = Path(args.annotation_dir).parent
+        phase = Path(args.annotation_dir).name.removesuffix("_annotations")
+        reads = _read_folder(root, "regenerated" if phase == "regenerated" else "initial")
+        paired = {sample for sample in list_fastq_samples(reads) if find_fastq_mate(reads, sample, "R2")}
+        report_rank_fragments(data, args.output_dir, rank=args.rank or "genus", paired_samples=paired)
 
 
 def _add_annotator_score_flags(parser) -> None:
@@ -1098,7 +1068,7 @@ def _add_annotator_score_flags(parser) -> None:
     parser.add_argument("--show-top", "--show_top", dest="show_top", type=int, default=0)
     parser.add_argument("--rank", default="genus")
     parser.add_argument("--split", action="store_true")
-    parser.add_argument("--config", help="Stage YAML containing a viz mapping")
+    parser.add_argument("--config", help="Stage YAML containing viz and consensus settings")
     parser.add_argument("--threads", "--cores", type=int, default=None,
                         help="Native Spearman threads; scalar metrics use vectorized counts")
     parser.add_argument("--seed", type=int, default=None)
@@ -1107,7 +1077,7 @@ def _add_annotator_score_flags(parser) -> None:
                         help="Comma-separated score column names; all or none")
     parser.add_argument(
         "--full", action=argparse.BooleanOptionalAction, default=None,
-        help="Also write F1, R2, and CV plots. Default is the scores table and bar plot.",
+        help="Also write F1 and correlation plots. Default is the scores table and bar plot.",
     )
     parser.add_argument(
         "--opal", action=argparse.BooleanOptionalAction, default=None,
@@ -1177,7 +1147,11 @@ def score_main(argv=None) -> int:
     sub = parser.add_subparsers(dest="group", required=True)
     sub.add_parser("annotators", help="Per-read annotator scores", add_help=False)
     sub.add_parser("profiles", help="Profile scores, including annotations converted to profiles", add_help=False)
+    sub.add_parser("correction", help="Compare raw and logistic-corrected profiles", add_help=False)
     args, rest = parser.parse_known_args(argv)
+    if args.group == "correction":
+        from samovar.abundance_correctors import score_correction_main
+        return score_correction_main(rest)
     if args.group == "annotators":
         return score_annotators_main(rest)
     return score_profiles_main(rest)

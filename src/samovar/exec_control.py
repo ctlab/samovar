@@ -20,6 +20,8 @@ Header-only truth is included. ``--cleanup-tmp`` removes scratch dirs such as ``
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import shutil
 import sys
@@ -170,8 +172,13 @@ def _sample_folder(root: Path) -> Path:
 
 
 def _profile_samples(root: Path) -> List[str]:
+    from samovar.config import load_reads_manifest
     from samovar.seqio import list_fastq_samples
 
+    config = _init_config(root)
+    manifest = Path(config.get('reads_manifest') or '')
+    if config.get('manifest_annotations') and manifest.is_file():
+        return sorted({row['sample_id'] for row in load_reads_manifest(str(manifest))})
     folder = _sample_folder(root)
     if not folder.is_dir():
         return []
@@ -179,11 +186,11 @@ def _profile_samples(root: Path) -> List[str]:
 
 
 def _samples_with_reads(root: Path) -> List[str]:
-    from samovar.seqio import fastq_has_reads, find_fastq_mate
+    from samovar.seqio import fastq_has_reads, find_fastq_mate, list_fastq_samples
 
     folder = _sample_folder(root)
     found = []
-    for sample in _profile_samples(root):
+    for sample in list_fastq_samples(folder):
         path = find_fastq_mate(folder, sample)
         if path is not None and fastq_has_reads(path):
             found.append(sample)
@@ -214,6 +221,7 @@ def _reports_dir(root: Path) -> Path:
 def _expected_read_outputs(root: Path) -> List[Path]:
     """Per-read targets for samples that contain reads."""
     from samovar.annotators_wrapper import get_annotator_instance
+    from samovar.seqio import annotation_pool_rows, _manifest_role
 
     init = _init_config(root)
     reports = _reports_dir(root)
@@ -221,6 +229,23 @@ def _expected_read_outputs(root: Path) -> List[Path]:
     expected = []
     for run in _read_runs(root):
         ann = get_annotator_instance(str(run.get("type") or ""), run, init)
+        groups = annotation_pool_rows(init, run)
+        if groups:
+            marker = reports / f"{run['run_name']}.routed.ingested"
+            expected.append(marker)
+            provenance = Path(init.get("annotation_dir") or root / "initial_annotations") / ".membership" / marker.stem
+            count = sum(2 if any(row["mate"] == "R2" for row in group) else 1 for group in groups)
+            if type(ann).__name__ == "AssemblyAnnotator":
+                count = sum(len({(_manifest_role(row), row['layout'], row['mate'] or 'R1') for row in group}) for group in groups)
+            expected.extend(provenance / f"{index}.tsv" for index in range(count))
+            if not incremental:
+                kind = next(Path(path).name.split('.')[-2] for path in ann.get_expected_outputs("pool", str(reports)) if path.endswith('.out'))
+                samples = {row['sample_id'] for group in groups for row in group}
+                expected.extend(reports / f"{sample}_routed_{run['run_name']}.{kind}.out" for sample in sorted(samples))
+            for index in range(len(groups)):
+                expected.extend(Path(path) for path in ann.get_expected_outputs("pool", str(reports / "pools" / run['run_name'] / str(index)))
+                                if not path.endswith(".out"))
+            continue
         for sample in _samples_with_reads(root):
             for raw in ann.get_expected_outputs(sample, str(reports)):
                 path = Path(raw)
@@ -242,8 +267,8 @@ def _drop_read_ingested(root: Path) -> None:
 def _missing_binner_outputs(root: Path) -> List[str]:
     """Expected per-read reports for samples that actually contain reads.
 
-    Incremental finalize deletes the per-sample CSVs. A later combine then has
-    nothing to read unless every sentinel is cleared and annotation reruns.
+    Incremental finalize deletes the per-sample CSVs. Rebuild only when no
+    combined table or partial per-sample data remains.
     """
     expected = _expected_read_outputs(root)
     missing_paths = [path for path in expected if not path.is_file()]
@@ -251,9 +276,23 @@ def _missing_binner_outputs(root: Path) -> List[str]:
         reports = _reports_dir(root)
         survivors = reports.is_dir() and any(reports.glob("*.ingested"))
         table = root / "initial_annotations" / "combined_annotation_table.csv"
-        if survivors and (missing_paths or not table.is_file()):
-            _drop_read_ingested(root)
-            missing_paths = [path for path in expected if not path.is_file()]
+        if survivors and not table.is_file():
+            annotations = root / 'initial_annotations'
+            parts = list(annotations.glob('*.annotation.csv')) if annotations.is_dir() else []
+            if not parts:
+                _drop_read_ingested(root)
+                missing_paths = [path for path in expected if not path.is_file()]
+            else:
+                sentinels = list(reports.glob('*.ingested'))
+                routed = any(path.name.endswith('.routed.ingested') for path in sentinels)
+                missing_parts = [sample for sample in _profile_samples(root)
+                                 if (routed or any(path.name.startswith(sample + '_') and path.read_text().strip() != 'empty'
+                                                   for path in sentinels))
+                                 if not (annotations / f'{sample}.annotation.csv').is_file()
+                                 or not (annotations / f'{sample}.annotation.csv.tools').is_file()]
+                if missing_parts:
+                    raise ValueError('Incomplete incremental annotation tables for samples: '
+                                     + ', '.join(missing_parts) + '; restore the missing tables or start a fresh run')
     missing = []
     for path in missing_paths:
         try:
@@ -332,15 +371,60 @@ def should_skip(output_dir: PathLike, name: str, redo: Optional[bool] = None) ->
         return False
     if not (checkpoint_dir(output_dir) / f"{name}.done").is_file():
         return False
+    if name == 'reprofile':
+        signature = checkpoint_dir(output_dir) / 'reprofile.signature.json'
+        if signature.is_file():
+            saved = json.loads(signature.read_text())
+            version = saved.get('version')
+            if version not in (1, 2):
+                raise ValueError('Unsupported model checkpoint schema; rerun reprofile with --redo')
+            # Legacy hashes cannot reveal the old report settings. Keep v1
+            # strict until a real fit writes the new dependency signature.
+            if saved != _model_signature(as_path(output_dir), version=version):
+                clear_checkpoints(output_dir, 'reprofile')
+                clear_checkpoints(output_dir, 'viz_reprofiled')
+                return False
     return not (
         missing_profile_checkpoint_outputs(output_dir, name)
         or missing_read_checkpoint_outputs(output_dir, name)
     )
 
 
+def _model_signature(root: Path, *, version: int = 2) -> dict:
+    """Fast model/config lineage check; never hash large CAT or model files."""
+    configs = {}
+    for filename in ('config_reprofiling.yaml', 'config_scoring.yaml'):
+        path = root / '.log' / 'configs' / filename
+        if path.is_file():
+            body = path.read_bytes()
+            if version == 2 and filename == 'config_scoring.yaml':
+                import yaml
+                settings = yaml.safe_load(body) or {}
+                # These policies only read annotations to produce reports.
+                # Truth, profile correction and all other dependencies stay.
+                for key in ('consensus', 'viz'):
+                    settings.pop(key, None)
+                body = yaml.safe_dump(settings, sort_keys=True).encode()
+            configs[filename] = hashlib.sha256(body).hexdigest()
+    files = []
+    for stage in ('initial', 'regenerated'):
+        files += list((root / (stage + '_annotations')).glob('combined_annotation_table*.csv'))
+        files += list((root / (stage + '_profiles')).glob('*.json'))
+        files += list((root / (stage + '_profiles')).glob('*.csv'))
+    files += list((root / 'reprofiled_annotations').glob('*.joblib'))
+    files += list((root / 'reprofiled_profiles').glob('*.json'))
+    return {'version': version, 'configs': configs,
+            'files': {str(path.relative_to(root)): [path.stat().st_size, path.stat().st_mtime_ns] for path in files}}
+
+
 def mark_done(output_dir: PathLike, name: str) -> Path:
     dest = checkpoint_dir(output_dir)
     dest.mkdir(parents=True, exist_ok=True)
+    if name == 'reprofile':
+        signature = dest / 'reprofile.signature.json'
+        pending = signature.with_suffix('.pending.json')
+        pending.write_text(json.dumps(_model_signature(as_path(output_dir)), sort_keys=True))
+        pending.replace(signature)
     marker = dest / f"{name}.done"
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     fd, tmp_name = tempfile.mkstemp(
@@ -564,6 +648,26 @@ def _has_csv_tables(directory: Path) -> bool:
     return any(path.is_file() and path.suffix == ".csv" for path in directory.glob("*.csv"))
 
 
+def generate_pending(output_dir: PathLike) -> bool:
+    """True when exec should run generate.sh.
+
+    A run with no named-generation record keeps the old rule: skip once
+    ``initial/`` already has reads. A recorded generation that is missing a
+    FASTQ still runs, even if another library is already on disk.
+    """
+    from samovar.config import generation_complete, iter_generations
+    from samovar.seqio import has_r1_reads
+
+    root = as_path(output_dir)
+    records = iter_generations(root)
+    if not records:
+        return not has_r1_reads(root / "initial")
+    return any(
+        not generation_complete(root, str((record.get("identity") or {}).get("name") or ""))
+        for record in records
+    )
+
+
 def startpoint_gaps(
     output_dir: PathLike,
     start: Optional[str] = None,
@@ -741,6 +845,11 @@ def startpoint_gaps(
                 "regenerated combined table "
                 "(outdir/regenerated_annotations/combined_annotation_table.csv)"
             )
+        if expects_profile_artifacts(root):
+            from samovar.profiles import read_profiles
+
+            if not read_profiles(root / "regenerated_profiles")[0]:
+                gaps.append("typed profiles under outdir/regenerated_profiles")
         return gaps
     if start_s == "viz_reprofiled":
         if not _has_csv_tables(root / "reprofiled_annotations"):
@@ -760,7 +869,31 @@ def check_startpoint(
         start_s, _end_s = resolve_window(start, end)
     except ValueError as exc:
         return [str(exc)]
-    return startpoint_gaps(output_dir, start_s, input_dir=input_dir)
+    gaps = startpoint_gaps(output_dir, start_s, input_dir=input_dir)
+    root = as_path(output_dir)
+    if (checkpoint_dir(root) / "annotate_initial.done").is_file():
+        settings = _init_config(root)
+        for run in settings.get("run_config") or []:
+            if str(run.get("type", "")).replace("-", "_") != "kmer_cluster":
+                continue
+            from samovar.kmer_cluster import validate_model
+            from samovar.seqio import find_fastq_mate, list_fastq_samples
+            raw_db = str(run.get("db_path") or "")
+            model = Path(raw_db) if raw_db not in ("", ".") else root / "kmer_cluster_models" / run["run_name"] / "model.joblib"
+            if not model.is_file():
+                gaps.append(f"saved kmer-cluster model {model}; restore it or rebuild initial and dependent results")
+                continue
+            pairs = None
+            reads = Path(str(settings.get("r1_dir") or root / "initial_trimmed"))
+            if settings.get("mag_catalog_phase", "initial") == "initial" and reads.is_dir():
+                pairs = [(str(find_fastq_mate(reads, sample, "R1")),
+                          str(find_fastq_mate(settings.get("r2_dir") or reads, sample, "R2") or ""))
+                         for sample in sorted(list_fastq_samples(reads))]
+            try:
+                validate_model(model, run.get("extra"), pairs if raw_db in ("", ".") else None)
+            except Exception as exc:
+                gaps.append(f"invalid kmer-cluster model {model}: {exc}")
+    return gaps
 
 
 def run_checkup(
@@ -775,7 +908,7 @@ def run_checkup(
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    gaps = startpoint_gaps(output_dir, start_s, input_dir=input_dir)
+    gaps = check_startpoint(output_dir, start_s, end_s, input_dir=input_dir)
     root = as_path(output_dir)
     print(f"outdir: {root}")
     print(f"window: {start_s} .. {end_s}")
