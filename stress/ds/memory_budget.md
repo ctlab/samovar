@@ -1,7 +1,10 @@
 # Prediction memory budget (#658)
 
-**Recommendation:** retain the 85% sizing default. Do not silently drop reads,
-change models or sample scores when memory is tight. For a wide probability
+**Provisional recommendation.** Keep the 85% default pending a workflow-level
+comparison. These runs set explicit budgets. They cannot establish the optimal
+fraction of available memory or validate automatic sizing under changing load.
+
+Preserve all reads, model choices and scores when memory is tight. For a wide probability
 matrix and little headroom, try `SAMOVAR_PREDICT_CHUNK=2048` and measure RSS on
 the target allocation. This is a starting point, not a new global threshold:
 for 32 classes the cap reduced peak RSS by only 18 MiB and cost about 6% in
@@ -24,11 +27,18 @@ Use the SAMOVAR Python environment from the repository root. The command
 creates an isolated copy of the historical package, not a branch switch.
 
 ```bash
+set -eo pipefail
 out=$(mktemp -d)
 git archive dc68418 src/samovar pyproject.toml | tar -xf - -C "$out"
-PYTHONPATH="$out/src" python examples/benchmark/memory_budget.py > "$out/dc68418.csv"
-PYTHONPATH="$PWD/src" python examples/benchmark/memory_budget.py > "$out/current.csv"
+PYTHONPATH="$out/src" python stress/ds/memory_budget.py > "$out/dc68418.csv"
+PYTHONPATH="$PWD/src" python stress/ds/memory_budget.py > "$out/current.csv"
+python stress/ds/memory_budget.py --compare "$out/dc68418.csv" "$out/current.csv"
 ```
+
+The comparison requires three rounds per class count and budget in each CSV.
+It exits with an error on missing or extra runs or a different prediction digest.
+Peak RSS and timing can vary between runs and are excluded from this check.
+Use the same Python environment for both revisions.
 
 The 85% and 70% cases use explicit budgets of 435 and 358 MiB, respectively,
 relative to a fixed 512 MiB reference, not percentages of the benchmark host.
