@@ -433,3 +433,38 @@ def test_apply_resampling_uses_an_imported_contract(tmp_path, monkeypatch):
         tmp_path / "out",
     )
     assert report["solver"] == "custom-test"
+
+
+@pytest.mark.parametrize("numeric", [[None] * 6, [1.] * 6, [0., .1, .2, None, 1.3, 5.]])
+def test_streamed_targets_preserve_joint_draws_and_numeric_mismatch(tmp_path, numeric):
+    from samovar.resample import StreamedInitial
+
+    initial = pd.DataFrame({
+        "seq": [f"r{i}" for i in range(6)],
+        "sample": ["s1", "s2"] * 3,
+        "taxid_dummy": [2, 0, 3, 2, 3, 0],
+        "feature": numeric,
+        "MAG_ID": ["a", "b", None, "b", "a", None],
+    })
+    pool = initial.iloc[[0, 2, 3, 4]].copy().reset_index(drop=True)
+    pool['true'] = [2, 3, 2, 3]
+    groups = [dict(name="all", samples=["s1", "s2"], dataset="regen", size=31)]
+    source = tmp_path / 'initial'
+    source.mkdir()
+    initial.to_csv(source / 'combined_annotation_table.csv', index=False)
+    columns = ['taxid_dummy', 'feature', 'MAG_ID']
+    expected = resample_cat(initial, {'regen': pool}, groups, columns=columns, seed=5)
+    streamed = StreamedInitial(source, groups, columns, tmp_path / '.tmp')
+    try:
+        actual = resample_cat(streamed, {'regen': pool}, groups, columns=columns, seed=5)
+    finally:
+        streamed.close()
+    pd.testing.assert_frame_equal(actual['table'], expected['table'])
+    assert actual['groups'][0]['residual_mismatch'] == pytest.approx(
+        expected['groups'][0]['residual_mismatch'], abs=1e-14,
+    )
+    assert {g['column']: g['missing_count'] for g in actual['groups'][0]['support_gaps']} == {
+        g['column']: g['missing_count'] for g in expected['groups'][0]['support_gaps']
+    }
+    assert list(source.iterdir()) == [source / 'combined_annotation_table.csv']
+    assert not list((tmp_path / '.tmp').iterdir())

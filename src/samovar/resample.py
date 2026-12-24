@@ -284,6 +284,186 @@ def distribution_mismatch(left: pd.DataFrame, right: pd.DataFrame, columns) -> f
     return float(np.mean(distances)) if distances else 0.0
 
 
+class StreamedInitial:
+    """Exact target statistics on disk, without materializing the initial CAT."""
+
+    def __init__(self, directory, groups, columns, scratch):
+        import sqlite3
+        import tempfile
+        from samovar.reprofilers import iter_annotation_csvs
+
+        if not directory or not Path(directory).is_dir():
+            raise ValueError('resampling needs an initial annotation directory')
+        self.columns = _canonical_columns(columns)
+        self.groups = groups
+        self.samples = set()
+        self.owner = {str(sample): str(group['name']) for group in groups for sample in group['samples']}
+        if sum(len(group['samples']) for group in groups) != len(self.owner):
+            raise ValueError('initial samples must belong to exactly one resampling group')
+        Path(scratch).mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(prefix='resampling_', dir=scratch)
+        self.db = sqlite3.connect(str(Path(self.temporary.name) / 'targets.sqlite'))
+        self.db.execute('PRAGMA cache_size=-8192')
+        self.db.execute('PRAGMA temp_store=FILE')
+        self.db.execute('CREATE TABLE counts(g TEXT,c TEXT,v TEXT,n INTEGER,num REAL,PRIMARY KEY(g,c,v)) WITHOUT ROWID')
+        try:
+            paths = list(iter_annotation_csvs(directory))
+            self.combined = not paths
+            if self.combined:
+                paths = sorted(Path(directory).glob('combined_annotation_table*.csv'))
+            self.sources = []
+            for path in paths:
+                header = pd.read_csv(path, nrows=0)
+                selected = [old for old in header.columns
+                            if _canonical_columns([old])[0] in self.columns or old == 'sample']
+                _validate_columns(standardize_frames(header)[0], {}, self.columns)
+                self.sources.append((path, selected))
+            for group, tokens in self._chunks():
+                for column in self.columns:
+                    counts = tokens[column].value_counts(sort=False)
+                    numeric = pd.to_numeric(counts.index, errors='coerce')
+                    self.db.executemany('INSERT INTO counts VALUES(?,?,?,?,?) ON CONFLICT(g,c,v) DO UPDATE SET n=n+excluded.n',
+                                        [(group, column, str(v), int(n), None if pd.isna(x) else float(x))
+                                         for (v, n), x in zip(counts.items(), numeric)])
+                self.db.commit()
+            self.frame = pd.DataFrame(columns=['sample', *self.columns])
+        except BaseException:
+            self.close()
+            raise
+
+    def _chunks(self):
+        for path, selected in self.sources:
+            for chunk in pd.read_csv(path, usecols=selected, dtype=str, chunksize=20_000):
+                chunk = standardize_frames(chunk)[0]
+                if 'sample' not in chunk:
+                    chunk['sample'] = path.stem
+                self.samples.update(chunk['sample'].dropna().astype(str))
+                chunk['_group'] = chunk['sample'].map(self.owner)
+                for group, rows in chunk.dropna(subset=['_group']).groupby('_group', sort=False):
+                    yield group, pd.DataFrame({c: _tokens(rows[c], c) for c in self.columns})
+
+    def close(self):
+        self.db.close()
+        self.temporary.cleanup()
+
+    def _values(self, group, column):
+        return self.db.execute('SELECT num,SUM(n) FROM counts WHERE g=? AND c=? AND num IS NOT NULL GROUP BY num ORDER BY num', (group, column))
+
+    def _edges(self, group, column):
+        total, length = self.db.execute('SELECT SUM(CASE WHEN num IS NOT NULL THEN n ELSE 0 END),SUM(n) FROM counts WHERE g=? AND c=?', (group, column)).fetchone()
+        positions = np.linspace(0, 1, min(20, max(2, length or 0)) + 1) * max(0, (total or 0) - 1)
+        ranks = sorted(set(np.floor(positions).astype(int)) | set(np.ceil(positions).astype(int)))
+        values = {}
+        before = 0
+        index = 0
+        for number, count in self._values(group, column):
+            while index < len(ranks) and ranks[index] < before + count:
+                values[ranks[index]] = number
+                index += 1
+            before += count
+        edges = np.unique([values[int(np.floor(p))] + (values[int(np.ceil(p))] - values[int(np.floor(p))]) * (p % 1)
+                           for p in positions]) if total else np.asarray([])
+        edges = edges[~pd.isna(edges)]
+        if len(edges) < 2:
+            value = float(edges[0]) if len(edges) else 0.0
+            epsilon = max(abs(value) * 1e-9, 1e-9)
+            return np.asarray([-np.inf, value - epsilon, value + epsilon, np.inf])
+        return np.concatenate(([-np.inf], (edges[:-1] + edges[1:]) / 2, [np.inf]))
+
+    @staticmethod
+    def _encode(values, column, edges):
+        if edges is None:
+            return _tokens(values, column)
+        return pd.cut(pd.to_numeric(values, errors='coerce'), edges, include_lowest=True, duplicates='drop').astype(str)
+
+    def descriptors(self, group, pool, columns):
+        name = str(group['name'])
+        descriptors = []
+        self.db.execute('CREATE TEMP TABLE IF NOT EXISTS bins(c TEXT,v TEXT,n INTEGER,label TEXT,PRIMARY KEY(c,v)) WITHOUT ROWID')
+        self.db.execute('DELETE FROM bins')
+        for column in columns:
+            nonnumeric = self.db.execute("SELECT 1 FROM counts WHERE g=? AND c=? AND v!='<NA>' AND num IS NULL LIMIT 1", (name, column)).fetchone()
+            numeric = self.db.execute('SELECT 1 FROM counts WHERE g=? AND c=? AND num IS NOT NULL LIMIT 1', (name, column)).fetchone()
+            target_probe = pd.Series(['x'] if nonnumeric else [0] if numeric else [None])
+            categorical = _is_categorical(column, target_probe, pool[column])
+            edges = None if categorical else self._edges(name, column)
+            descriptor = dict(column=column, categorical=categorical, edges=edges,
+                              pool=self._encode(pool[column], column, edges))
+            descriptors.append(descriptor)
+            cursor = self.db.execute('SELECT v,n FROM counts WHERE g=? AND c=?', (name, column))
+            while batch := cursor.fetchmany(20_000):
+                codes = self._encode(pd.Series([v for v, _ in batch]), column, edges)
+                self.db.executemany('INSERT INTO bins VALUES(?,?,?,?) ON CONFLICT(c,v) DO UPDATE SET n=n+excluded.n',
+                                    [(column, str(v), int(n), str(v)) for v, (_, n) in zip(codes, batch)])
+        # Re-read projected rows after fitting numeric bins, without storing raw joint tuples.
+        for group_name, frame in self._chunks():
+            if group_name != name:
+                continue
+            encoded = pd.DataFrame({d['column']: self._encode(frame[d['column']], d['column'], d['edges']) for d in descriptors})
+            counts = encoded.value_counts(sort=False, dropna=False)
+            unique = counts.index.to_frame(index=False)
+            keys = pd.util.hash_pandas_object(unique, index=False).astype(str)
+            labels = unique.agg(' | '.join, axis=1)
+            self.db.executemany('INSERT INTO bins VALUES(?,?,?,?) ON CONFLICT(c,v) DO UPDATE SET n=n+excluded.n',
+                                [('<joint>', key, int(n), label) for key, label, n in zip(keys, labels, counts)])
+            self.db.commit()
+        joint_pool = _joint_frame(descriptors, 'pool')
+        joint = dict(column='<joint>', categorical=True,
+                     pool=pd.util.hash_pandas_object(joint_pool, index=False).astype(str))
+        for descriptor in [*descriptors, joint]:
+            column = descriptor['column']
+            support = set(descriptor['pool'])
+            total = self.db.execute('SELECT SUM(n) FROM bins WHERE c=?', (column,)).fetchone()[0] or 1
+            frequency, missing, missing_count = {}, [], 0
+            for value, count, label in self.db.execute('SELECT v,n,label FROM bins WHERE c=?', (column,)):
+                if value in support:
+                    frequency[value] = count / total
+                else:
+                    missing_count += 1
+                    if len(missing) < 20:
+                        missing.append(label)
+            descriptor.update(target_frequency=frequency, missing=missing, missing_count=missing_count)
+        self.db.commit()
+        return descriptors, joint
+
+    def mismatch(self, group, candidate, descriptors):
+        distances = []
+        for descriptor in descriptors:
+            column = descriptor['column']
+            if descriptor['categorical']:
+                observed = _tokens(candidate[column], column).value_counts(normalize=True)
+                target = descriptor['target_frequency']
+                distances.append((sum(abs(float(observed.get(v, 0)) - f) for v, f in target.items())
+                                  + sum(float(n) for v, n in observed.items() if v not in target)
+                                  + 1 - sum(target.values())) / 2)
+            else:
+                values = np.sort(pd.to_numeric(candidate[column], errors='coerce').dropna().to_numpy(dtype=float))
+                total = self.db.execute('SELECT SUM(n) FROM counts WHERE g=? AND c=? AND num IS NOT NULL', (str(group['name']), column)).fetchone()[0] or 0
+                distance, before = (0.0, 0) if len(values) and total else (1.0, 0)
+                if len(values) and total:
+                    for value, count in self._values(str(group['name']), column):
+                        distance = max(distance, abs(np.searchsorted(values, value, side='left') / len(values) - before / total),
+                                       abs(np.searchsorted(values, value, side='right') / len(values) - (before + count) / total))
+                        before += count
+                distances.append(float(distance))
+        return float(np.mean(distances)) if distances else 0.0
+
+    def write_distributions(self, path):
+        with Path(path).open('w') as out:
+            out.write('{')
+            for i, group in enumerate(self.groups):
+                name = str(group['name'])
+                out.write((',' if i else '') + json.dumps(name) + ':{')
+                for j, column in enumerate(self.columns):
+                    total = self.db.execute('SELECT SUM(n) FROM counts WHERE g=? AND c=?', (name, column)).fetchone()[0] or 1
+                    out.write((',' if j else '') + json.dumps(column) + ':{')
+                    for k, (value, n) in enumerate(self.db.execute('SELECT v,n FROM counts WHERE g=? AND c=? ORDER BY v', (name, column))):
+                        out.write((',' if k else '') + json.dumps(value) + ':' + json.dumps(n / total))
+                    out.write('}')
+                out.write('}')
+            out.write('}\n')
+
+
 def resample_cat(
     initial: Any,
     regenerated: Mapping[str, Any],
@@ -292,10 +472,11 @@ def resample_cat(
     columns: Sequence[str],
     seed: int = 0,
 ) -> Dict[str, Any]:
-    initial_cat = _frame(initial)
+    streamed = isinstance(initial, StreamedInitial)
+    initial_cat = initial.frame if streamed else _frame(initial)
     if "sample" not in initial_cat.columns:
         raise ValueError("initial CAT needs a sample column")
-    known = set(initial_cat["sample"].astype(str))
+    known = initial.samples if streamed else set(initial_cat["sample"].astype(str))
     pools = {str(name): _frame(table) for name, table in regenerated.items()}
     selected = _canonical_columns(columns)
     initial_cat, *pool_frames = standardize_frames(initial_cat, *pools.values())
@@ -345,8 +526,11 @@ def resample_cat(
             raise ValueError(f"group {name} size must be non-negative")
         if n_rows and pool.empty:
             raise ValueError(f"dataset {dataset} has no rows to draw")
-        descriptors = [_descriptor(column, member_rows[column], pool[column]) for column in selected]
-        joint = _joint_descriptor(descriptors)
+        if streamed:
+            descriptors, joint = initial.descriptors(group, pool, selected)
+        else:
+            descriptors = [_descriptor(column, member_rows[column], pool[column]) for column in selected]
+            joint = _joint_descriptor(descriptors)
         weights = _rake_weights([*descriptors, joint], len(pool)) if len(pool) else np.asarray([])
         best = None
         best_mismatch = math.inf
@@ -357,7 +541,8 @@ def resample_cat(
                 else np.asarray([], dtype=int)
             )
             mismatch = (
-                distribution_mismatch(member_rows, pool.iloc[candidate], selected)
+                (initial.mismatch(group, pool.iloc[candidate], descriptors) if streamed
+                 else distribution_mismatch(member_rows, pool.iloc[candidate], selected))
                 if n_rows
                 else 0.0
             )
@@ -372,7 +557,7 @@ def resample_cat(
         gaps = [
             {
                 "column": descriptor["column"],
-                "missing_count": len(descriptor["missing"]),
+                "missing_count": descriptor.get("missing_count", len(descriptor["missing"])),
                 "examples": [str(value) for value in descriptor["missing"][:20]],
             }
             for descriptor in [*descriptors, joint]
@@ -433,6 +618,8 @@ def group_distributions(initial, groups, columns) -> Dict[str, Dict[str, Dict[st
 
 
 def _initial_frame(initial: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+    if isinstance(initial, StreamedInitial):
+        return initial
     frames = []
     for sample, table in initial.items():
         work = _frame(table)
