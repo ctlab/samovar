@@ -136,10 +136,26 @@ def test_export_full_packs_db_and_lazy_install(tmp_path, monkeypatch):
         argv=["--n_samples", "1"],
     )
     archive = tmp_path / "full.tgz"
+    configs = out / '.log/configs'
+    configs.mkdir(parents=True, exist_ok=True)
+    (configs / 'config_init.yaml').write_text('{}\n')
+    models = out / 'reprofiled_annotations'
+    models.mkdir()
+    (models / 'trained_model.joblib').write_bytes(b'estimator')
+    prediction = models / 'sample_reprofiled.csv'
+    prediction.write_text('seq,taxid_SAMOVAR\nr,562\n')
+    training = models / 'resampled_training_table.csv'
+    training.write_text('seq,true\nr,562\n')
+    from samovar.annotation_io import write_annotation_artifact, write_prediction_manifest
+    write_annotation_artifact(prediction, 'prediction', 1)
+    write_annotation_artifact(training, 'training', 1)
+    write_prediction_manifest(models, [prediction])
     export_run(out, archive, mode="full")
     import tarfile
 
     names = tarfile.open(archive, "r:gz").getnames()
+    assert any(n.endswith('reprofiled_annotations/resampled_training_table.artifact.json') for n in names)
+    assert not any(n.endswith('.predictions.json') or n.endswith('sample_reprofiled.artifact.json') for n in names)
     assert any(n.endswith("payload/tools/myclf/lazy-install.sh") for n in names)
     assert any(n.endswith("payload/tools/myclf/meta.json") for n in names)
     assert not any("payload/databases/myclf/testdb/hash.k2d" in n for n in names)

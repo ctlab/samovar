@@ -368,9 +368,8 @@ def test_generate_pipeline(tmp_path):
             marker = f'"$out_dir/{stage}_annotations_plots" \\\n'
             assert marker in pipeline_content
             follow = pipeline_content.split(marker, 1)[1].lstrip()
-            assert follow.startswith(
-                f'--csv "$out_dir/{stage}_annotations/combined_annotation_table.csv"'
-            )
+            assert follow.startswith('--show-top')
+            assert f'--csv "$out_dir/{stage}_annotations/combined_annotation_table.csv"' not in pipeline_content
         assert "workflow/ML.py" in pipeline_content
         assert "--seed 42" in pipeline_content
         assert "samovar.seqio" in pipeline_content

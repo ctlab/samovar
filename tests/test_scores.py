@@ -705,3 +705,35 @@ def test_quality_scores_use_run_names_not_tool_index(tmp_path):
     text = written["profiles"].read_text(encoding="utf-8")
     assert "k2a" in text
     assert "taxID_kraken2_0" not in text
+
+
+def test_streamed_rank_scores_preserve_fragment_scoring_across_chunks(tmp_path, monkeypatch):
+    from pathlib import Path
+    from samovar.scores import report_rank_fragments
+    source = tmp_path / 'annotations'
+    source.mkdir()
+    frame = pd.DataFrame({
+        'seq': ['a/1', 'b/1', 'a/2', 'b/2', 'single', 'single', 'missing/1', 'different/1', 'different/2', 'se'],
+        'sample': ['s'] * 10, 'true': [562] * 10,
+        'taxID_a': [562, 0, 562, 0, 562, 562, 562, 562, 4932, 9606],
+    })
+    csv = source / 'combined_annotation_table.csv'
+    frame.to_csv(csv, index=False)
+    expected, actual = tmp_path / 'memory', tmp_path / 'streamed'
+    assert report_rank_fragments(frame, expected, rank='species', defer=True)
+    read_csv = pd.read_csv
+
+    def bounded_read(path, *args, **kwargs):
+        if Path(path) == csv and kwargs.get('nrows') != 0:
+            assert kwargs.get('chunksize')
+            kwargs['chunksize'] = 1
+        return read_csv(path, *args, **kwargs)
+
+    monkeypatch.setattr(pd, 'read_csv', bounded_read)
+    assert report_rank_fragments(frame, actual, rank='species', annotation_dir=source, defer=True)
+    left = pd.read_csv(expected / 'binning_scores.csv')
+    right = pd.read_csv(actual / 'binning_scores.csv')
+    for table in (left, right):
+        table['reason'] = table['reason'].map(lambda text: '; '.join(sorted(text.split('; '))))
+    pd.testing.assert_frame_equal(left, right)
+    assert not list((actual / '.tmp').iterdir())

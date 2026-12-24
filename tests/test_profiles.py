@@ -991,7 +991,8 @@ def test_reprofiled_per_read_uses_the_initial_sample_id(tmp_path, monkeypatch):
     )
     ann = tmp_path / "reprofiled_annotations"
     ann.mkdir()
-    pd.DataFrame({"seq": ["r1", "r2"], "taxID_kraken2_0": [562, 562]}).to_csv(
+    pd.DataFrame({"seq": ["r1", "r2"], "taxID_kraken2_0": [562, 562],
+                  "taxid_SAMOVAR": [562, 562]}).to_csv(
         ann / "A_reprofiled.csv", index=False
     )
     fields = metadata({
@@ -1008,7 +1009,7 @@ def test_reprofiled_per_read_uses_the_initial_sample_id(tmp_path, monkeypatch):
     assert pipe.score(tmp_path, "reprofiled", {})
     scores = pd.read_csv(tmp_path / "reprofiled_annotations_plots" / "profile_quality_scores.csv")
     assert set(scores["sample"]) == {"A"}
-    assert set(scores["annotator"]) == {"kraken2", "ext"}
+    assert set(scores["annotator"]) == {"kraken2", "ext", "SAMOVAR"}
     assert set(scores["ground_truth"]) == {"reads"}
 
 
@@ -1171,6 +1172,8 @@ def test_profile_comparison_includes_annotators_on_each_stage(tmp_path, monkeypa
         ann.mkdir()
         name = "A_reprofiled.csv" if stage == "reprofiled" else "A.csv"
         table = pd.DataFrame({"seq": ["r1"], "taxID_kraken2_0": [562], "true": [562]})
+        if stage == 'reprofiled':
+            table['taxid_SAMOVAR'] = [562]
         table.to_csv(ann / name, index=False)
         write_profiles(
             child / f"{stage}_profiles",
@@ -1179,7 +1182,7 @@ def test_profile_comparison_includes_annotators_on_each_stage(tmp_path, monkeypa
         )
         assert pipe.score(child, stage, {})
         scores = pd.read_csv(child / f"{stage}_annotations_plots" / "profile_quality_scores.csv")
-        assert set(scores["annotator"]) == {"kraken2", "ext"}
+        assert set(scores["annotator"]) == ({"kraken2", "ext", "SAMOVAR"} if stage == "reprofiled" else {"kraken2", "ext"})
         assert set(scores.loc[scores["annotator"] == "kraken2", "rank"]) == {"taxid"}
         assert set(scores.loc[scores["annotator"] == "ext", "rank"]) == {"species"}
         assert (child / f"{stage}_annotations_plots" / "views/altair/profile_quality_scores-1.html").is_file()
@@ -1194,7 +1197,7 @@ def test_profile_comparison_includes_annotators_on_each_stage(tmp_path, monkeypa
     )
     profiles = pd.read_csv(write_long_tables(pkg)["profiles"])
     for stage in ("initial", "regenerated", "reprofiled"):
-        assert set(profiles.loc[profiles["phase"] == stage, "run_name"]) == {"kraken2", "ext"}
+        assert set(profiles.loc[profiles["phase"] == stage, "run_name"]) == ({"kraken2", "ext", "SAMOVAR"} if stage == "reprofiled" else {"kraken2", "ext"})
     figures = pkg / "summary" / "figures"
     assert (figures / "annotators.png").is_file()
     assert (figures / "profilers.png").is_file()

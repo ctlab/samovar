@@ -2908,17 +2908,13 @@ mkdir -p "$XDG_CACHE_HOME"
 
         score_bin = shlex.quote(str(root / "bin" / "samovar"))
 
-        def _viz_body(stage: str, *, csv: bool) -> str:
+        def _viz_body(stage: str) -> str:
             lines = []
             if has_read_tools:
-                csv_flag = (
-                    f' \\\n    --csv "$out_dir/{stage}_annotations/combined_annotation_table.csv"'
-                    if csv else ""
-                )
                 lines.append(
                     f"{score_bin} score annotators --pipeline-stage \\\n"
                     f'    --annotation-dir "$out_dir/{stage}_annotations" \\\n'
-                    f'    --output-dir "$out_dir/{stage}_annotations_plots"{csv_flag} \\\n'
+                    f'    --output-dir "$out_dir/{stage}_annotations_plots" \\\n'
                     f"    --show-top 0 --config {configs['scoring']}"
                 )
             lines.append(
@@ -2932,7 +2928,7 @@ mkdir -p "$XDG_CACHE_HOME"
             )
             return "\n".join(lines)
 
-        viz_initial = _checkpoint_block("viz_initial", _viz_body("initial", csv=False))
+        viz_initial = _checkpoint_block("viz_initial", _viz_body("initial"))
 
         if profile_mode:
             materialize = f'"$PYTHON_PATH" -m samovar.profiles materialize --output-dir "$out_dir" --config {configs["annotation2iss"]}'
@@ -3066,7 +3062,7 @@ fi
             combine_regen_body,
         )
 
-        viz_regenerated = _checkpoint_block("viz_regenerated", _viz_body("regenerated", csv=True))
+        viz_regenerated = _checkpoint_block("viz_regenerated", _viz_body("regenerated"))
 
         if self.no_gpu:
             gpu_line = " \\\n    --no-gpu"
@@ -3098,7 +3094,7 @@ fi
                 f'\n"$PYTHON_PATH" -m samovar.profiles correct --output-dir "$out_dir" --config {configs["scoring"]}\n')
         reprofile = _checkpoint_block("reprofile", reprofile_body)
 
-        viz_reprofiled = _checkpoint_block("viz_reprofiled", _viz_body("reprofiled", csv=True))
+        viz_reprofiled = _checkpoint_block("viz_reprofiled", _viz_body("reprofiled"))
 
         footer = """"$PYTHON_PATH" -m samovar.stage_report overview "$out_dir" || true
 "$PYTHON_PATH" -m samovar.stage_report bundle "$out_dir" || true

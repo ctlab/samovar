@@ -223,59 +223,194 @@ def align_contract_columns(*frames: pd.DataFrame) -> list:
     return aligned
 
 
-def _read_annotation_csv(path: Path) -> Optional[pd.DataFrame]:
-    try:
-        tmp = pd.read_csv(path)
-    except (pd.errors.EmptyDataError, pd.errors.ParserError, OSError):
-        return None
-    if tmp.empty:
-        return None
-    tmp.columns = _normalize_colnames(tmp.columns)
-    return _coalesce_duplicate_columns(tmp)
+def annotation_csv_paths(data_dir):
+    """Read-level artifacts only; training draws and native profiles are separate."""
+    import json
+    from samovar.annotation_columns import is_tax_column
+
+    root = Path(data_dir)
+    predictions = root.name == 'reprofiled_annotations'
+    manifest = root / '.predictions.json'
+    paths = sorted(root.glob('*.csv'))
+    if manifest.is_file():
+        record = json.loads(manifest.read_text())
+        if not isinstance(record, dict) or record.get('schema') != 'samovar-prediction-set-v1':
+            raise ValueError(f'Unsupported prediction manifest: {manifest}')
+        names = record.get('files')
+        if (not isinstance(names, list) or not names
+                or any(not isinstance(n, str) or Path(n).name != n or not n.endswith('.csv') for n in names)
+                or len(names) != len(set(names))):
+            raise ValueError(f'Invalid prediction files: {manifest}')
+        paths = [root / name for name in names]
+        if any(not p.is_file() for p in paths):
+            raise ValueError(f'Missing prediction CAT listed in {manifest}; rerun reprofile')
+        predictions = True
+    samples, combined = [], []
+    for path in paths:
+        is_combined = path.name.startswith('combined_annotation_table')
+        marker = path.with_suffix('.artifact.json')
+        info = json.loads(marker.read_text()) if marker.is_file() else {}
+        if marker.is_file() and (not isinstance(info, dict) or info.get('schema') != 'samovar-annotation-artifact-v1'):
+            raise ValueError(f'Unsupported annotation artifact schema: {marker}')
+        try:
+            header = pd.read_csv(path, nrows=0)
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, OSError):
+            if predictions and (is_combined or path.stem.endswith('_reprofiled') or manifest.is_file()):
+                raise ValueError(f'Invalid prediction CAT {path}; rerun reprofile') from None
+            continue
+        columns = set(header.columns)
+        training = (info.get('kind') == 'training' or path.stem == 'resampled_training_table'
+                    or {'draw_id', 'source_row', 'resampling_group'} <= columns)
+        if training:
+            if predictions and (is_combined or manifest.is_file()):
+                raise ValueError(f'Prediction CAT contains training draws: {path}; rerun reprofile')
+            continue
+        if 'seq' not in columns and 'taxid' in columns and any(str(c).startswith('N_') for c in columns):
+            if manifest.is_file():
+                raise ValueError(f'Prediction manifest contains a sample profile: {path}')
+            continue
+        if predictions and not any(str(c).lower() == 'taxid_samovar' for c in columns):
+            if is_combined or path.stem.endswith('_reprofiled') or manifest.is_file():
+                raise ValueError(f'Prediction CAT lacks taxid_SAMOVAR: {path}; rerun reprofile')
+            continue
+        if info.get('kind') == 'prediction':
+            validate_prediction_artifact(path, info, list(header.columns))
+        elif predictions and (manifest.is_file() or (root.parent / '.log/checkpoints/reprofile.done').is_file()):
+            raise ValueError(f'Prediction CAT lacks a completed row manifest: {path}; rerun reprofile')
+        if not any(is_tax_column(c) for c in columns) and 'seq' not in columns:
+            continue
+        (combined if is_combined else samples).append(path)
+    if manifest.is_file():
+        return samples + combined
+    return (combined or samples) if predictions else (samples or combined)
+
+
+def iter_annotation_chunks(data_dir, sample_name_position=0, *, usecols=None):
+    """Normalize CSV chunks while preserving sample/read IDs and source files."""
+    for path in annotation_csv_paths(data_dir):
+        for chunk in pd.read_csv(path, chunksize=20_000, usecols=usecols,
+                                 dtype={'seq': str, 'sample': str}):
+            chunk.columns = _normalize_colnames(chunk.columns)
+            chunk = _coalesce_duplicate_columns(chunk)
+            if 'sample' not in chunk:
+                chunk['sample'] = (path.stem if path.name.startswith('combined_annotation_table')
+                                   else '_'.join(path.name.split('.')[:sample_name_position + 1]))
+            yield chunk
+
+
+def write_annotation_artifact(path, kind, rows):
+    """Record completed row count and file identity without rereading a large CAT."""
+    import json
+    path = Path(path)
+    stamp = path.stat()
+    record = dict(schema='samovar-annotation-artifact-v1', kind=kind, rows=int(rows),
+                  size=stamp.st_size, mtime_ns=stamp.st_mtime_ns,
+                  columns=list(pd.read_csv(path, nrows=0).columns))
+    marker = path.with_suffix('.artifact.json')
+    pending = marker.with_suffix('.pending.json')
+    pending.write_text(json.dumps(record, sort_keys=True) + '\n')
+    pending.replace(marker)
+
+
+def validate_prediction_artifact(path, info, columns):
+    stamp = Path(path).stat()
+    if (not isinstance(info, dict) or info.get('schema') != 'samovar-annotation-artifact-v1'
+            or info.get('kind') != 'prediction' or type(info.get('rows')) is not int or info['rows'] < 0
+            or info.get('size') != stamp.st_size or info.get('mtime_ns') != stamp.st_mtime_ns
+            or info.get('columns') != columns or not any(str(c).lower() == 'taxid_samovar' for c in columns)):
+        raise ValueError(f'Prediction CAT row/schema integrity changed: {path}; rerun reprofile')
+
+
+def write_prediction_manifest(directory, paths):
+    """Publish the current prediction set; older aggregates cannot hide new calls."""
+    import json
+    root = Path(directory)
+    paths = list(paths)
+    if not paths or any(not Path(p).is_file() or Path(p).resolve().parent != root.resolve() for p in paths):
+        raise ValueError('Prediction outputs must be files in their output directory')
+    marker = root / '.predictions.json'
+    pending = marker.with_suffix('.pending.json')
+    pending.write_text(json.dumps(dict(schema='samovar-prediction-set-v1',
+                                      files=sorted({Path(p).name for p in paths}))) + '\n')
+    pending.replace(marker)
 
 
 def read_annotation_dir(
     data_dir: Union[str, Path],
     sample_name_position: int = 0,
+    *,
+    max_rows: int = 0,
+    seed: int = 42,
+    memory_budget: Optional[int] = None,
+    confidence=None,
 ) -> pd.DataFrame:
-    """Load per-sample annotation CSVs.
+    """Load annotations, optionally retaining a seeded bounded scoring subset."""
+    import numpy as np
 
-    When those files are gone, read ``combined_annotation_table*.csv`` and keep
-    its ``sample`` column.
-    """
-    data_dir = Path(data_dir)
-    frames = []
-    profile_files = set()
-    manifest = data_dir / ".profiles.json"
-    if manifest.is_file():
-        import json
-        profile_files = {f"{name}.csv" for name in json.loads(manifest.read_text())["profiles"]}
-    for path in sorted(data_dir.glob("*.csv")):
-        if path.name in profile_files:
+    frames, keys = [], np.asarray([], dtype="uint64")
+    rng = np.random.default_rng(seed)
+    total, size = 0, 0
+    contexts = {}
+    confidence_columns = []
+    if confidence is not None:
+        from samovar.annotation_columns import is_tax_column
+        from samovar.scores import _confidence_values
+        confidence_columns = sorted({c for path in annotation_csv_paths(data_dir)
+                                     for c in _normalize_colnames(pd.read_csv(path, nrows=0).columns)
+                                     if is_tax_column(c)})
+    for chunk in iter_annotation_chunks(data_dir, sample_name_position):
+        if chunk.empty:
             continue
-        if path.name.startswith("combined_annotation_table"):
-            continue
-        parts = path.name.split(".")
-        sample_name = "_".join(parts[: sample_name_position + 1])
-        tmp = _read_annotation_csv(path)
-        if tmp is None:
-            continue
-        if manifest.is_file() and "seq" not in tmp and "taxid" in tmp and any(str(c).startswith("N_") for c in tmp):
-            continue  # An older profile CSV is not a per-read annotation.
-        if 'sample' not in tmp.columns:
-            tmp["sample"] = sample_name
-        frames.append(tmp)
-    if not frames:
-        for path in sorted(data_dir.glob("combined_annotation_table*.csv")):
-            tmp = _read_annotation_csv(path)
-            if tmp is None:
-                continue
-            if "sample" not in tmp.columns:
-                tmp["sample"] = path.stem
-            frames.append(tmp)
-    if not frames:
-        return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True, sort=False)
+        total += len(chunk)
+        if confidence is not None:
+            samples = chunk['sample'].astype('string').fillna('')
+            for column in confidence_columns:
+                values = _confidence_values(chunk, column, confidence)
+                for sample, row in values.groupby(samples, sort=True).agg(['sum', 'count', 'size']).iterrows():
+                    state = contexts.setdefault((str(sample), column), dict(total=0., correction=0., observed=0, size=0))
+                    delta = float(row['sum']) - state['correction']
+                    updated = state['total'] + delta
+                    state['correction'] = (updated - state['total']) - delta
+                    state['total'] = updated
+                    state['observed'] += int(row['count'])
+                    state['size'] += int(row['size'])
+        if max_rows:
+            if 'seq' in chunk:
+                from samovar.seqio import strip_mate_suffix
+                units = chunk[[c for c in ('sample', 'library_id', 'seq') if c in chunk]].copy()
+                units['seq'] = units['seq'].str.strip().str.lstrip('@').str.split().str[0].map(strip_mate_suffix)
+                priorities = pd.util.hash_pandas_object(
+                    units, index=False, hash_key=f'{int(seed) & ((1 << 64) - 1):016x}',
+                ).to_numpy()
+            else:
+                priorities = rng.random(len(chunk))
+            frame = pd.concat([*frames, chunk], ignore_index=True, sort=False)
+            keys = np.concatenate([keys, priorities])
+            if len(frame) > max_rows:
+                cutoff = np.partition(keys, max_rows - 1)[max_rows - 1]
+                selected = np.flatnonzero(keys <= cutoff)
+                frame = frame.iloc[selected].reset_index(drop=True)
+                keys = keys[selected]
+            frames = [frame]
+            size = int(frame.memory_usage(deep=True).sum())
+        else:
+            frames.append(chunk)
+            size += int(chunk.memory_usage(deep=True).sum())
+        if memory_budget is not None and size > memory_budget:
+            raise ValueError('Annotation scoring exceeds its memory budget; set a smaller '
+                             'viz.metrics_sample (0 requests all rows) or increase --mem')
+    result = pd.concat(frames, ignore_index=True, sort=False) if frames else pd.DataFrame()
+    result.attrs['sampling'] = dict(input_rows=total, sampled_rows=len(result),
+                                    seed=int(seed), limit=int(max_rows))
+    if confidence is not None:
+        result.attrs['consensus_confidence_context'] = [dict(
+            sample=sample, output=column, scale=confidence.get(column, {}).get('scale', ''),
+            calibration=confidence.get(column, {}).get('calibration', ''),
+            context='sample_before_truth_filter_and_sampling',
+            mean_confidence=state['total'] / state['observed'] if state['observed'] else np.nan,
+            n_observed=state['observed'], n_context=state['size'], coverage=state['observed'] / state['size'],
+        ) for (sample, column), state in sorted(contexts.items())]
+    return result
 
 
 def annotator_columns(df: pd.DataFrame) -> list:

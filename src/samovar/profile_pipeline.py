@@ -58,8 +58,10 @@ def collect(root, stage, config):
 def stage_annotation(root, stage):
     from samovar.parse_annotators import Annotation
     root = Path(root)
-    obj = Annotation.from_annotation_dir(root / f"{stage}_annotations")
-    return obj
+    from samovar.abundance_correctors import _load_export_abundance
+    source = root / f"{stage}_annotations"
+    obj = _load_export_abundance(source)
+    return obj if obj is not None else Annotation.from_annotation_dir(source)
 
 
 def _drop_reprofiled_suffix(table, meta):
@@ -163,16 +165,14 @@ def truth_from_reads(root, stage):
 
 
 def _truth_from_true_column(root, stage):
-    from samovar.abundance import annotation_to_abundance_tables
+    from samovar.abundance_correctors import _load_export_abundance
 
-    frame = stage_annotation(root, stage).DataFrame
-    if frame.empty or "true" not in frame or not frame["true"].notna().all():
+    ann = _load_export_abundance(Path(root) / f"{stage}_annotations", truth=True)
+    if ann is None:
         return None
-    labels = frame["true"].astype(str)
-    if not (labels.str.fullmatch(r"[0-9]+").all() and labels.ne("0").any()):
+    table = ann.to_abundance().get('truth')
+    if table is None:
         return None
-    truth = frame[[c for c in ("sample", "true") if c in frame]].rename(columns={"true": "taxID_truth"})
-    table = annotation_to_abundance_tables(truth)["truth"]
     return table, metadata({
         "rank": "taxid",
         "normalization": "all",

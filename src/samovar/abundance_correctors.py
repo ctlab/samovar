@@ -773,33 +773,53 @@ def _custom_export(annotation: Annotation, dest: Path, config: Dict[str, Any], s
     return dest
 
 
-def _load_export_abundance(source: Any) -> Optional[Annotation]:
-    """Count a disk CAT in bounded chunks without retaining read-level data."""
+def _load_export_abundance(source: Any, *, truth=False) -> Optional[Annotation]:
+    """Count disk annotations in bounded chunks without retaining read-level data."""
+    from samovar.annotation_io import annotation_csv_paths, iter_annotation_chunks
+    from samovar.annotation_columns import is_tax_column
+
     if not isinstance(source, (str, Path)):
         return None
     path = Path(source)
-    csv = path / "combined_annotation_table.csv" if path.is_dir() else path
-    if not csv.is_file():
+    if path.is_dir():
+        if not annotation_csv_paths(path):
+            return None
+        keep = lambda c: c in {'sample', 'true'} if truth else c == 'sample' or is_tax_column(c)
+        chunks = iter_annotation_chunks(path, usecols=keep)
+    elif path.is_file():
+        header = pd.read_csv(path, nrows=0)
+        columns = ['true'] if truth and 'true' in header else taxid_annotation_columns(header)
+        if 'seq' not in header or not columns:
+            return None
+        if 'sample' in header:
+            columns.append('sample')
+        chunks = pd.read_csv(path, usecols=columns, chunksize=20_000, dtype={'sample': str})
+    else:
         return None
-    header = pd.read_csv(csv, nrows=0)
-    columns = taxid_annotation_columns(header)
-    if "seq" not in header.columns or not columns:
-        return None
-    if "sample" in header.columns:
-        columns.append("sample")
     tables: Dict[str, pd.DataFrame] = {}
-    for chunk in pd.read_csv(csv, usecols=columns, chunksize=50_000):
+    usable_truth = False
+    for chunk in chunks:
+        if truth:
+            if 'true' not in chunk or not chunk['true'].notna().all():
+                return None
+            labels = chunk['true'].astype(str)
+            if not labels.str.fullmatch(r'[0-9]+').all():
+                return None
+            usable_truth |= labels.ne('0').any()
+            chunk = chunk.rename(columns={'true': 'taxID_truth'})
         for name, table in input_to_abundance_tables(as_annotation(chunk)).items():
             if name in tables:
                 table = pd.concat([tables[name], table], ignore_index=True)
-                table = table.groupby("taxid", as_index=False, sort=True).sum()
+                table = table.groupby('taxid', as_index=False, sort=True).sum()
             tables[name] = table
+    if truth and not usable_truth:
+        return None
     ann = Annotation.from_abundance_tables(tables)
-    if path.is_dir():
+    if path.is_dir() and not truth:
         from samovar.profiles import read_profiles
         profiles, meta = read_profiles(path)
-        if not profiles and path.name.endswith("_annotations"):
-            profiles, meta = read_profiles(path.with_name(path.name.replace("_annotations", "_profiles")))
+        if not profiles and path.name.endswith('_annotations'):
+            profiles, meta = read_profiles(path.with_name(path.name.replace('_annotations', '_profiles')))
         if profiles:
             ann.add_profiles(profiles, meta)
     return ann

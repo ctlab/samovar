@@ -769,6 +769,10 @@ def viz_annotation(
             work, annotators, opal=opal, metrics_sample=metrics_sample, metrics=metrics,
             seed=seed, consensus=consensus,
         )
+        sampling = data.attrs.get('sampling')
+        if sampling and sampling['input_rows'] > sampling['sampled_rows']:
+            scores_table['n_input_rows'] = sampling['input_rows']
+            scores_table['sampling_seed'] = sampling['seed']
         results["scores"] = scores_table
         if out_dir and not scores_table.empty:
             from samovar.score_views import publish_view
@@ -988,6 +992,7 @@ def compare_annotations(
     consensus=None,
     style=None,
     published=None,
+    mem_mb=None,
 ) -> pd.DataFrame:
     """CLI analog of ``workflow/compare_annotations.R``."""
     from samovar.annotation_correlation import (
@@ -998,7 +1003,23 @@ def compare_annotations(
     annotation_path = Path(annotation_dir)
     if not annotation_path.is_dir():
         raise FileNotFoundError(f"annotation_dir not found: {annotation_path}")
-    data = read_annotation_dir(annotation_dir)
+    # Old prepared scripts used the input CAT as --csv. Reporting never owns it.
+    from samovar.annotation_io import annotation_csv_paths
+    input_alias = csv_file and any(Path(csv_file).resolve() == p.resolve()
+                                  for p in annotation_csv_paths(annotation_path))
+    if csv_file and (input_alias or Path(os.path.abspath(csv_file)).parent == Path(os.path.abspath(annotation_path))):
+        print('Keeping annotation inputs unchanged; ignoring --csv inside annotation_dir', file=sys.stderr)
+        csv_file = None
+    from samovar.memory import memory_limit_mb
+    from samovar.scores import normalize_consensus_config
+    policy = normalize_consensus_config(consensus)
+    data = read_annotation_dir(
+        annotation_dir, max_rows=int(metrics_sample), seed=int(seed),
+        memory_budget=memory_limit_mb(mem_mb) * 1024 * 1024 // 16,
+        confidence=policy.get('confidence', {}) if policy['strategy'] in ('mean', 'local') else None,
+    )
+    if csv_file and data.attrs['sampling']['input_rows'] > len(data):
+        raise ValueError('Cannot export a complete annotation CAT from sampled scoring data; use --viz-metrics-sample 0')
     if data.empty:
         print(
             f"no per-sample annotation rows in {annotation_path} "
@@ -1031,7 +1052,7 @@ def compare_annotations(
         rank=rank,
         spearman_full=spearman_full,
         opal=opal,
-        metrics_sample=metrics_sample,
+        metrics_sample=0,
         metrics=metrics,
         seed=seed,
         threads=threads,
@@ -1041,6 +1062,10 @@ def compare_annotations(
     )
     if published is not None and output_dir and 'scores' in result and not result['scores'].empty:
         published.add('quality_scores')
+    if output_dir:
+        import json
+        (Path(output_dir) / 'annotation_sampling.json').write_text(
+            json.dumps(data.attrs['sampling'], sort_keys=True) + '\n')
     if csv_file:
         write_annotation_csv(data, csv_file)
     return data
@@ -1054,6 +1079,8 @@ def _viz_from_args(args):
     if getattr(args, "config", None):
         with open(args.config) as handle:
             config = yaml.safe_load(handle) or {}
+    if getattr(args, 'mem_mb', None) is not None:
+        config['mem_mb'] = args.mem_mb
     settings = normalize_viz_config(config.get("viz"))
     for key, value in (
         ("style", args.viz_style),
@@ -1088,6 +1115,7 @@ def _run_annotator_compare(args, config, viz) -> set:
         threads=args.threads if args.threads is not None else int(config.get("cores", 1)),
         consensus=config.get('consensus'),
         style=viz['style'],
+        mem_mb=config.get('mem_mb'),
     )
     if args.output_dir and data is not None and not data.empty and "true" in data.columns:
         from samovar.scores import report_rank_fragments
@@ -1099,7 +1127,7 @@ def _run_annotator_compare(args, config, viz) -> set:
         reads = _read_folder(root, "regenerated" if phase == "regenerated" else "initial")
         paired = {sample for sample in list_fastq_samples(reads) if find_fastq_mate(reads, sample, "R2")}
         if report_rank_fragments(data, args.output_dir, rank=args.rank or "genus",
-                                 paired_samples=paired, style=viz["style"], defer=True):
+                                 paired_samples=paired, style=viz["style"], defer=True, annotation_dir=args.annotation_dir):
             published.add('binning_scores')
     return published
 
@@ -1132,6 +1160,8 @@ def _add_annotator_score_flags(parser) -> None:
                         help="Score a seeded subset of this many rows. 0 scores every row.")
     parser.add_argument("--spearman-full", action="store_true",
                         help="Spearman on the concatenated per-read table")
+    from samovar.memory import add_mem_argument
+    add_mem_argument(parser)
 
 
 def score_annotators_main(argv=None, *, pipeline=False) -> int:
@@ -1276,6 +1306,7 @@ def legacy_compare_main(argv=None) -> int:
     stage = Path(args.annotation_dir).name.removesuffix("_annotations")
     has_profiles = score(root, stage, {**config, "viz": viz})
     published = set()
-    if not has_profiles or not read_annotation_dir(args.annotation_dir).empty:
+    from samovar.annotation_io import annotation_csv_paths
+    if not has_profiles or annotation_csv_paths(args.annotation_dir):
         published = _run_annotator_compare(args, config, viz)
     return _finish_annotator_scores(args.output_dir, viz, published)

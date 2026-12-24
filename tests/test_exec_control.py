@@ -687,7 +687,7 @@ def test_legacy_model_signature_stays_strict_until_actual_refit(tmp_path):
     scoring.write_text('consensus: {strategy: mean}\n')
     assert not should_skip(tmp_path, 'reprofile')
     mark_done(tmp_path, 'reprofile')  # the pipeline writes this after fitting
-    assert json.loads(signature.read_text())['version'] == 2
+    assert json.loads(signature.read_text())['version'] == 3
     assert should_skip(tmp_path, 'reprofile')
     source.write_text('seq,taxID_a,true\nr0,9606,9606\n')
     assert not should_skip(tmp_path, 'reprofile')

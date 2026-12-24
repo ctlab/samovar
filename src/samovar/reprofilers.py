@@ -252,13 +252,13 @@ def load_initial_tables(directory: Optional[PathLike]) -> Dict[str, pd.DataFrame
     each ``sample`` value becomes its own table and that column is dropped,
     matching files laid out as ``S1.csv`` and ``S2.csv``.
     """
-    tables = load_csv_tables(directory)
+    tables = {p.stem: read_csv_memmap(p) for p in iter_annotation_csvs(directory)}
     if tables or not directory:
         return tables
     root = Path(directory)
     if not root.is_dir():
         return {}
-    for path in sorted(root.glob("combined_annotation_table*.csv")):
+    for path in iter_annotation_csvs(root, skip_prefixes=()):
         frame = read_csv_memmap(path)
         if frame is None or frame.empty:
             continue
@@ -280,14 +280,15 @@ def iter_annotation_csvs(
     *,
     skip_prefixes: Sequence[str] = ("combined_annotation_table",),
 ):
-    """CSV paths under ``directory``, one name at a time. Nothing is parsed."""
+    """Annotation CSV paths under ``directory``, validated from headers only."""
     if not directory:
         return
     root = Path(directory)
     if not root.is_dir():
         return
     skip = tuple(skip_prefixes)
-    for path in sorted(root.glob("*.csv")):
+    from samovar.annotation_io import annotation_csv_paths
+    for path in annotation_csv_paths(root):
         if any(path.name.startswith(prefix) for prefix in skip):
             continue
         yield path
@@ -333,6 +334,9 @@ def stream_profile_csv(
         written += len(result)
     if first:
         pd.DataFrame().to_csv(dest, index=False)
+    else:
+        from samovar.annotation_io import write_annotation_artifact
+        write_annotation_artifact(dest, 'prediction', written)
     return written
 
 
@@ -357,41 +361,44 @@ def stream_profile_dir(
     features_df=None,
     classify_unclassified: bool = False,
     samples=None,
-) -> int:
+) -> List[Path]:
     """Apply ``model`` to each initial CSV and release it before the next file."""
     dest = Path(output_dir)
+    if Path(initial_dir).resolve() == dest.resolve():
+        raise ValueError("Initial annotations and prediction outputs need different directories")
     dest.mkdir(parents=True, exist_ok=True)
-    n = 0
+    written = []
     paths = list(iter_annotation_csvs(initial_dir))
     if paths:
         for path in paths:
             if samples is not None:
-                n += _stream_profile_combined(
+                written.extend(_stream_profile_combined(
                     path, model, dest, samples=samples, features_df=features_df,
                     classify_unclassified=classify_unclassified,
-                )
+                ))
                 continue
             stem = _reprofiled_stem(path.stem)
-            stream_profile_csv(
+            count = stream_profile_csv(
                 path,
                 model,
                 dest / f"{stem}.csv",
                 features_df=features_df,
                 classify_unclassified=classify_unclassified,
             )
-            n += 1
-        return n
+            if count:
+                written.append(dest / f"{stem}.csv")
+        return written
     root = Path(initial_dir)
-    for path in sorted(root.glob("combined_annotation_table*.csv")):
-        n += _stream_profile_combined(
+    for path in iter_annotation_csvs(root, skip_prefixes=()):
+        written.extend(_stream_profile_combined(
             path,
             model,
             dest,
             samples=samples,
             features_df=features_df,
             classify_unclassified=classify_unclassified,
-        )
-    return n
+        ))
+    return written
 
 
 def _stream_profile_combined(
@@ -402,10 +409,9 @@ def _stream_profile_combined(
     features_df=None,
     classify_unclassified: bool = False,
     samples=None,
-) -> int:
+) -> List[Path]:
     """Split one combined table by ``sample`` into ``{sample}_reprofiled.csv``."""
-    seen = set()
-    n = 0
+    seen = {}
     model, chunks = _profile_csv_reader(path, model)
     for chunk in chunks:
         if "sample" not in chunk.columns:
@@ -429,10 +435,11 @@ def _stream_profile_combined(
             out = dest / f"{_reprofiled_stem(key)}.csv"
             first = key not in seen
             result.to_csv(out, index=False, mode="w" if first else "a", header=first)
-            seen.add(key)
-            if first:
-                n += 1
-    return n
+            seen[key] = seen.get(key, 0) + len(result)
+    from samovar.annotation_io import write_annotation_artifact
+    for key, rows in seen.items():
+        write_annotation_artifact(dest / f"{_reprofiled_stem(key)}.csv", 'prediction', rows)
+    return [dest / f"{_reprofiled_stem(key)}.csv" for key in seen]
 
 
 def load_regenerated_table(path: Optional[PathLike]) -> pd.DataFrame:
@@ -498,7 +505,7 @@ def _emit_profiles(initial, model, config: Dict[str, Any]):
     src = (config or {}).get("initial_dir")
     if not src:
         return {}, False
-    stream_profile_dir(
+    paths = stream_profile_dir(
         src,
         model,
         (config or {}).get("output_dir") or ".",
@@ -506,7 +513,8 @@ def _emit_profiles(initial, model, config: Dict[str, Any]):
         features_df=features_df,
         classify_unclassified=classify,
     )
-    return {}, True
+    config.setdefault("prediction_paths", []).extend(paths)
+    return {}, bool(paths)
 
 
 def _reprofiled_stem(stem: str) -> str:
@@ -524,6 +532,11 @@ def write_reprofile_result(result: ReprofileResult, output_dir: PathLike) -> Pat
     for stem, table in (result.tables or {}).items():
         name = f"{_reprofiled_stem(stem)}.csv"
         table.to_csv(dest / name, index=False)
+        from samovar.annotation_io import write_annotation_artifact
+        write_annotation_artifact(dest / name, 'prediction', len(table))
+    if result.tables:
+        from samovar.annotation_io import write_prediction_manifest
+        write_prediction_manifest(dest, [dest / f"{_reprofiled_stem(stem)}.csv" for stem in result.tables])
     return dest
 
 
@@ -543,13 +556,14 @@ def apply_saved_reprofiler(
         raise FileNotFoundError(f"trained reprofiler model not found: {src_model}")
     dest = Path(output_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    if not any(iter_annotation_csvs(initial_dir)) and not any(
-        Path(initial_dir).glob("combined_annotation_table*.csv")
-    ):
+    if not any(iter_annotation_csvs(initial_dir, skip_prefixes=())):
         raise FileNotFoundError(f"no initial annotation CSVs under {initial_dir}")
     cfg["output_dir"] = str(dest)
     cfg["initial_dir"] = str(initial_dir)
     _tables, wrote = _emit_profiles(None, str(src_model), cfg)
+    if wrote:
+        from samovar.annotation_io import write_prediction_manifest
+        write_prediction_manifest(dest, cfg['prediction_paths'])
     copied = dest / "trained_model.joblib"
     if src_model.resolve() != copied.resolve():
         shutil.copy2(src_model, copied)
@@ -808,7 +822,7 @@ def _align_ml_tables(regenerated, initial, initial_dir):
             known = set(comparable_contract_names(frames[0].columns))
             paths = list(iter_annotation_csvs(root))
             if not paths:
-                paths = sorted(root.glob("combined_annotation_table*.csv"))
+                paths = list(iter_annotation_csvs(root, skip_prefixes=()))
             for path in paths:
                 try:
                     header = pd.read_csv(path, nrows=0)
@@ -971,7 +985,10 @@ def run_reprofiler(
     config: Optional[Dict[str, Any]] = None,
 ) -> ReprofileResult:
     kind, canon = resolve_reprofiler(name)
+    if initial_dir and Path(initial_dir).resolve() == Path(output_dir).resolve():
+        raise ValueError("Initial annotations and prediction outputs need different directories")
     cfg = attach_reprofiler_flags(canon if kind == "custom" else canon, dict(config or {}))
+    cfg["prediction_paths"] = []
     cfg["output_dir"] = str(output_dir)
     cfg["seed"] = 42 if cfg.get("seed") is None else int(cfg.get("seed"))
     if initial_dir:
@@ -1056,6 +1073,9 @@ def run_reprofiler(
             write_reprofile_result(result, output_dir)
         elif result.model is not None:
             save_model(result.model, str(Path(output_dir) / "trained_model.joblib"))
+        if cfg['prediction_paths']:
+            from samovar.annotation_io import write_prediction_manifest
+            write_prediction_manifest(output_dir, cfg['prediction_paths'])
         try:
             from samovar.feature_importance import maybe_score_reprofiler, resolve_abundance_inputs
 
@@ -1127,38 +1147,45 @@ def _run_cli_reprofiler(
 ) -> ReprofileResult:
     output_dir = Path(config.get("output_dir") or ".")
     output_dir.mkdir(parents=True, exist_ok=True)
-    tmp = output_dir / ".reprofiler_inputs"
-    tmp.mkdir(parents=True, exist_ok=True)
-    regen_path = tmp / "regenerated.csv"
-    gt_dir = tmp / "ground_truth"
-    init_dir = tmp / "initial"
-    gt_dir.mkdir(exist_ok=True)
-    init_dir.mkdir(exist_ok=True)
-    regenerated.to_csv(regen_path, index=False)
-    for stem, table in ground_truth.items():
-        table.to_csv(gt_dir / f"{stem}.csv", index=False)
-    for stem, table in initial.items():
-        table.to_csv(init_dir / f"{stem}.csv", index=False)
-    cmd = [
-        str(path),
-        "--regenerated",
-        str(regen_path),
-        "--ground-truth",
-        str(gt_dir),
-        "--initial",
-        str(init_dir),
-        "-o",
-        str(output_dir),
-    ]
-    extra = list(config.get("extra_argv") or extra_flags_argv(config.get("extra_flags")))
-    cmd.extend(extra)
-    if path.suffix.lower() == ".py":
-        cmd = [sys.executable, *cmd]
-    subprocess.run(cmd, check=True)
-    tables = load_csv_tables(output_dir, skip_prefixes=())
-    model_path = output_dir / "trained_model.joblib"
-    model = str(model_path) if model_path.is_file() else None
-    return ReprofileResult(tables=tables, model=model)
+    from tempfile import TemporaryDirectory
+    scratch = output_dir / '.tmp'
+    scratch.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix='reprofiler_', dir=scratch) as temporary:
+        tmp = Path(temporary)
+        prediction_dir = tmp / "predictions"
+        prediction_dir.mkdir()
+        regen_path = tmp / "regenerated.csv"
+        gt_dir = tmp / "ground_truth"
+        init_dir = tmp / "initial"
+        gt_dir.mkdir(exist_ok=True)
+        init_dir.mkdir(exist_ok=True)
+        regenerated.to_csv(regen_path, index=False)
+        for stem, table in ground_truth.items():
+            table.to_csv(gt_dir / f"{stem}.csv", index=False)
+        for stem, table in initial.items():
+            table.to_csv(init_dir / f"{stem}.csv", index=False)
+        cmd = [
+            str(path),
+            "--regenerated",
+            str(regen_path),
+            "--ground-truth",
+            str(gt_dir),
+            "--initial",
+            str(init_dir),
+            "-o",
+            str(prediction_dir),
+        ]
+        extra = list(config.get("extra_argv") or extra_flags_argv(config.get("extra_flags")))
+        cmd.extend(extra)
+        if path.suffix.lower() == ".py":
+            cmd = [sys.executable, *cmd]
+        subprocess.run(cmd, check=True)
+        from samovar.annotation_io import annotation_csv_paths
+        tables = {p.stem: read_csv_memmap(p) for p in annotation_csv_paths(prediction_dir)}
+        model_path = prediction_dir / "trained_model.joblib"
+        import joblib
+        model = joblib.load(model_path) if model_path.is_file() else None
+        return ReprofileResult(tables=tables, model=model)
 
 
 def load_reprofiler_config(path: Optional[PathLike]) -> Dict[str, Any]:

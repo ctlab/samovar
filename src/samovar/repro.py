@@ -825,6 +825,10 @@ def export_run(
                 models = source_root / 'reprofiled_annotations'
                 if models.is_dir():
                     for artifact in models.iterdir():
+                        if artifact.name == '.predictions.json' or (
+                            artifact.name.endswith('.artifact.json') and artifact.name != 'resampled_training_table.artifact.json'
+                        ):
+                            continue  # Prediction CSVs are not included in this model-only payload.
                         if artifact.suffix in {'.json', '.joblib'} or artifact.name == 'resampled_training_table.csv':
                             _copy_tree(artifact, portable / 'reprofiled_annotations' / artifact.name)
                 _rewrite_paths(portable, [source_root], portable)

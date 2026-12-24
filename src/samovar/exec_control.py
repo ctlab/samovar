@@ -376,11 +376,17 @@ def should_skip(output_dir: PathLike, name: str, redo: Optional[bool] = None) ->
         if signature.is_file():
             saved = json.loads(signature.read_text())
             version = saved.get('version')
-            if version not in (1, 2):
+            if version not in (1, 2, 3):
                 raise ValueError('Unsupported model checkpoint schema; rerun reprofile with --redo')
             # Legacy hashes cannot reveal the old report settings. Keep v1
             # strict until a real fit writes the new dependency signature.
-            if saved != _model_signature(as_path(output_dir), version=version):
+            try:
+                current = _model_signature(as_path(output_dir), version=version)
+                _prediction_signature(as_path(output_dir))
+            except ValueError as exc:
+                print(f'Invalid reprofile checkpoint: {exc}', file=sys.stderr)
+                current = None
+            if saved != current:
                 clear_checkpoints(output_dir, 'reprofile')
                 clear_checkpoints(output_dir, 'viz_reprofiled')
                 return False
@@ -390,14 +396,35 @@ def should_skip(output_dir: PathLike, name: str, redo: Optional[bool] = None) ->
     )
 
 
-def _model_signature(root: Path, *, version: int = 2) -> dict:
+def _prediction_signature(root: Path) -> dict:
+    """Trust completed writer row counts only while CSV schema/stamps still match."""
+    import pandas as pd
+    from samovar.annotation_io import annotation_csv_paths, validate_prediction_artifact
+
+    folder = root / 'reprofiled_annotations'
+    paths = annotation_csv_paths(folder)
+    if not paths and any(folder.glob('*.joblib')) and any((root / 'initial_annotations').glob('*.csv')):
+        raise ValueError('Missing prediction CAT; rerun reprofile')
+    result = {}
+    for path in paths:
+        marker = path.with_suffix('.artifact.json')
+        if not marker.is_file():
+            raise ValueError(f'Prediction CAT lacks a completed row manifest: {path}; rerun reprofile')
+        info = json.loads(marker.read_text())
+        header = list(pd.read_csv(path, nrows=0).columns)
+        validate_prediction_artifact(path, info, header)
+        result[str(path.relative_to(root))] = info
+    return result
+
+
+def _model_signature(root: Path, *, version: int = 3) -> dict:
     """Fast model/config lineage check; never hash large CAT or model files."""
     configs = {}
     for filename in ('config_reprofiling.yaml', 'config_scoring.yaml'):
         path = root / '.log' / 'configs' / filename
         if path.is_file():
             body = path.read_bytes()
-            if version == 2 and filename == 'config_scoring.yaml':
+            if version >= 2 and filename == 'config_scoring.yaml':
                 import yaml
                 settings = yaml.safe_load(body) or {}
                 # These policies only read annotations to produce reports.
@@ -413,8 +440,11 @@ def _model_signature(root: Path, *, version: int = 2) -> dict:
         files += list((root / (stage + '_profiles')).glob('*.csv'))
     files += list((root / 'reprofiled_annotations').glob('*.joblib'))
     files += list((root / 'reprofiled_profiles').glob('*.json'))
-    return {'version': version, 'configs': configs,
-            'files': {str(path.relative_to(root)): [path.stat().st_size, path.stat().st_mtime_ns] for path in files}}
+    result = {'version': version, 'configs': configs,
+              'files': {str(path.relative_to(root)): [path.stat().st_size, path.stat().st_mtime_ns] for path in files}}
+    if version >= 3:
+        result['predictions'] = _prediction_signature(root)
+    return result
 
 
 def mark_done(output_dir: PathLike, name: str) -> Path:
@@ -864,6 +894,9 @@ def startpoint_gaps(
                 gaps.append("typed profiles under outdir/regenerated_profiles")
         return gaps
     if start_s == "viz_reprofiled":
+        if (checkpoint_dir(root) / 'reprofile.done').is_file() and not should_skip(root, 'reprofile'):
+            gaps.append('valid reprofile outputs (rerun reprofile)')
+            return gaps
         if not _has_csv_tables(root / "reprofiled_annotations"):
             gaps.append("annotation CSVs under outdir/reprofiled_annotations")
         return gaps

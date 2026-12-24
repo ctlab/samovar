@@ -1023,3 +1023,123 @@ def test_prepare_redraw_keeps_successful_styles_on_failure(tmp_path, monkeypatch
         score_views.redraw_stage(plots, styles)
     assert previous.read_bytes() == before
     assert (plots / 'views/cnsplots/binning_scores-1.png').stat().st_size > 0
+
+
+@pytest.mark.parametrize('failure', [None, 'render', 'memory'])
+def test_prediction_cat_and_checkpoint_survive_training_csv_and_scoring(tmp_path, monkeypatch, failure):
+    from samovar.annotation_io import write_annotation_artifact
+    from samovar.exec_control import mark_done, should_skip
+    from samovar.profile_pipeline import stage_tables
+
+    ann = tmp_path / 'reprofiled_annotations'
+    ann.mkdir()
+    count = 20_003
+    source = ann / 'combined_annotation_table.csv'
+    pd.DataFrame({'seq': [f'r{i}' for i in range(count)], 'sample': ['01'] * count,
+                  'taxID_raw': [562] * count, 'taxid_SAMOVAR': [562] * count,
+                  'true': [562] * count}).to_csv(source, index=False)
+    training = ann / 'resampled_training_table.csv'
+    pd.DataFrame({'seq': ['training'], 'sample': ['synthetic'], 'taxID_raw': [9606],
+                  'draw_id': ['g:0'], 'source_row': ['regen:0'], 'resampling_group': ['g'],
+                  'true': [9606]}).to_csv(training, index=False)
+    write_annotation_artifact(source, 'prediction', count)
+    write_annotation_artifact(training, 'training', 1)
+    checkpoint = mark_done(tmp_path, 'reprofile')
+    original, stamp, done = source.read_bytes(), source.stat().st_mtime_ns, checkpoint.read_bytes()
+    read_csv = pd.read_csv
+
+    def bounded_read(path, *args, **kwargs):
+        if Path(path) == source:
+            assert kwargs.get('nrows') == 0 or kwargs.get('chunksize')
+        return read_csv(path, *args, **kwargs)
+
+    monkeypatch.setattr(pd, 'read_csv', bounded_read)
+    if failure == 'render':
+        def fail(*args, **kwargs):
+            raise RuntimeError('render failure')
+        monkeypatch.setattr('samovar.viz_annotation.viz_annotation', fail)
+    kwargs = dict(annotation_dir=str(ann), output_dir=str(tmp_path / 'plots'),
+                  csv_file=str(source), metrics_sample=0 if failure == 'memory' else 37,
+                  mem_mb=1 if failure == 'memory' else 1024, rank='taxid',
+                  style='altair', published=set())
+    if failure:
+        with pytest.raises((RuntimeError, ValueError), match='render failure|memory budget'):
+            compare_annotations(**kwargs)
+    else:
+        sampled = compare_annotations(**kwargs)
+        assert len(sampled) == 37 and set(sampled['sample']) == {'01'}
+        assert 'draw_id' not in sampled and set(sampled['taxID_SAMOVAR']) == {562}
+        repeat = read_annotation_dir(ann, max_rows=37, seed=42)
+        assert sampled['seq'].tolist() == repeat['seq'].tolist()
+        scores = read_csv(tmp_path / 'plots/quality_scores.csv')
+        assert set(scores['n_input_rows']) == {count}
+        tables, _ = stage_tables(tmp_path, 'reprofiled')
+        assert tables['SAMOVAR']['N_01'].sum() == count
+        assert tables['raw']['N_01'].sum() == count
+    assert source.read_bytes() == original and source.stat().st_mtime_ns == stamp
+    assert checkpoint.read_bytes() == done and should_skip(tmp_path, 'reprofile')
+    source.write_bytes(original[:original.index(b'\n', original.index(b'\n') + 1) + 1])
+    with pytest.raises(ValueError, match='integrity changed'):
+        compare_annotations(str(ann), types=(), rank='taxid')
+    from samovar.exec_control import check_startpoint
+    assert 'valid reprofile outputs (rerun reprofile)' in check_startpoint(
+        tmp_path, start='viz_reprofiled', end='viz_reprofiled')
+    assert not should_skip(tmp_path, 'reprofile')
+    assert not checkpoint.exists()
+
+
+def test_scoring_subset_keeps_distant_paired_mates_together(tmp_path):
+    count = 20_003
+    ids = [f'p{i}/1' for i in range(count)] + [f'p{i}/2' for i in range(count)]
+    pd.DataFrame({'seq': ids, 'sample': ['s'] * len(ids), 'taxID_a': [562] * len(ids)}).to_csv(
+        tmp_path / 'combined_annotation_table.csv', index=False)
+    subset = read_annotation_dir(tmp_path, max_rows=31, seed=7)
+    assert 31 <= len(subset) <= 32
+    fragments = subset['seq'].str.replace(r'/[12]$', '', regex=True).value_counts()
+    assert (fragments == 2).all()
+
+
+def test_scoring_preserves_a_borrowed_prediction_symlink(tmp_path):
+    ann = tmp_path / 'reprofiled_annotations'
+    ann.mkdir()
+    saved = tmp_path / 'preserved.csv'
+    saved.write_text('seq,sample,taxid_SAMOVAR\na,s,562\nb,s,4932\n')
+    source = ann / 'combined_annotation_table.csv'
+    source.symlink_to(saved)
+    original = saved.read_bytes()
+    data = compare_annotations(str(ann), csv_file=str(source), metrics_sample=1,
+                               types=(), rank='taxid')
+    assert len(data) == 1 and source.is_symlink() and saved.read_bytes() == original
+
+
+def test_streamed_sampling_keeps_full_sample_consensus_confidence(tmp_path, monkeypatch):
+    ann = tmp_path / 'annotations'
+    ann.mkdir()
+    source = ann / 'combined_annotation_table.csv'
+    frame = pd.DataFrame({'seq': ['a', 'b', 'c', 'd', 'e'], 'sample': ['s'] * 5,
+                          'taxID_one': [562] * 5, 'taxID_two': [4932] * 5,
+                          'true': [562, None, 562, 562, 562]})
+    frame.to_csv(source, index=False)
+    selected = read_annotation_dir(ann, max_rows=1, seed=7)['seq'].iloc[0]
+    frame['taxID_one_confidence'] = frame['seq'].map(lambda x: .1 if x == selected else .9)
+    frame['taxID_two_confidence'] = 1 - frame['taxID_one_confidence']
+    frame.to_csv(source, index=False)
+    read_csv = pd.read_csv
+
+    def one_row_chunks(path, *args, **kwargs):
+        if Path(path) == source and kwargs.get('chunksize'):
+            kwargs['chunksize'] = 1
+        return read_csv(path, *args, **kwargs)
+
+    monkeypatch.setattr(pd, 'read_csv', one_row_chunks)
+    policy = dict(strategy='mean', confidence={
+        col: dict(scale='probability', calibration='same') for col in ('taxID_one', 'taxID_two')})
+    plots = tmp_path / 'plots'
+    compare_annotations(str(ann), output_dir=str(plots), metrics_sample=1, seed=7,
+                        rank='taxid', consensus=policy, style='altair', published=set())
+    decisions = pd.read_csv(plots / 'consensus_assignments.csv')
+    assert decisions['seq'].tolist() == [selected]
+    assert decisions['taxID_consensus'].tolist() == [562]
+    context = pd.read_csv(plots / 'consensus_confidence.csv').set_index('output')
+    assert set(context['n_context']) == {5} and set(context['n_observed']) == {5}
+    assert context.loc['taxID_one', 'mean_confidence'] == pytest.approx(.74)

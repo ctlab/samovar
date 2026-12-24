@@ -310,7 +310,7 @@ class StreamedInitial:
             paths = list(iter_annotation_csvs(directory))
             self.combined = not paths
             if self.combined:
-                paths = sorted(Path(directory).glob('combined_annotation_table*.csv'))
+                paths = list(iter_annotation_csvs(directory, skip_prefixes=()))
             self.sources = []
             for path in paths:
                 header = pd.read_csv(path, nrows=0)
@@ -633,6 +633,8 @@ def save_resampling(result: Mapping[str, Any], output_dir) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     table = result["table"]
     table.to_csv(destination / "resampled_training_table.csv", index=False)
+    from samovar.annotation_io import write_annotation_artifact
+    write_annotation_artifact(destination / "resampled_training_table.csv", 'training', len(table))
     report = {key: value for key, value in result.items() if key != "table"}
     (destination / "resampling.json").write_text(
         json.dumps(report, indent=2, sort_keys=True),

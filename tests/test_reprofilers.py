@@ -149,6 +149,10 @@ def test_resampled_cat_is_the_saved_tbml_training_artifact(tmp_path, monkeypatch
 
         monkeypatch.setattr(pd, "read_csv", bounded_read)
     output = tmp_path / "resampled"
+    output.mkdir()
+    stale = output / 'combined_annotation_table.csv'
+    pd.DataFrame({'seq': ['old'], 'sample': ['stale'], 'taxid_SAMOVAR': [999]}).to_csv(stale, index=False)
+    original_stale = stale.read_bytes()
     result = run_reprofiler(
         "rf",
         regenerated=regenerated,
@@ -181,6 +185,10 @@ def test_resampled_cat_is_the_saved_tbml_training_artifact(tmp_path, monkeypatch
             },
         },
     )
+    from samovar.annotation_io import read_annotation_dir
+    current = read_annotation_dir(output)
+    assert len(current) == 8 and set(current['sample']) == {'s1', 's2'}
+    assert stale.read_bytes() == original_stale
     table = pd.read_csv(output / "resampled_training_table.csv")
     assert len(table) == 16
     assert table["draw_id"].is_unique

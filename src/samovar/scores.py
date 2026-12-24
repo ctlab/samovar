@@ -173,6 +173,16 @@ def normalize_consensus_config(settings=None) -> dict:
     return out
 
 
+def _confidence_values(frame, column, declarations):
+    info = declarations.get(column, {})
+    bound = str(column) + '_confidence'
+    values = (pd.to_numeric(frame[bound], errors='coerce').astype(float)
+              if info and bound in frame else pd.Series(np.nan, index=frame.index))
+    if info.get('scale') == 'percent':
+        values = values / 100
+    return values.where(np.isfinite(values) & values.between(0, 1))
+
+
 def _consensus_confidence(frame, columns, policy):
     """Normalize internal confidence and summarize the full sample without truth."""
     samples = (frame['sample'].astype('string').fillna('') if 'sample' in frame
@@ -183,13 +193,15 @@ def _consensus_confidence(frame, columns, policy):
     for j, col in enumerate(columns):
         info = policy.get('confidence', {}).get(col, {})
         calibrations.append(info.get('calibration', ''))
-        bound = str(col) + '_confidence'
-        values = (pd.to_numeric(frame[bound], errors='coerce').astype(float)
-                  if info and bound in frame else pd.Series(np.nan, index=frame.index))
-        if info.get('scale') == 'percent':
-            values = values / 100
-        values = values.where(np.isfinite(values) & values.between(0, 1))
+        values = _confidence_values(frame, col, policy.get('confidence', {}))
         local[:, j] = values.to_numpy(dtype=float, na_value=np.nan)
+        full_context = frame.attrs.get('consensus_confidence_context')
+        if full_context is not None:
+            entries = [row for row in full_context if row['output'] == col]
+            summary = pd.DataFrame(entries).set_index('sample') if entries else pd.DataFrame(columns=['mean_confidence'])
+            means[:, j] = samples.map(summary['mean_confidence']).to_numpy(dtype=float, na_value=np.nan)
+            context.extend(entries)
+            continue
         summary = values.groupby(samples, sort=True).agg(['mean', 'count', 'size'])
         means[:, j] = samples.map(summary['mean']).to_numpy(dtype=float, na_value=np.nan)
         for sample, row in summary.iterrows():
@@ -1182,24 +1194,24 @@ def _fragment_units(frame, id_col, true_col: str, pred_col: str, sample_col: str
         grouped.setdefault(key, []).append({**item, "mate": mate})
     for key in order:
         bucket = grouped[key]
-        sample = bucket[0]["sample"]
-        if key[0] == "se":
-            if len(bucket) > 1:
-                rows.append({"sample": sample, "unit": "read", "label": "unscorable", "reason": "duplicate read id"})
-            else:
-                rows.append({**bucket[0], "unit": "read", "label": None, "reason": ""})
-            continue
-        mates = {item["mate"] for item in bucket}
-        if mates != {"1", "2"} or any(sum(item["mate"] == side for item in bucket) != 1 for side in "12"):
-            reason = "missing mate" if mates < {"1", "2"} else "duplicate read id"
-            rows.append({"sample": sample, "unit": "fragment", "label": "unscorable", "reason": reason})
-            continue
-        first, second = bucket
-        if str(first["true"]) != str(second["true"]) or str(first["pred"]) != str(second["pred"]):
-            rows.append({"sample": sample, "unit": "fragment", "label": "unscorable", "reason": "paired mates disagree"})
-            continue
-        rows.append({**first, "unit": "fragment", "label": None, "reason": ""})
+        mates = {side: sum(item['mate'] == side for item in bucket) for side in ('1', '2')}
+        consistent = len({(str(item['true']), str(item['pred'])) for item in bucket}) == 1
+        rows.append(_fragment_unit(bucket[0]['sample'], key[0] == 'pe', len(bucket), mates,
+                                   bucket[0]['true'], bucket[0]['pred'], consistent))
     return rows
+
+
+def _fragment_unit(sample, paired, count, mates, truth, pred, consistent):
+    reason = ''
+    if not paired and count > 1:
+        reason = 'duplicate read id'
+    elif paired:
+        if count != 2 or mates != {'1': 1, '2': 1}:
+            reason = 'missing mate' if not all(mates.values()) else 'duplicate read id'
+        elif not consistent:
+            reason = 'paired mates disagree'
+    return dict(sample=sample, unit='fragment' if paired else 'read', true=truth, pred=pred,
+                label='unscorable' if reason else None, reason=reason)
 
 
 def score_rank_fragments(
@@ -1220,27 +1232,30 @@ def score_rank_fragments(
     if truth_col not in frame.columns or pred_col not in frame.columns:
         raise ValueError("profile input has no read-level labels")
     units = _fragment_units(frame, id_col if id_col in frame.columns else None, truth_col, pred_col, sample_col)
+    return _score_rank_units(units, tree, rank=rank, tool=tool, truth_source=truth_source,
+                             taxonomy=taxonomy, taxonomy_version=taxonomy_version)
+
+
+def _score_rank_units(units, tree, *, rank, tool, truth_source, taxonomy, taxonomy_version):
+    from functools import lru_cache
+
+    classify = lru_cache(maxsize=65536)(lambda true, pred: classify_call(tree, true, pred, rank))
     by_sample = {}
     for unit in units:
-        by_sample.setdefault(unit["sample"], []).append(unit)
+        counts, reasons, names = by_sample.setdefault(
+            unit['sample'], ({name: 0 for name in ('tp', 'vp', 'fn', 'fp', 'unscorable')}, {}, set()))
+        names.add(unit['unit'])
+        label, reason = ((unit['label'], unit['reason']) if unit['label'] == 'unscorable'
+                         else classify(str(unit['true']), str(unit['pred'])))
+        counts[label] += 1
+        if reason:
+            reasons[reason] = None
     if not by_sample:
-        by_sample[""] = []
+        by_sample[''] = ({name: 0 for name in ('tp', 'vp', 'fn', 'fp', 'unscorable')}, {}, set())
     scored = []
-    for sample, group in by_sample.items():
-        counts = {name: 0 for name in ("tp", "vp", "fn", "fp", "unscorable")}
-        reasons = []
-        names = {unit["unit"] for unit in group}
-        unit_name = "mixed" if len(names) > 1 else (next(iter(names)) if names else "read")
-        for unit in group:
-            if unit["label"] == "unscorable":
-                counts["unscorable"] += 1
-                if unit["reason"]:
-                    reasons.append(unit["reason"])
-                continue
-            label, reason = classify_call(tree, unit["true"], unit["pred"], rank)
-            counts[label] += 1
-            if reason:
-                reasons.append(reason)
+    for sample, (counts, reason_set, names) in by_sample.items():
+        reasons = list(reason_set)
+        unit_name = 'mixed' if len(names) > 1 else (next(iter(names)) if names else 'read')
         total = counts["tp"] + counts["vp"] + counts["fn"] + counts["fp"]
         ppv = counts["tp"] / (counts["tp"] + counts["fp"]) if counts["tp"] + counts["fp"] else None
         sensitivity = counts["tp"] / total if total else None
@@ -1285,6 +1300,52 @@ def score_rank_fragments(
     return scored
 
 
+def _stream_rank_scores(directory, tree, *, rank, version, scratch):
+    import sqlite3
+    import tempfile
+    from contextlib import closing
+    from pathlib import Path
+    from samovar.annotation_io import annotation_csv_paths, iter_annotation_chunks
+    from samovar.annotation_columns import is_tax_column
+    from samovar.seqio import strip_mate_suffix
+
+    paths = annotation_csv_paths(directory)
+    if not any('true' in pd.read_csv(path, nrows=0) for path in paths):
+        return []
+    Path(scratch).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='rank_scores_', dir=scratch) as temporary:
+        with closing(sqlite3.connect(str(Path(temporary) / 'fragments.sqlite'))) as db:
+            db.execute('PRAGMA cache_size=-8192')
+            db.execute('CREATE TABLE calls(tool TEXT,sample TEXT,base TEXT,paired INTEGER,mate TEXT,truth TEXT,pred TEXT,n INTEGER,PRIMARY KEY(tool,sample,base,paired,mate,truth,pred)) WITHOUT ROWID')
+            tools, offset = set(), 0
+            keep = lambda c: c in {'seq', 'sample', 'true'} or is_tax_column(c)
+            for chunk in iter_annotation_chunks(directory, usecols=keep):
+                columns = [c for c in chunk if is_tax_column(c)]
+                samples = chunk['sample'].astype(str).tolist()
+                truths = chunk.get('true', pd.Series('nan', index=chunk.index)).astype('string').fillna('nan').str.replace(r'^([0-9]+)\.0$', r'\1', regex=True).tolist()
+                ids = (chunk['seq'].fillna('').astype(str).str.strip().str.lstrip('@').str.split().str[0].fillna('').tolist()
+                       if 'seq' in chunk else [str(offset + i) for i in range(len(chunk))])
+                identities = [(strip_mate_suffix(v), int(v.endswith(('/1', '/2'))), v[-1] if v.endswith(('/1', '/2')) else '') for v in ids]
+                for column in columns:
+                    tools.add(column)
+                    preds = chunk[column].astype('string').fillna('nan').str.replace(r'^([0-9]+)\.0$', r'\1', regex=True)
+                    db.executemany('INSERT INTO calls VALUES(?,?,?,?,?,?,?,1) ON CONFLICT(tool,sample,base,paired,mate,truth,pred) DO UPDATE SET n=n+1',
+                                   [(column, sample, *identity, truth, pred)
+                                    for sample, identity, truth, pred in zip(samples, identities, truths, preds)])
+                offset += len(chunk)
+                db.commit()
+            rows = []
+            for tool in sorted(tools):
+                def units():
+                    cursor = db.execute("SELECT sample,base,paired,SUM(n),SUM(CASE WHEN mate='1' THEN n ELSE 0 END),SUM(CASE WHEN mate='2' THEN n ELSE 0 END),MIN(truth),MIN(pred),COUNT(DISTINCT truth),COUNT(DISTINCT pred) FROM calls WHERE tool=? GROUP BY sample,base,paired", (tool,))
+                    for sample, base, paired, count, left, right, truth, pred, truths, preds in cursor:
+                        yield _fragment_unit(sample, paired, count, {'1': left, '2': right}, truth, pred,
+                                             truths == 1 and preds == 1)
+                rows.extend(_score_rank_units(units(), tree, rank=rank, tool=tool,
+                            truth_source='annotation:true', taxonomy='ncbi', taxonomy_version=version))
+    return rows
+
+
 def write_rank_scores(path, rows) -> None:
     import csv
     from pathlib import Path
@@ -1297,7 +1358,7 @@ def write_rank_scores(path, rows) -> None:
         writer.writerows(rows)
 
 
-def report_rank_fragments(frame, output_dir, *, rank="genus", paired_samples=(), style=None, defer=False):
+def report_rank_fragments(frame, output_dir, *, rank="genus", paired_samples=(), style=None, defer=False, annotation_dir=None):
     """Publish the existing rank scorer once for the annotation stage."""
     import hashlib
     import json
@@ -1312,15 +1373,16 @@ def report_rank_fragments(frame, output_dir, *, rank="genus", paired_samples=(),
     tree = KReportTaxonomy.from_taxdump(nodes)
     version = hashlib.sha256(nodes.read_bytes()).hexdigest()[:12]
     rows = []
-    for column in tax_annotator_columns(frame.columns):
-        results = score_rank_fragments(frame, tree, rank=rank, pred_col=column,
-                                       tool=column, truth_source="annotation:true",
-                                       taxonomy_version=version)
-        for row in results:
-            # Combining drops /1 and /2, so the remaining row is the pair's call.
-            if row["sample"] in paired_samples and row["unit"] == "read":
-                row["unit"] = "fragment"
-        rows.extend(results)
+    if annotation_dir is not None:
+        rows = _stream_rank_scores(annotation_dir, tree, rank=rank, version=version,
+                                   scratch=Path(output_dir) / '.tmp')
+    else:
+        for column in tax_annotator_columns(frame.columns):
+            rows.extend(score_rank_fragments(frame, tree, rank=rank, pred_col=column,
+                        tool=column, truth_source='annotation:true', taxonomy_version=version))
+    for row in rows:
+        if row['sample'] in paired_samples and row['unit'] == 'read':
+            row['unit'] = 'fragment'
     if not rows:
         return False
     output = Path(output_dir)
