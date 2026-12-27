@@ -284,3 +284,38 @@ def test_summary_reads_table_selection_and_custom_scores_without_rebuilding(tmp_
     assert "table_selection.json)" in saved_comparisons
     assert not (tmp_path / "multiqc_samovar").exists()
     assert snapshot == {p: p.read_bytes() for p in snapshot}
+
+
+def test_engine_diagnostics_do_not_infer_checkpoint_status(tmp_path):
+    log = _save(tmp_path, 'engine.log',
+                '[checkpoint] run qc_initial\nError in rule toy_job:\n'
+                '    shell:\n        echo private-command\n'
+                'Error in rule <bad>:\nElapsed time: 0:00:00.550354\n'
+                'Elapsed time: arbitrary output\n')
+    summary = _summary(log)
+    assert '| `qc_initial` | unavailable |' in summary
+    assert '| failed |' not in summary
+    assert 'Error in rule `toy_job`' in summary and './engine.log#L2)' in summary
+    assert 'Elapsed time: 0:00:00.550354' in summary and './engine.log#L6)' in summary
+    assert 'private-command' not in summary and '<bad>' not in summary and 'arbitrary output' not in summary
+
+
+def test_summary_respects_invalidated_families_and_saved_sample_ids(tmp_path):
+    from samovar.stage_report import write_stage_report
+
+    plots = tmp_path / 'initial_annotations_plots'
+    _save(plots, 'quality_scores.csv', 'annotator,accuracy\noldread,0.5\n')
+    _save(plots, 'binning_scores.csv', 'tool,ppv\noldbin,1\n')
+    _save(plots, 'profile_quality_scores.csv',
+          'annotator,sample,truth_source,f1\nA,01,fixture,0.75\nA,1,fixture,0\nA,NA,fixture,\n')
+    report = write_stage_report(tmp_path, 'viz_initial')
+    _save(plots, 'quality_scores.csv.stale', 'No current scores\n')
+    _save(plots, 'binning_scores.csv.failed', '')
+    for use_json in (True, False):
+        if not use_json:
+            report.unlink()
+        summary = _summary(tmp_path)
+        assert 'oldread' not in summary and 'oldbin' not in summary
+        for sample, score in [('01', 'f1: 0.75'), ('1', 'f1: 0.0'), ('NA', 'unavailable')]:
+            row, = [line for line in summary.splitlines() if f'sample: {sample};' in line]
+            assert f'| fixture | {score} |' in row

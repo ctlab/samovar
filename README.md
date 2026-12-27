@@ -31,7 +31,14 @@ samovar prepare --input_dir reads --output_dir samovar_out \
     --kraken2-test "kraken2 /path/to/kraken2_db" \
     --kaiju-test "kaiju /path/to/kaiju_db"
 samovar exec --output_dir samovar_out
+samovar summary samovar_out
 ```
+
+`samovar_out/summary.md` shows the latest attempt, saved results and timings
+without rerunning scoring. For a standalone log, `samovar summary saved.log`
+writes `saved.log.summary.md`. Snakemake rule errors and elapsed times link
+to the original lines. A rule error alone does not establish a checkpoint
+failure; without a recorded outcome the checkpoint is `unavailable`.
 
 Find the [ensemble predictions](https://github.com/ctlab/samovar/wiki/Reprofiling) in `samovar_out/reprofiled_annotations/`.
 

@@ -410,7 +410,9 @@ def _read_score_tables(plots: Path, families: Iterable[str] = _SCORE_TABLES) -> 
         if not current_score_table(path):
             continue
         try:
-            result[key] = _table_records(adapter(pd.read_csv(path)))
+            # Sample labels such as 01, 1 and NA must survive both JSON and CSV summaries.
+            table = pd.read_csv(path, converters={"sample": str, "sample_id": str})
+            result[key] = _table_records(adapter(table))
         except Exception:
             continue
     return result

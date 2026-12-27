@@ -19,6 +19,7 @@ from samovar.stage_report import (
     _SCORE_TABLES,
     _is_finite_number,
     _read_score_tables,
+    _stale_score_table,
     multiqc_stage_dir,
     report_dir,
     table_selection_paths,
@@ -27,6 +28,8 @@ from samovar.stage_report import (
 _ATTEMPT_NAME = re.compile(r"([0-9]+)\.[A-Za-z0-9]{8}")
 _PIPELINE_NAME = re.compile(r"samovar(?:_v[0-9]+)?\.sh")
 _MARKER = re.compile(r"\[checkpoint\] (run|skip|done) (\w+)")
+_RULE_ERROR = re.compile(r"Error in rule ([\w.-]+):")
+_ELAPSED = re.compile(r"Elapsed time: (?:\d+ days?, )?\d+:\d{2}:\d{2}(?:\.\d+)?")
 _DISPLAY_ESCAPES = str.maketrans({char: f"&#{ord(char)};" for char in "\\`*_[]~|:!@#&<>"})
 _UNAVAILABLE = ("unavailable", "No saved outcome", None)
 
@@ -169,12 +172,20 @@ def _read_attempt(path: Path) -> tuple[dict, int | None, bool]:
     return stages, rc, main_entered
 
 
-def _log_markers(path: Path) -> dict:
+def _log_markers(path: Path) -> tuple[dict, list[tuple[int, str]]]:
     stages = {}
+    diagnostics = []
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
             for number, line in enumerate(handle, 1):
-                match = _MARKER.fullmatch(line.rstrip("\n"))
+                line = line.rstrip("\n")
+                # A rule failure can be retried. Never infer a checkpoint outcome
+                # or copy arbitrary shell commands from the surrounding log.
+                if error := _RULE_ERROR.fullmatch(line):
+                    diagnostics.append((number, f"Error in rule `{error[1]}`"))
+                elif _ELAPSED.fullmatch(line):
+                    diagnostics.append((number, line))
+                match = _MARKER.fullmatch(line)
                 if match and match[2] in CHECKPOINT_STEPS:
                     kind, stage = match.groups()
                     status, detail = {
@@ -185,7 +196,7 @@ def _log_markers(path: Path) -> dict:
                     stages[stage] = (status, detail, number)
     except OSError:
         pass
-    return stages
+    return stages, diagnostics
 
 
 def _checkpoints(root: Path | None, log: Path | None, base: Path, attempt: Path | None) -> list[str]:
@@ -201,8 +212,13 @@ def _checkpoints(root: Path | None, log: Path | None, base: Path, attempt: Path 
         if not main_entered:
             rows += ["No saved main pipeline start.", ""]
     elif log is not None:
-        stages = _log_markers(log)
+        stages, diagnostics = _log_markers(log)
         rows += ["Checkpoint outcomes are limited to markers in the selected log.", ""]
+        if diagnostics:
+            rows += ["Snakemake log entries (not checkpoint outcomes):", ""]
+            for number, detail in diagnostics:
+                rows.append(f"- {detail} — {_link(log, base, f'line {number}', line=number)}")
+            rows.append("")
     else:
         checkpoint_dir = root / ".log" / "checkpoints"
         stages = {
@@ -246,18 +262,20 @@ def _saved_scores(root: Path, stage: str):
         saved = payload["summary"]
     else:
         saved = {}
+    plots = next((root / name for name in STAGE_DIRS.get(stage, ()) if name.endswith("_plots")), None)
     missing = []
-    for family in _SCORE_TABLES:
+    for family, (filename, _) in _SCORE_TABLES.items():
+        # A retained stage JSON can predate invalidation of the CSV it summarized.
+        if plots is not None and _stale_score_table(plots / filename):
+            continue
         records = _records(saved.get(family))
         if records:
             yield family, source, records
         else:
             missing.append(family)
-    for name in STAGE_DIRS.get(stage, ()):
-        if name.endswith("_plots") and missing:
-            folder = root / name
-            for family, records in _read_score_tables(folder, missing).items():
-                yield family, folder / _SCORE_TABLES[family][0], records
+    if plots is not None and missing:
+        for family, records in _read_score_tables(plots, missing).items():
+            yield family, plots / _SCORE_TABLES[family][0], records
 
 
 def _saved_table_comparisons(root: Path):
