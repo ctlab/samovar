@@ -1,0 +1,3 @@
+schema,annotator,sample,method,truth_source,f1,reason
+profile-v2,example,01,raw,fixture,0.8,
+profile-v2,example,1,raw,,,no reference

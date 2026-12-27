@@ -1,0 +1,3 @@
+schema,annotator,sample,truth_source,accuracy
+read-quality-v2,example,01,fixture,0.75
+read-quality-v2,example,1,fixture,0

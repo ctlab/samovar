@@ -35,4 +35,4 @@ samovar exec --output_dir samovar_out
 
 Find the [ensemble predictions](https://github.com/ctlab/samovar/wiki/Reprofiling) in `samovar_out/reprofiled_annotations/`.
 
-[Examples](examples/README.md) · [Pipeline](https://github.com/ctlab/samovar/wiki/Pipeline) · [Scoring](https://github.com/ctlab/samovar/wiki/How-we-score) · [Adding tools](https://github.com/ctlab/samovar/wiki/Custom-tools-import) · [Wiki](https://github.com/ctlab/samovar/wiki)
+[Examples](examples/README.md) · [Pipeline](https://github.com/ctlab/samovar/wiki/Pipeline) · [Scoring](https://github.com/ctlab/samovar/wiki/How-we-score) · [Plot saved scores](examples/scoring/#render-saved-scores) · [Adding tools](https://github.com/ctlab/samovar/wiki/Custom-tools-import) · [Wiki](https://github.com/ctlab/samovar/wiki)

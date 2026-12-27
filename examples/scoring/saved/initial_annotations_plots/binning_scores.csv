@@ -1,0 +1,3 @@
+schema,tool,sample,rank,truth_source,ppv,sensitivity,f1
+kraken2-rank-v1,example,01,species,fixture,1,0.75,0.8571428571
+kraken2-rank-v1,example,1,species,fixture,0,0,0
