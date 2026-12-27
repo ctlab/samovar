@@ -2936,7 +2936,9 @@ mkdir -p "$XDG_CACHE_HOME"
             materialize = '"$PYTHON_PATH" -m samovar.abundance materialize --output_dir "$out_dir"'
             generated = base_path / "reads_manifest.tsv"
             source = self.pool_source_manifest or self.reads_manifest
-            if (has_read_tools and (base_path / '.generate' / 'generate.sh').is_file()
+            if "cat-bootstrap" in (self.regeneration_modes or [self.regeneration_mode]):
+                materialize += " --from-cat"
+            elif (has_read_tools and (base_path / '.generate' / 'generate.sh').is_file()
                     and (not source or Path(source).resolve() == generated.resolve())):
                 materialize += " --from-annotations"
         abundance_tables = _checkpoint_block("abundance_tables", materialize)

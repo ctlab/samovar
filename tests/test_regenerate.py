@@ -1317,3 +1317,163 @@ def test_regeneration_resume_rejects_changed_plan_and_reference(tmp_path):
     reference.write_text('>ref\nACGTACGT\n')
     with pytest.raises(ValueError, match='reference changed'):
         validate_regeneration_resume(config)
+
+
+def test_cat_bootstrap_draws_fragments_before_counting(tmp_path):
+    frame = pd.DataFrame({
+        "sample": ["A"] * 4 + ["B"] * 4,
+        "seq": list("abcd") * 2,
+        "taxID_a": [1, 2, 3, 4, 5, 6, 7, 8],
+        "taxID_b": [10, 20, 30, 40, 50, 60, 70, 80],
+        "true": [99] * 8,
+    }, index=range(200, 208))
+    before = frame.copy()
+
+    def draw(data, seed, name):
+        return regenerate_annotation_tables(
+            tmp_path, tmp_path / name, {"regeneration_mode": "cat-bootstrap", "seed": seed, "N": 3},
+            data=data,
+        )
+
+    result = draw(frame, 42, "first")
+    assert set(result) == {"a", "b"}
+    a = result["a"].set_index("taxid")
+    b = result["b"].set_index("taxid")
+    b.index = b.index.astype(int) // 10
+    a.index = a.index.astype(int)
+    pd.testing.assert_frame_equal(a, b)
+    assert a.sum().to_dict() == {"N_A": 4, "N_B": 4, "N_A_r2": 4}
+    assert a["N_A"].max() > 1
+    assert a.loc[a.index > 4, ["N_A", "N_A_r2"]].sum().sum() == 0
+    assert a.loc[a.index <= 4, "N_B"].sum() == 0
+    repeat = draw(frame.assign(true=100), 42, "again")
+    pd.testing.assert_frame_equal(result["a"], repeat["a"])
+    assert not draw(frame, 99, "different")["a"].equals(result["a"])
+    pd.testing.assert_frame_equal(frame, before)
+
+
+def test_cat_bootstrap_stage_uses_initial_annotations(tmp_path, toy_annotation_dir):
+    from samovar.regenerate import stage_regenerate_tables
+    from samovar.table_regenerators import UnsupportedTableRegeneratorError
+
+    toy_annotation_dir.rename(tmp_path / "initial_annotations")
+    cfg = {"table_reads_generator": "cat-bootstrap", "seed": 42}
+    actual = stage_regenerate_tables(tmp_path, cfg)
+    expected = regenerate_annotation_tables(tmp_path / "initial_annotations", tmp_path / "check", cfg)
+    assert set(actual) == set(expected) == {"kaiju", "kraken2"}
+    for tool in actual:
+        pd.testing.assert_frame_equal(actual[tool], expected[tool])
+    with pytest.raises(UnsupportedTableRegeneratorError, match="per-fragment"):
+        regenerate_annotation_tables(tmp_path / "initial_abundance", tmp_path / "unsupported", cfg)
+
+
+def test_cat_bootstrap_replicate_uses_only_parent_libraries(tmp_path):
+    from samovar.regenerate import library_templates, community_libraries
+    cfg = {"initial_reads_manifest": _template_manifest(tmp_path, conflict=True),
+           "run_dir": str(tmp_path), "regeneration_mode": "cat-bootstrap"}
+    templates = library_templates(cfg)
+    libraries, origin = community_libraries(cfg, templates, "a_r2")
+    assert origin["source_samples"] == ["a"]
+    assert origin["kind"] == "synthetic"
+    assert all(item["pool"] == "synthetic_a_r2" for item in libraries)
+    assert [item["weight"] for item in libraries] == [item["weight"] for item in templates["a"]]
+
+
+def test_cat_bootstrap_multi_mode_keeps_direct_counts(tmp_path, toy_annotation_dir):
+    from samovar.regenerate import stage_regenerate_tables
+
+    toy_annotation_dir.rename(tmp_path / "initial_annotations")
+    cfg = {"table_reads_generators": ["direct", "cat-bootstrap"], "seed": 42}
+    stage_regenerate_tables(tmp_path, cfg)
+    candidates = tmp_path / "regenerated" / ".regenerated_abundance" / ".table_candidates"
+    direct = pd.read_csv(candidates / "direct" / "kaiju.csv")
+    draw = pd.read_csv(candidates / "cat-bootstrap" / "kaiju.csv")
+    assert direct.set_index("taxid").loc[562, "N_1"] == 2
+    for table in (direct, draw):
+        assert table[["N_1", "N_2"]].sum().tolist() == [3, 2]
+
+
+def test_cat_bootstrap_rejects_replicate_name_collision(tmp_path):
+    frame = pd.DataFrame({"sample": ["a", "a_r2"], "seq": ["x", "y"], "taxID_a": [1, 2]})
+    with pytest.raises(ValueError, match="duplicate sample"):
+        regenerate_annotation_tables(tmp_path, tmp_path / "out",
+                                     {"regeneration_mode": "cat-bootstrap", "N": 3}, data=frame)
+
+
+def test_cat_bootstrap_uses_complete_cat_after_partial_cleanup(tmp_path):
+    from samovar.regenerate import stage_regenerate_tables
+    initial = tmp_path / "initial_annotations"
+    initial.mkdir()
+    frame = pd.DataFrame({"sample": ["01", "02"], "seq": ["x", "y"], "taxID_a": [0, 2]})
+    frame.to_csv(initial / "combined_annotation_table.csv", index=False)
+    frame.iloc[:1].to_csv(initial / "01.annotation.csv", index=False)
+    actual = stage_regenerate_tables(tmp_path, {"regeneration_mode": "cat-bootstrap"})
+    observed = pd.read_csv(tmp_path / "initial_abundance" / "a.csv")
+    for table in (observed, actual["a"]):
+        assert table[["N_01", "N_02"]].sum().tolist() == [0, 1]
+
+
+def test_cat_bootstrap_reserves_even_filtered_manifest_samples(tmp_path):
+    from samovar.config import load_reads_manifest, write_reads_manifest
+    path = _template_manifest(tmp_path)
+    rows = load_reads_manifest(path)
+    for row in rows:
+        if row["sample_id"] == "b":
+            row["sample_id"] = "a_r2"
+    write_reads_manifest(path, rows)
+    cfg = {"regeneration_mode": "cat-bootstrap", "N": 2, "initial_reads_manifest": path}
+    frame = pd.DataFrame({"sample": ["a"], "seq": ["r"], "taxID_a": [1]})
+    with pytest.raises(ValueError, match="conflicts with an initial"):
+        regenerate_annotation_tables(tmp_path, tmp_path / "out", cfg, data=frame)
+
+
+def test_cat_bootstrap_requires_one_row_per_fragment_within_library(tmp_path):
+    frame = pd.DataFrame({"sample": ["a", "a"], "seq": ["@r/1", "r/2"], "taxID_a": [1, 2]})
+    cfg = {"regeneration_mode": "cat-bootstrap"}
+    with pytest.raises(ValueError, match="one row per fragment"):
+        regenerate_annotation_tables(tmp_path, tmp_path / "out", cfg, data=frame)
+    frame["library_id"] = ["L1", "L2"]
+    result = regenerate_annotation_tables(tmp_path, tmp_path / "valid", cfg, data=frame)
+    assert result["a"]["N_a"].sum() == 2
+
+
+def test_cat_bootstrap_does_not_publish_stale_counts(tmp_path):
+    out = tmp_path / "out"
+    frame = pd.DataFrame({"sample": ["A", "A"], "seq": ["a", "b"], "taxID_a": [562, 562]})
+    cfg = {"regeneration_mode": "cat-bootstrap", "seed": 2}
+    regenerate_annotation_tables(tmp_path, out, cfg, data=frame)
+    before = (out / "a.csv").read_bytes()
+    with pytest.raises(ValueError, match="no classified"):
+        regenerate_annotation_tables(tmp_path, out, cfg, data=frame.assign(taxID_a=0))
+    with pytest.raises(ValueError, match="stale tables"):
+        regenerate_annotation_tables(tmp_path, out, cfg, data=frame.rename(columns={"taxID_a": "taxID_b"}))
+    assert (out / "a.csv").read_bytes() == before
+    assert not (out / "b.csv").exists()
+
+
+@pytest.mark.parametrize("source", ["aggregate", "profile", "header-only"])
+def test_cat_bootstrap_unsupported_input_keeps_direct_candidate(tmp_path, source):
+    import json
+    from samovar.abundance import materialize_observed_abundance, regenerated_abundance_dir
+    from samovar.regenerate import stage_regenerate_tables
+
+    observed = tmp_path / "initial_abundance"
+    observed.mkdir()
+    pd.DataFrame({"taxid": [562], "N_A": [7]}).to_csv(observed / "a.csv", index=False)
+    if source == "header-only":
+        initial = tmp_path / "initial_annotations"
+        initial.mkdir()
+        (initial / "combined_annotation_table.csv").write_text("seq,sample,taxID_a\n")
+        (initial / "A.annotation.csv").write_text("seq,sample,taxID_a\nr,A,1\n")
+    if source == "profile":
+        profiles = tmp_path / "initial_profiles"
+        profiles.mkdir()
+        (profiles / ".profiles.json").write_text('{"version": 1, "profiles": []}')
+    materialize_observed_abundance(tmp_path, from_cat=True)
+    with pytest.warns(UserWarning, match="cat-bootstrap.*unsupported"):
+        result = stage_regenerate_tables(tmp_path, {"table_reads_generators": ["cat-bootstrap", "direct"]})
+    assert result["a"]["N_A"].tolist() == [7]
+    selection = regenerated_abundance_dir(tmp_path) / ".table_candidates" / "table_selection.json"
+    report = json.loads(selection.read_text())
+    assert report["winner"] == "direct"
+    assert "cat-bootstrap" in report["unsupported"]

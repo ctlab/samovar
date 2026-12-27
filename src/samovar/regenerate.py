@@ -12,6 +12,7 @@ Modes:
 
 - ``direct`` (aliases: preserve, exact, raw): observed taxID counts,
   same sample names, no generative remodelling.
+- ``cat-bootstrap``: whole-fragment sampling with replacement within each initial sample.
 - ``bootstrap``: column bootstrap of observed sample profiles.
 - ``vae``: latent-factor generative model (FactorAnalysis on log abundances).
 - ``glm``: correlation-aware synthetic communities (Python).
@@ -160,7 +161,7 @@ def cap_generate_genome_rows(
 DIRECT_MODES = frozenset(
     {"direct", "preserve", "none", "exact", "raw", "off", "false", ""}
 )
-GENERATIVE_MODES = frozenset({"glm", "bootstrap", "vae"})
+GENERATIVE_MODES = frozenset({"glm", "bootstrap", "cat-bootstrap", "vae"})
 SAMOVAR_R_MODES = frozenset({"samovar", "r", "boil"})
 CAMISIM_TABLE_MODES = frozenset(
     {"camisim", "camisim-table", "camisim_table", "cami"}
@@ -227,7 +228,7 @@ def normalize_regeneration_mode(mode: Optional[str]) -> str:
         return name
     raise ValueError(
         f"Unknown regeneration_mode={mode!r}. "
-        "Use direct, bootstrap, vae, glm, camisim-table, concat, concat_weighted, "
+        "Use direct, bootstrap, cat-bootstrap, vae, glm, camisim-table, concat, concat_weighted, "
         "sparsedossa2-fit, sparsedossa2-stool, samovar, or an imported "
         "table_reads_generator name (`samovar tools import --type table`)."
     )
@@ -787,6 +788,15 @@ def _regenerate_one_mode(
 
     tables = drop_unclassified_abundance_tables(tables)
     tables = cap_abundance_tables(tables, max_genomes_from_config(local))
+    if mode == "cat-bootstrap":
+        from samovar.abundance import abundance_csv_paths
+        from samovar.annotation_qc import abundance_has_classified_taxa
+
+        if not tables or not all(abundance_has_classified_taxa(t) for t in tables.values()):
+            raise ValueError("cat-bootstrap produced no classified calls for a table")
+        current = {_table_stem(name) for name in tables}
+        if any(path.stem not in current for path in abundance_csv_paths(output_dir)):
+            raise ValueError("cat-bootstrap output contains stale tables; use a fresh output directory")
     _write_abundance_tables(output_dir, tables)
     return tables
 
@@ -1186,6 +1196,15 @@ def community_libraries(config, samples, community, source=None):
     original = sorted(key for key in samples if key != '__explicit__')
     direct = kind == 'builtin' and mode == 'direct'
     parents = [community] if direct else original
+    if kind == 'builtin' and mode == 'cat-bootstrap':
+        parent = community
+        if community not in original:
+            stem, _, suffix = community.rpartition('_r')
+            if stem in original and suffix.isdigit() and int(suffix) >= 2:
+                parent = stem
+        if parent not in original and not template:
+            raise ValueError(f'No initial library template for bootstrap sample {community!r}')
+        parents = [parent]
     if direct and community not in samples and not template:
         raise ValueError(f'Direct community {community!r} has no initial library template')
     selected = [template] if isinstance(template, str) else ['__explicit__'] if template else parents
@@ -1557,10 +1576,21 @@ def stage_regenerate_tables(
 
     root = Path(output_dir)
     observed = observed_abundance_dir(root)
-    if not has_abundance_tables(observed):
-        materialize_observed_abundance(root)
+    from samovar.abundance import input_to_abundance_tables, load_initial_fragments
+    from samovar.table_regenerators import canonical_regeneration_modes
+
+    cfg = dict(config or {})
+    modes = cfg.get("table_reads_generators") or cfg.get("table_reads_generator") or cfg.get("regeneration_mode", "direct")
+    fragments = None
+    if "cat-bootstrap" in canonical_regeneration_modes(modes):
+        fragments = load_initial_fragments(root)
+    if fragments is not None:
+        tables = input_to_abundance_tables(fragments)
+    else:
+        if not has_abundance_tables(observed):
+            materialize_observed_abundance(root)
+        tables = load_abundance_dir(observed)
     dest = regenerated_abundance_dir(root)
-    tables = load_abundance_dir(observed)
     reports = root / "initial_reports"
     tables = filter_classified_abundance_tables(
         tables,
@@ -1568,9 +1598,9 @@ def stage_regenerate_tables(
         fatal_if_none=True,
     )
     write_abundance_dir(observed, tables)
-    return regenerate_annotation_tables(
-        observed, dest, dict(config or {}), select_best=False
-    )
+    if fragments is not None:
+        fragments.abundance_tables = tables
+    return regenerate_annotation_tables(observed, dest, cfg, data=fragments, select_best=False)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
