@@ -317,6 +317,81 @@ def test_exec_control_cli_skip_mark_list(tmp_path):
     assert exec_control_main(["list", str(tmp_path)]) == 0
 
 
+def test_aggressive_only_removes_verified_input_copies(tmp_path, monkeypatch):
+    root = tmp_path / "out"
+    source = tmp_path / "source"
+    source.mkdir()
+    monkeypatch.setenv("SAMOVAR_INPUT_DIR", str(source))
+    initial = root / "initial"
+    initial.mkdir(parents=True)
+    for name in ("copy_R1.fastq", "unique_R1.fastq", "different_R1.fastq"):
+        (initial / name).write_bytes(b"reads")
+    (source / "copy_R1.fastq").write_bytes(b"reads")
+    (source / "different_R1.fastq").write_bytes(b"other")
+    annotations = root / "initial_annotations"
+    annotations.mkdir()
+    (annotations / "combined_annotation_table.csv").write_text("seq,length\n")
+    mark_done(root, "combine_initial")
+    assert cleanup_tmp(root, "aggressive") == [str(initial / "copy_R1.fastq")]
+    assert (source / "copy_R1.fastq").read_bytes() == b"reads"
+    assert (initial / "unique_R1.fastq").exists()
+    assert (initial / "different_R1.fastq").exists()
+
+
+def test_cleanup_levels_and_checkup(tmp_path, capsys):
+    from samovar.exec_control import run_checkup
+
+    def write(rel):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("data\n")
+        return path
+
+    raw = write("initial_reports/a.kmer2.out")
+    sample = write("initial_annotations/a.annotation.csv")
+    reads = write("initial_trimmed/a_R1.fastq")
+    synthetic = write("regenerated/a_R1.fastq")
+    saved = [write(rel) for rel in (
+        "initial/a_R1.fastq", "regenerated/a_R2.fastq.gz", ".hydra/.tmp/config.yaml",
+        "initial_reports/a.profile.csv", "initial_reports/a.profile.csv.profile.json",
+        "initial_reports/a.kraken2.report", "reprofiled_annotations/model.joblib",
+        "initial_annotations/.membership/run/0.tsv", "initial_trimmed/b_R1.fastq",
+        "initial_annotations/combined_annotation_table.csv", ".tmp/reference.fastq.gz",
+    )]
+    (tmp_path / "initial/reference").symlink_to(tmp_path / "initial_trimmed/b_R1.fastq")
+    (tmp_path / "initial_reports/.tmp").symlink_to(tmp_path / ".hydra")
+    (tmp_path / "regenerated_trimmed").symlink_to(tmp_path / "initial")
+    assert not cleanup_tmp(tmp_path, "aggressive")
+    mark_done(tmp_path, "combine_initial")
+    mark_done(tmp_path, "combine_regenerated")
+    assert not cleanup_tmp(tmp_path)
+    assert set(cleanup_tmp(tmp_path, "intermediates")) == {str(raw), str(sample)}
+    assert reads.exists() and synthetic.exists()
+    assert cleanup_tmp(tmp_path, "aggressive") == [str(reads)]
+    write("regenerated_annotations/combined_annotation_table.csv")
+    mark_done(tmp_path, "combine_regenerated")
+    assert cleanup_tmp(tmp_path, "aggressive") == [str(synthetic)]
+    assert not cleanup_tmp(tmp_path, "aggressive")
+    assert all(p.read_text() == "data\n" for p in saved)
+    assert run_checkup(tmp_path, "viz_initial") == 0
+    assert "Intentional cleanup" in capsys.readouterr().out
+    assert run_checkup(tmp_path, "combine_initial") == 1
+    (tmp_path / "initial_annotations/combined_annotation_table.csv").unlink()
+    assert run_checkup(tmp_path, "setup_reads") == 1
+
+
+def test_cleanup_cli_failure_preserves_intermediates(tmp_path):
+    log = tmp_path / ".log"
+    log.mkdir()
+    (log / "samovar.sh").write_text("exit 12\n")
+    scratch = tmp_path / ".tmp"
+    scratch.mkdir()
+    cmd = ["bash", str(REPO / "bin/samovar_exec"), "-o", str(tmp_path), "--cleanup-level"]
+    assert subprocess.run(cmd + ["invalid"]).returncode == 2
+    assert subprocess.run(cmd + ["aggressive"]).returncode == 12
+    assert scratch.exists()
+
+
 def test_cleanup_tmp_removes_scratch_keeps_log(tmp_path):
     (tmp_path / ".log" / "checkpoints").mkdir(parents=True)
     (tmp_path / ".log" / "checkpoints" / "setup_reads.done").write_text("keep\n")
@@ -697,3 +772,84 @@ def test_legacy_model_signature_stays_strict_until_actual_refit(tmp_path):
     signature.write_text(json.dumps(saved))
     with pytest.raises(ValueError, match='Unsupported model checkpoint schema'):
         should_skip(tmp_path, 'reprofile')
+
+
+def test_cleanup_resume_with_positive_regeneration_and_cluster_inputs(tmp_path):
+    import json
+    from samovar.exec_control import regen_reads_status
+
+    def write(name, data):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data)
+        return path
+
+    write(".log/configs/config_init.yaml", json.dumps({"run_config": [
+        {"run_name": "km", "type": "kmer_cluster", "db_path": "."}
+    ]}))
+    trimmed = write("initial_trimmed/s_R1.fastq", "@r\nAC\n+\nII\n")
+    write("initial_annotations/combined_annotation_table.csv", "seq,length\nr,2\n")
+    write("regenerated/.regenerated_abundance/a.csv", "taxid,N_s\n562,1\n")
+    generated = write("regenerated/s_R1.fastq", "@r\nAC\n+\nII\n")
+    table = write("regenerated_annotations/combined_annotation_table.csv", "seq,length\nr,2\n")
+    for step in ("combine_initial", "regenerate_reads", "sort_reads", "qc_generated",
+                 "annotate_regenerated", "combine_regenerated"):
+        mark_done(tmp_path, step)
+    cleanup_tmp(tmp_path, "aggressive")
+    assert trimmed.is_file()
+    assert not generated.exists()
+    assert regen_reads_status(tmp_path) == 0
+    table.unlink()
+    assert regen_reads_status(tmp_path) == 1
+    table.write_text("seq,length\nr,2\n")
+    clear_checkpoints(tmp_path, "qc_generated")
+    assert regen_reads_status(tmp_path) == 1
+    clear_checkpoints(tmp_path)
+    assert regen_reads_status(tmp_path) == 1
+
+
+def test_cleanup_receipt_only_reuses_current_combined_outputs(tmp_path):
+    reads = tmp_path / "initial"
+    reads.mkdir()
+    (reads / "A.fastq").write_text("@a\nACGT\n+\nIIII\n")
+    configs = tmp_path / ".log/configs"
+    configs.mkdir(parents=True)
+    (configs / "config_init.yaml").write_text(
+        f"r1_dir: {reads}\nincremental_annotations: false\n"
+        "run_config:\n  - {run_name: k2, type: kraken2, output_level: read, cmd: kraken2}\n"
+    )
+    reports = tmp_path / "initial_reports"
+    reports.mkdir()
+    report = reports / "A_k2.kraken2.report"
+    report.write_text("report\n")
+    (reports / "A_k2.kraken2.out").write_text("raw\n")
+    cat = tmp_path / "initial_annotations/combined_annotation_table.csv"
+    cat.parent.mkdir()
+    cat.write_text("seq,taxID_k2\na,562\n")
+    mark_done(tmp_path, "annotate_initial")
+    mark_done(tmp_path, "combine_initial")
+    assert cleanup_tmp(tmp_path, "intermediates")
+    with (tmp_path / ".log/cleanup.jsonl").open("a") as stream:
+        stream.write('{"interrupted"')
+    assert should_skip(tmp_path, "annotate_initial")
+    report.unlink()
+    assert not should_skip(tmp_path, "annotate_initial")
+    report.write_text("report\n")
+    mark_done(tmp_path, "combine_initial")
+    assert not should_skip(tmp_path, "annotate_initial")
+
+
+def test_cleanup_blocks_partial_combine_after_redo(tmp_path):
+    raw = tmp_path / "initial_reports"
+    raw.mkdir()
+    (raw / "A_length.length.out").write_text("length\n")
+    (raw / "A_kraken.kraken2.out").write_text("taxid\n")
+    cat = tmp_path / "initial_annotations/combined_annotation_table.csv"
+    cat.parent.mkdir()
+    cat.write_text("seq,taxID_kraken\na,562\n")
+    mark_done(tmp_path, "combine_initial")
+    (tmp_path / ".log/cleanup.jsonl").write_text('{"truncated"')
+    cleanup_tmp(tmp_path, "intermediates")
+    clear_checkpoints(tmp_path)
+    assert exec_control_main(["require", str(tmp_path), "--start", "combine_initial"]) == 1
+    assert (raw / "A_length.length.out").exists()
