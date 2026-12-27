@@ -27,6 +27,7 @@ samovar_boil <- function(samovar_base, N = 1,
 
   # Main ----
   ## Initializing all ----
+  if (identical(samovar_base$preferences$inner_method, "custom")) set.seed(seed)
   if(N < max(length(init_sp), length(init_ab))) N <- max(length(init_sp), length(init_ab))
   pb <- progress_function(N)
 

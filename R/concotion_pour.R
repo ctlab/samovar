@@ -19,6 +19,7 @@
 #' <br>If "compositional", calculated as
 #' <br>P(A|B) = P(A&B|B), and than sampled one of represented conditions of occurence
 #' @param cluster_connection Character (mean, median), or function. The way of cluster connection. If function, way of summarize all samples of species cluster
+#' @param adjacency FALSE or a named adjacency matrix for a single cluster.
 #' @param ... Additional arguments, passed
 #' @example R/examples/preprocessing.R
 #' @export
@@ -31,7 +32,7 @@ concotion_pour <- function(
     inter_model = "gaussian",
     probability_calculation = "oriented", # oriented or simple
     cluster_connection = "mean", # mean_oriented, mean, simple or PCA
-    ...
+    ..., adjacency = FALSE
 ) {
   # Additional functions re-import
   prob_calc <- function(...) prob_calc_general(..., probability_calculation = probability_calculation)
@@ -45,6 +46,12 @@ concotion_pour <- function(
   #df <- samovar_data$data
   min_value <- samovar_data$min_value
   clust_list_raw <- unique(samovar_data$cluster)
+
+  if (!isFALSE(adjacency)) {
+    if (inner_method != "glm" || inter_method != "glm") stop("Custom networks require glm prediction")
+    if (length(clust_list_raw) != 1L) stop("Custom networks require a single cluster")
+    adjacency <- validate_network(adjacency, rownames(samovar_data$data))
+  }
 
   # Remove clusters with 0 length
   clust_list <- c()
@@ -88,12 +95,12 @@ concotion_pour <- function(
         for (j in (i+1):cl_len) {
           Y <- df_cluster[j, ]
           df_pr[j, i] <- prob_calc(X, Y, min_value)
-          df_r2[j, i] <- rsq_calc(X, Y, inner_model)
+          if (isFALSE(adjacency)) df_r2[j, i] <- rsq_calc(X, Y, inner_model)
         }
       }
       if(sum(df_pr) == 0) warning(paste0("May be problems with some species in cluster ", cl,"\nIt is better to re-filter or increase min_size of cluster"))
 
-      Rs_cl[[cl]] <- df_r2 %>% symmetric
+      Rs_cl[[cl]] <- if (isFALSE(adjacency)) symmetric(df_r2) else adjacency
       Pr_cl[[cl]] <- df_pr %>% symmetric
     }
   } else {
@@ -137,7 +144,7 @@ concotion_pour <- function(
     inner_cluster_graph_prob = Pr_cl,
     inter_cluster_graph_prob = Pr_il %>% symmetric,
     preferences = list(
-      inner_method = inner_method,
+      inner_method = if (isFALSE(adjacency)) inner_method else "custom",
       inter_method = inter_method,
       inner_model = inner_model,
       inter_model = inter_model,

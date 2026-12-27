@@ -12,7 +12,8 @@ concotion_pour(
   inter_model = "gaussian",
   probability_calculation = "oriented",
   cluster_connection = "mean",
-  ...
+  ...,
+  adjacency = FALSE
 )
 }
 \arguments{
@@ -40,6 +41,8 @@ concotion_pour(
 \item{cluster_connection}{Character (mean, median), or function. The way of cluster connection. If function, way of summarize all samples of species cluster}
 
 \item{...}{Additional arguments, passed}
+
+\item{adjacency}{FALSE or a named adjacency matrix for a single cluster.}
 }
 \description{
 Samovar network is a 2D-oriented graph with metadata and abundances of species per sample. Oriented graph could be used for network prediction, or for better generation some network could be used as initial (to be implemented)

@@ -48,7 +48,14 @@ samovar_preprocess(
 
 \item{dist_function}{function used for measuring distances between species based on samples}
 
-\item{network}{FALSE or graph that can be used for generation. To be implemented}
+\item{network}{FALSE for standard clustering, or a symmetric nonnegative
+adjacency matrix with zero diagonal and both axes named by retained taxa.
+A callback may instead take trimmed samples by
+taxa before log transformation and return this matrix. \code{\link[=table2samovar]{table2samovar()}}
+stores proportions. Fit \code{\link[=spiec_network]{spiec_network()}} separately on raw counts.
+At least two taxa must remain. All taxa share one
+cluster. Weights order prediction edges, while occurrence probabilities
+still come from observations. Unreachable taxa are not predicted.}
 
 \item{min_cluster_size}{FALSE or minimum number of species per cluster}
 
@@ -84,6 +91,12 @@ Build SAMOVAR object
 Wrapper for SAMOVAR preprocess commands
 }
 \examples{
+x <- example_samovar_data(n_species = 4, n_samples = 8, seed = 1)
+ids <- rownames(x$data)
+g <- matrix(1, length(ids), length(ids), dimnames = list(ids, ids))
+diag(g) <- 0
+model <- samovar_preprocess(x, network = g, plot_log = FALSE)
+samovar_boil(model, N = 2, seed = 7)
 library(samovaR)
 
 # download and prepare data
