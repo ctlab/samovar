@@ -67,6 +67,7 @@ _BUILTIN_ALIASES = {
     "randomforest2": "rfc2",
     "adaboost": "adaboost",
     "ada": "adaboost",
+    "regeneration_chain": "regeneration_chain",
     "linear": "linear",
     "logistic": "linear",
     "logistic_regression": "linear",
@@ -162,7 +163,7 @@ def lookup_reprofiler(name: str) -> list:
     if not key:
         raise MissingReprofilerError(
             "Empty reprofiler name. Import with "
-            "`samovar tools import -n NAME --type ml` or use ensemble|random_forest|rfc2|adaboost|linear."
+            "`samovar tools import -n NAME --type ml` or use ensemble|random_forest|rfc2|adaboost|linear|regeneration_chain."
         )
     tools = iter_tools(load_config())
     spec = tools.get(key)
@@ -295,6 +296,10 @@ def iter_annotation_csvs(
 
 
 def _profile_frame(raw: pd.DataFrame, model, *, features_df, classify_unclassified: bool) -> pd.DataFrame:
+    from samovar.regeneration_chain import RegenerationChain
+    if isinstance(model, RegenerationChain):
+        # The model consumes joint calls and their provenance only.
+        return predict_taxid(raw, model_path=model)
     df = merge_read_features(raw, features_df)
     result = predict_taxid(df, model_path=model)
     if not classify_unclassified:
@@ -350,7 +355,20 @@ def _profile_csv_reader(path, model):
     dtype = {col: str for col, categories in schema.get("features", {}).items()
              if categories is not None}
     dtype.update(sample=str, seq=str)
-    return model, pd.read_csv(path, chunksize=20_000, dtype=dtype)
+    from samovar.regeneration_chain import RegenerationChain
+    reader = pd.read_csv(path, chunksize=20_000, dtype=dtype)
+    if not isinstance(model, RegenerationChain):
+        return model, reader
+
+    from samovar.stage_report import run_config_near
+    sources = run_config_near(Path(path).parent)
+
+    def with_context():
+        for chunk in reader:
+            chunk.attrs["source_tools"] = sources
+            yield chunk
+
+    return model, with_context()
 
 
 def stream_profile_dir(
@@ -560,7 +578,12 @@ def apply_saved_reprofiler(
         raise FileNotFoundError(f"no initial annotation CSVs under {initial_dir}")
     cfg["output_dir"] = str(dest)
     cfg["initial_dir"] = str(initial_dir)
-    _tables, wrote = _emit_profiles(None, str(src_model), cfg)
+    import joblib
+    from samovar.regeneration_chain import RegenerationChain, write_chain_profiles
+    fitted = joblib.load(src_model)
+    _tables, wrote = _emit_profiles(None, fitted, cfg)
+    if wrote and isinstance(fitted, RegenerationChain):
+        write_chain_profiles(cfg['prediction_paths'], dest)
     if wrote:
         from samovar.annotation_io import write_prediction_manifest
         write_prediction_manifest(dest, cfg['prediction_paths'])
@@ -730,6 +753,25 @@ def run_builtin_reprofiler(
     config: Dict[str, Any],
 ) -> ReprofileResult:
     cfg = dict(config or {})
+    if name == "regeneration_chain":
+        import json
+        from samovar.regeneration_chain import RegenerationChain
+
+        flags = argparse.ArgumentParser(prog="regeneration_chain", allow_abbrev=False)
+        flags.add_argument("--min-posterior", type=float, default=0.0)
+        options = flags.parse_args(cfg.get("extra_argv", []))
+        plan = cfg.get("regeneration_plan")
+        if plan is None:
+            source = Path(cfg.get("regenerated_path") or "")
+            parent = source if source.is_dir() else source.parent
+            path = parent.parent / "regenerated/.regeneration.json"
+            if not path.is_file():
+                raise ValueError("regeneration_chain requires a regenerated library manifest and plan")
+            plan = json.loads(path.read_text())
+        model = RegenerationChain.fit(regenerated, plan, minimum=options.min_posterior)
+        tables, wrote = _emit_profiles(initial, model, cfg)
+        return ReprofileResult(tables=tables, model=model, feature_cols=list(model.columns),
+                               extras={"wrote_tables": wrote})
     if str(name or "").lower().replace("-", "_") in {
         "linear",
         "logistic",
@@ -1004,6 +1046,8 @@ def run_reprofiler(
     truth = ground_truth if ground_truth is not None else load_csv_tables(
         ground_truth_dir, skip_prefixes=()
     )
+    if canon == "regeneration_chain" and cfg.get("resampling"):
+        raise ValueError("regeneration_chain needs original, unresampled reference events")
     resampling_report = None
     resampling_initial = initial
     block = cfg.get("resampling") if isinstance(cfg.get("resampling"), dict) else None
@@ -1049,7 +1093,8 @@ def run_reprofiler(
                 init = initial
             else:
                 init = resampling_initial if resampling_initial is not None else load_initial_tables(initial_dir)
-            regen, init = _align_ml_tables(regen, init, initial_dir)
+            if canon != "regeneration_chain":
+                regen, init = _align_ml_tables(regen, init, initial_dir)
             # Use the full fitted vocabulary, including clusters absent from regenerated reads.
             from samovar.kmer_cluster import cluster_levels_for_run
             levels = cluster_levels_for_run(Path(output_dir).parent, regen.columns)
@@ -1073,6 +1118,11 @@ def run_reprofiler(
             write_reprofile_result(result, output_dir)
         elif result.model is not None:
             save_model(result.model, str(Path(output_dir) / "trained_model.joblib"))
+        if canon == "regeneration_chain":
+            from samovar.regeneration_chain import write_chain_profiles
+            paths = cfg['prediction_paths'] or [Path(output_dir) / (_reprofiled_stem(s) + ".csv")
+                                               for s in result.tables]
+            write_chain_profiles(paths, output_dir)
         if cfg['prediction_paths']:
             from samovar.annotation_io import write_prediction_manifest
             write_prediction_manifest(output_dir, cfg['prediction_paths'])
@@ -1237,7 +1287,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--ml",
         dest="reprofiler",
         default=None,
-        help="rfc2 (default)|random_forest|ensemble|adaboost|linear or an imported --type ml name",
+        help="rfc2 (default)|random_forest|ensemble|adaboost|linear|regeneration_chain or an imported --type ml name",
     )
     parser.add_argument("--config", default="", help="config_reprofiling.yaml from prepare")
     parser.add_argument(

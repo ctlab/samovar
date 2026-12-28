@@ -279,7 +279,7 @@ def main():
         default=None,
         help=(
             'ML reprofiler (default: rfc2, 80 trees, confidence 2/3, GPU). '
-            'Also random_forest, ensemble, adaboost, linear, or a name imported with '
+            'Also random_forest, ensemble, adaboost, linear, experimental regeneration_chain, or a name imported with '
             '`samovar tools import --type ml`'
         ),
     )
