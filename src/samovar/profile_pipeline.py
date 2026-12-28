@@ -173,6 +173,10 @@ def _truth_from_true_column(root, stage):
     table = ann.to_abundance().get('truth')
     if table is None:
         return None
+    # Zero is missing regenerated truth, not a reference taxon. As with blank
+    # labels, try the complete read source instead of combining partial sources.
+    if stage == "regenerated" and table["taxid"].astype(str).str.fullmatch("0+").any():
+        return None
     return table, metadata({
         "rank": "taxid",
         "normalization": "all",

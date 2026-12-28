@@ -1094,6 +1094,28 @@ def test_regenerated_profile_scoring_requires_realized_truth(tmp_path):
         score(tmp_path, "regenerated", {})
 
 
+def test_regenerated_partial_zero_truth_requires_an_independent_complete_source(tmp_path):
+    from samovar.profile_pipeline import ground_truths
+
+    cat = tmp_path / "regenerated_annotations" / "combined_annotation_table.csv"
+    cat.parent.mkdir()
+    cat.write_text("seq,sample,true,taxID_tool\nr1,A,101,0\nr2,A,0,102\n")
+    with pytest.raises(ValueError, match="no realized read-level ground truth"):
+        ground_truths(tmp_path, "regenerated", {})
+
+    # An intact post-QC source can recover the entire reference, not a row-wise mix.
+    trimmed = tmp_path / "regenerated_trimmed"
+    trimmed.mkdir()
+    (trimmed / "A.fastq").write_text("@r1|taxid:102\nA\n+\nI\n@r2|taxid:102\nA\n+\nI\n")
+    (source, table, _), = ground_truths(tmp_path, "regenerated", {})
+    assert source == "reads" and table.set_index("taxid")["N_A"].to_dict() == {"102": 2}
+
+    # A zero prediction is an abstention and does not invalidate complete truth.
+    cat.write_text("seq,sample,true,taxID_tool\nr1,A,101,0\nr2,A,102,102\n")
+    (source, table, _), = ground_truths(tmp_path, "regenerated", {})
+    assert source == "per-read" and table.set_index("taxid")["N_A"].to_dict() == {"101": 1, "102": 1}
+
+
 def test_profile_r2_uses_aligned_fractions_and_rejects_zero_variance():
     from samovar.profiles import metadata
     from samovar.scores import profile_scores
