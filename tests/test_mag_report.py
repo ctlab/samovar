@@ -37,7 +37,7 @@ def test_combined_and_reprofiled_tables_keep_mag_sections(tmp_path):
     repro = tmp_path / "reprofiled_annotations"
     repro.mkdir()
     (repro / "s1_reprofiled.csv").write_text(
-        "seq,feat_assembly_0_MAG_ID\na,M1\nb,\n",
+        "seq,taxid_SAMOVAR,feat_assembly_0_MAG_ID\na,562,M1\nb,0,\n",
         encoding="utf-8",
     )
     written = write_mag_mapping_plots(tmp_path)
