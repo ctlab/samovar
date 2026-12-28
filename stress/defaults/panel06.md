@@ -63,3 +63,8 @@ Reject a universal cap recommendation if a source-rich stratum exposes
 substantial losses. The size limit is a separate compressed-download guard.
 Use the paired cache/HTTP check and the original ISS controls. Do not treat
 it as a limit on RAM. Preserve production settings pending external validation.
+
+Development instrumentation note (before transfer): the first parser in
+24166 rejected calls outside the source set. Accept any catalog label,
+including off-source calls. Map the uninformative root to zero for both
+stages. Keep the stipulated reference at K=200 and report whether it binds.
