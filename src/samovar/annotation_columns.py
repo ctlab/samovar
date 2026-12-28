@@ -14,7 +14,7 @@ import pandas as pd
 
 IDENTITY_COLUMNS = frozenset({"seq", "sample", "library_id", "read_id"})
 META_COLUMNS = IDENTITY_COLUMNS | frozenset(
-    {"true", "read_type", "length", "classified", "taxa"}
+    {"true", "read_type", "length", "classified", "taxa", "samovar_posterior", "samovar_emission_variance"}
 )
 DROP_RAW_COLUMNS = frozenset(
     {

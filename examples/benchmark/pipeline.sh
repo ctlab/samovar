@@ -87,7 +87,7 @@ samovar generate \
   --total_reads "$total_reads" \
   --repeat 3 \
   --cores "${SAMOVAR_GENERATE_CORES:-1}"
-samovar prepare \
+samovar prepare --viz-style cnsplots \
   --output_dir "$out" \
   --mode benchmark \
   --cores "$threads" \

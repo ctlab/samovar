@@ -1,149 +1,38 @@
-# SAMOVAR <img src="data/img/logos/logo_stable.png" align="right" width="150" alt="SAMOVAR logo">
-### Metagenomic ensemble taxonomic annotation, cross-validation, and ML re-profiling
+# SAMOVAR <img src="data/img/logos/logo_stable.png" align="right" width="100" alt="SAMOVAR logo">
 
 [![ITMO](https://raw.githubusercontent.com/aimclub/open-source-ops/43bb283758b43d75ec1df0a6bb4ae3eb20066323/badges/ITMO_badge.svg)](https://itmo.ru/)
-[![conda](https://github.com/ctlab/samovar/actions/workflows/python-package.yml/badge.svg?branch=main)](https://github.com/ctlab/samovar/actions/workflows/python-package.yml?label=conda)
-[![stability testing](https://img.shields.io/github/actions/workflow/status/ctlab/samovar/full-integration.yml?label=stability)](https://github.com/ctlab/samovar/actions/workflows/full-integration.yml)
-[![version](https://img.shields.io/badge/version-0.17-blue)](pyproject.toml)
-[![license](https://img.shields.io/github/license/ctlab/samovar)](LICENSE.md)
-[![conda](https://img.shields.io/badge/conda-environment.yml-44A833?logo=anaconda&logoColor=white)](environment.yml)
+[![Installation](https://github.com/ctlab/samovar/actions/workflows/python-package.yml/badge.svg?branch=0.17%2B)](https://github.com/ctlab/samovar/actions/workflows/python-package.yml)
+[![License](https://img.shields.io/github/license/ctlab/samovar)](LICENSE.md)
 
-In metagenomics, we often do not know which tool to use (or, which is much worse - know because they are SOTA). SAMOVAR team try to solve this problem with the automated benchmark based on the real inputed data to include in the model selection process information about the real community properties
+**SAMOVAR helps you choose a metagenomic classifier or reference database for your sample. It can also combine predictions from several classifiers.**
 
-Metagenomic classifiers disagree. SAMOVAR treats **multiple annotators as an ensemble**: it runs them on the same reads, cross-validates calls, regenerates in-silico communities from those calls, and trains a supervised **re-profiler** (SAMOVAR) that combines the tools.
+SAMOVAR uses the initial predictions to estimate which organisms are present and in what proportions. It simulates reads from this community and runs the same classifiers again. The known origins of the simulated reads let SAMOVAR score each classifier and train an ensemble to classify the original reads.
 
-What does the tool do? It gets the metagenome input & taxonomy profiling tools and SAMOVAR that (regenerate artficial metagenomes, evaluate & combine the tools).
-
-We strongly recommend to understand [SAMOVAR main concepts](https://github.com/ctlab/samovar/wiki) before the installation & usage, because the workflow is large & depends on a lot of other different tools
+[![SAMOVAR uses simulated reads with known origins to evaluate classifiers and train an ensemble for the original sample.](data/img/samovar-workflow.png)](data/img/samovar-workflow.svg)
 
 ## Installation
 
-Python 3.10+; **conda is recommended**.
-
 ```bash
-git clone --branch main https://github.com/ctlab/samovar
+git clone --branch 0.17+ https://github.com/ctlab/samovar.git
 cd samovar
 conda env create -f environment.yml
 conda activate samovar
-chmod +x install.sh
-./install.sh full ask
+./install.sh ask
 ```
 
+The [installer](https://github.com/ctlab/samovar/wiki/How-to-install) offers to set up Kraken 2 and Kaiju and run a [small test](examples/smoketest/).
 
-`install.sh` may ask you some questions, like e-mail for the NCBI API. If you use `ask` mode, it will also try to import all supported tools with your guides. The first prompt is short (`conda ENV EXEC`, `base EXEC`, or `no`). A failed import asks again with a full example and does not move on. `./install.sh full ask` then launches the program (`--help`, `-h`, `--version`, or with no arguments) and keeps it when there is output; `--no-check` skips that launch.
+## Quick start
 
-Some tools are optional but are required for some actions. Install them all with:
+Put your FASTQ files in `reads/` and replace the paths below with your [classifier databases](https://github.com/ctlab/samovar/wiki/Built-in-annotators).
 
 ```bash
-./install.sh full
-```
-
-Already-installed extras are reused and written into the install config. More details: [installation wiki](https://github.com/ctlab/samovar/wiki/How-to-install).
-
-The tool main config layout is described in [config wiki](https://github.com/ctlab/samovar/wiki/Configs-&-data).
-
-### Harness
-
-Simply install the new portable SAMOVAR analysis bundle into your current project or ask agent to just do it:
-
-```bash
-bash /path/to/samovar/skills_install.sh --ide auto
-```
-
-Use `--ide codex`, `cursor`, or `claude` if your IDE terminal is not detected.
-
-## Ensemble annotation
-
-Workflow:
-
-1. Annotate real or ISS-simulated reads with every configured tool.
-2. Cross-validate per-read taxIDs across tools and score known read/fragment truth
-   with rank-aware binning metrics. Score sample profiles separately: presence
-   precision/recall/F1/Jaccard and, for quantitative truth, R²/L1/Bray–Curtis.
-   Requested pre-simulation abundance and realized read composition remain
-   separate references.
-3. Re-simulate a community from the annotation table (annotation2iss).
-4. Re-annotate the synthetic reads and train a RandomForest reprofiler (`workflow/ML.py`; AdaBoost only with `--reprofiler adaboost` or `ensemble`; `--gpu` uses cuML on CUDA for RandomForest and logistic regression) that maps tool votes → corrected taxID.
-
-```mermaid
-%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '16px', 'fontFamily': 'arial', 'primaryColor': '#fff', 'primaryTextColor': '#000', 'primaryBorderColor': '#000', 'lineColor': '#000', 'secondaryColor': '#fff', 'tertiaryColor': '#fff'}}}%%
-graph TD
-    subgraph Input
-        A1[FastQ / ISS genomes]
-        A3[Annotator configs]
-    end
-
-    subgraph Ensemble
-        A1 --> C[Initial annotation]
-        A3 --> C
-        C --> CV[Cross-validation]
-        C --> E[Metagenome regeneration]
-        E --> F[Re-annotation]
-    end
-
-    subgraph Re-profiling
-        C --> ML[Train ensemble]
-        F --> ML
-        F --> R
-        ML --> R[SAMOVAR results]
-    end
-```
-
-Each stage have built-in & custom options. Their usage & integration approaches ar described in the [tool wiki](https://github.com/ctlab/samovar/wiki/Custom-tools-import).
-
-## Brief Usage
-
-```bash
-# Generate metagenome (skip for running SAMOVAR on real data as ensemble)
-samovar generate \
-    --genome_dir $SAMOVAR/data/test_genomes/meta \
-    --host_genome $SAMOVAR/data/test_genomes/host/9606.fna \ # optional
-    --output_dir samovar_out
-# -> output: bash script for the in silico generated metagenome
-
-# Prepare workflow & scripts, create generation config
-samovar prepare \
-    --output_dir samovar_out \
-    --kraken2-test "kraken2 $DB_KRAKEN2" \ # format: --NAME "type database_path"
-    --kaiju-test "kaiju $DB_KAIJU"
-# -> output: bash script for the downstream pipeline
-
-# Do SAMOVARing (resumes from `.log/checkpoints`; `--redo` reruns every step)
+samovar prepare --input_dir reads --output_dir samovar_out \
+    --kraken2-test "kraken2 /path/to/kraken2_db" \
+    --kaiju-test "kaiju /path/to/kaiju_db"
 samovar exec --output_dir samovar_out
-# -> pipeline execution
-
-# MultiQC report: optional
-# samovar multiqc --output_dir samovar_out -- --export --interactive
-# -> interactive multiqc report
 ```
 
-### Saved run summary
+Find the [ensemble predictions](https://github.com/ctlab/samovar/wiki/Reprofiling) in `samovar_out/reprofiled_annotations/`.
 
-```bash
-samovar summary samovar_out
-samovar summary 'samovar_out/.log/exec/<attempt-id>/events.tsv'
-samovar summary saved-exec.log
-```
-
-The directory and journal forms write `samovar_out/summary.md` for the latest
-attempt or the selected attempt, respectively. A stand-alone log gets
-`<log-name>.summary.md` alongside it. The report uses saved results and timings;
-it does not rerun scoring.
-
-`exec` appends checkpoint outcomes and exit codes to the journal. Stdout and
-stderr go directly to the caller. `skipped` means a skip was recorded;
-`unavailable` means an outcome or error detail was not saved. Older logs show
-explicit checkpoint markers only; run `prepare` again to enable checkpoint
-events in future executions.
-
-## R package
-
-The optional R generator (`samovar_boil`) lives on the **[`r-package`](https://github.com/ctlab/samovar/tree/r-package)** branch and is **not** part of this tree. Install it with `./install.sh R-package` (requires R + remotes). That command requires the declared samovaR release, currently 1.0.1, and reinstalls an older package such as 1.0.0. It writes a small R driver into `~/.config/samovar/` that only calls exported `samovaR` functions. Generation with an older package stops and names the required version. Then set `regeneration_mode: samovar`.
-
-## References
-
-BibTeX for built-in tools lives in [`cite/`](cite/citations.json) (`cite/*.bib`). Refresh after install with `./install.sh --rebuild-citations 1` if needed (default) or `python -m samovar.citations rebuild`. 
-
-Do not forget to cite every annotator used in the ensemble.
-
-*SAMOVAR itself is now approaching the publication, but have no valid citation.*
+[Examples](examples/README.md) · [Pipeline](https://github.com/ctlab/samovar/wiki/Pipeline) · [Scoring](https://github.com/ctlab/samovar/wiki/How-we-score) · [Adding tools](https://github.com/ctlab/samovar/wiki/Custom-tools-import) · [Wiki](https://github.com/ctlab/samovar/wiki)

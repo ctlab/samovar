@@ -343,6 +343,56 @@ class DirectTableRegenerator(TableRegenerator):
         )
 
 
+class CatBootstrapTableRegenerator(DirectTableRegenerator):
+    """Resample complete fragment calls before reducing them to abundance."""
+
+    def run(self, annotation, metadata, config):
+        from samovar.abundance import annotation_to_abundance_tables, taxid_annotation_columns
+        from samovar.annotation_qc import drop_unclassified_abundance_tables
+        from samovar.regenerate import rng_for, synthetic_sample_names
+
+        frame = annotation.DataFrame
+        if frame.empty or "seq" not in frame or not taxid_annotation_columns(frame):
+            raise UnsupportedTableRegeneratorError("cat-bootstrap requires initial per-fragment taxonomic calls")
+        if getattr(annotation, "profile_metadata", None):
+            raise UnsupportedTableRegeneratorError("cat-bootstrap cannot resample independent profiles")
+        samples = frame["sample"].astype(str) if "sample" in frame else pd.Series("1", index=frame.index)
+        from samovar.seqio import fastq_record_id
+
+        keys = pd.DataFrame({"sample": samples, "seq": frame["seq"].fillna("").map(fastq_record_id)})
+        if "library_id" in frame:
+            keys["library_id"] = frame["library_id"]
+        if keys.duplicated().any():
+            raise UnsupportedTableRegeneratorError("cat-bootstrap requires one row per fragment per sample and library")
+        groups = frame.groupby(samples, sort=True).indices
+        sources = list(groups)
+        names = synthetic_sample_names(sources, config.get("N"))
+        if len(set(names)) != len(names):
+            raise ValueError("cat-bootstrap would produce duplicate sample names")
+        manifest = config.get("initial_reads_manifest")
+        if manifest and Path(manifest).is_file() and len(names) > len(sources):
+            from samovar.config import load_reads_manifest
+            original = {row["sample_id"] for row in load_reads_manifest(manifest)}
+            if original.intersection(names[len(sources):]):
+                raise ValueError("cat-bootstrap replicate conflicts with an initial sample ID")
+        # Reduce each draw immediately so extra replicates do not retain full CATs.
+        counts = {}
+        calls = frame[taxid_annotation_columns(frame)]
+        for idx, name in enumerate(names):
+            source = sources[idx % len(sources)]
+            rows = groups[source]
+            rng = rng_for(config.get("seed", 42), "cat-bootstrap", source, name)
+            selected = rng.choice(rows, size=len(rows), replace=True)
+            draw = calls.iloc[selected].assign(sample=name)
+            for tool, table in annotation_to_abundance_tables(draw).items():
+                counts.setdefault(tool, []).append(table.set_index("taxid"))
+        tables = {
+            tool: pd.concat(parts, axis=1).fillna(0).astype("int64").reset_index()
+            for tool, parts in counts.items()
+        }
+        return super().run(drop_unclassified_abundance_tables(tables), metadata, config)
+
+
 class BootstrapTableRegenerator(TableRegenerator):
     def run(self, annotation, metadata, config):
         _ = metadata
@@ -675,6 +725,7 @@ class ConcatTableRegenerator(TableRegenerator):
 _BUILTIN: Dict[str, type] = {
     "direct": DirectTableRegenerator,
     "bootstrap": BootstrapTableRegenerator,
+    "cat-bootstrap": CatBootstrapTableRegenerator,
     "vae": VaeTableRegenerator,
     "glm": GlmTableRegenerator,
     "samovar": SamovarRTableRegenerator,

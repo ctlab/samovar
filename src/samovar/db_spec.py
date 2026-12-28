@@ -421,12 +421,21 @@ def ready_catalog_database(
     if not path.is_dir():
         return ""
     kind = str(tool or "").strip().lower()
+    if kind == "sylph":
+        indexes = [*path.glob("*.syldb"), *path.glob("*.syl2db")]
+        return str(path) if (len(indexes) == 1 and indexes[0].is_file()
+                             and Path(str(indexes[0]) + ".taxonomy.tsv").is_file()) else ""
     markers = {"kraken2": ("hash.k2d", "taxo.k2d", "opts.k2d"), "kaiju": ("*.fmi",),
                "kraken": ("database.kdb",), "krakenuniq": ("database.kdb",),
-               "krakenunique": ("database.kdb",)}.get(kind)
+               "krakenunique": ("database.kdb",), "centrifuge": ("*.1.cf",)}.get(kind)
     if markers:
         # Official archives may wrap the index in one directory.
         for folder in [path, *(child for child in path.iterdir() if child.is_dir())]:
+            if kind == "centrifuge" and not any(
+                all(index.with_name(index.name[:-5] + f".{part}.cf").is_file() for part in (1, 2, 3))
+                for index in folder.glob("*.1.cf")
+            ):
+                continue
             if all(any(p.is_file() for p in folder.glob(marker)) for marker in markers):
                 return str(folder)
         return ""

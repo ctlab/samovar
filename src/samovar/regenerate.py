@@ -12,6 +12,7 @@ Modes:
 
 - ``direct`` (aliases: preserve, exact, raw): observed taxID counts,
   same sample names, no generative remodelling.
+- ``cat-bootstrap``: whole-fragment sampling with replacement within each initial sample.
 - ``bootstrap``: column bootstrap of observed sample profiles.
 - ``vae``: latent-factor generative model (FactorAnalysis on log abundances).
 - ``glm``: correlation-aware synthetic communities (Python).
@@ -160,7 +161,7 @@ def cap_generate_genome_rows(
 DIRECT_MODES = frozenset(
     {"direct", "preserve", "none", "exact", "raw", "off", "false", ""}
 )
-GENERATIVE_MODES = frozenset({"glm", "bootstrap", "vae"})
+GENERATIVE_MODES = frozenset({"glm", "bootstrap", "cat-bootstrap", "vae"})
 SAMOVAR_R_MODES = frozenset({"samovar", "r", "boil"})
 CAMISIM_TABLE_MODES = frozenset(
     {"camisim", "camisim-table", "camisim_table", "cami"}
@@ -227,7 +228,7 @@ def normalize_regeneration_mode(mode: Optional[str]) -> str:
         return name
     raise ValueError(
         f"Unknown regeneration_mode={mode!r}. "
-        "Use direct, bootstrap, vae, glm, camisim-table, concat, concat_weighted, "
+        "Use direct, bootstrap, cat-bootstrap, vae, glm, camisim-table, concat, concat_weighted, "
         "sparsedossa2-fit, sparsedossa2-stool, samovar, or an imported "
         "table_reads_generator name (`samovar tools import --type table`)."
     )
@@ -722,6 +723,15 @@ def regenerate_camisim(
     return result
 
 
+def _table_stem(name):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(name))
+
+
+def _candidate_files(tables_by_mode):
+    return {_table_stem(mode): [_table_stem(name) for name in tables]
+            for mode, tables in tables_by_mode.items() if tables}
+
+
 def _write_abundance_tables(
     output_dir: Union[str, Path],
     tables: Dict[str, pd.DataFrame],
@@ -729,8 +739,7 @@ def _write_abundance_tables(
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     for name, table in tables.items():
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name))
-        table.to_csv(out / f"{safe}.csv", index=False)
+        table.to_csv(out / f"{_table_stem(name)}.csv", index=False)
 
 
 def _without_unclassified(data: Any) -> Any:
@@ -779,6 +788,15 @@ def _regenerate_one_mode(
 
     tables = drop_unclassified_abundance_tables(tables)
     tables = cap_abundance_tables(tables, max_genomes_from_config(local))
+    if mode == "cat-bootstrap":
+        from samovar.abundance import abundance_csv_paths
+        from samovar.annotation_qc import abundance_has_classified_taxa
+
+        if not tables or not all(abundance_has_classified_taxa(t) for t in tables.values()):
+            raise ValueError("cat-bootstrap produced no classified calls for a table")
+        current = {_table_stem(name) for name in tables}
+        if any(path.stem not in current for path in abundance_csv_paths(output_dir)):
+            raise ValueError("cat-bootstrap output contains stale tables; use a fresh output directory")
     _write_abundance_tables(output_dir, tables)
     return tables
 
@@ -795,7 +813,8 @@ def regenerate_annotation_tables(
     If ``table_reads_generators`` names more than one method and
     ``select_best`` is true, each candidate is scored and only the winner is
     written to ``output_dir``. With ``select_best=False`` every method is kept
-    under ``.table_candidates/`` and the first success is copied to ``output_dir``.
+    under ``.table_candidates/``. Seed a new run with the first success but
+    do not replace a published winner until scoring has succeeded.
     """
     from samovar.table_regenerators import (
         UnsupportedTableRegeneratorError,
@@ -804,9 +823,8 @@ def regenerate_annotation_tables(
     )
     from samovar.table_scorers import (
         rank_methods_per_annotator,
-        write_table_score_plots,
+        publish_table_scores,
         write_table_selection,
-        table_score_plot_dirs,
     )
 
     cfg = dict(config or {})
@@ -834,7 +852,20 @@ def regenerate_annotation_tables(
         one = dict(cfg)
         one["table_reads_generator"] = modes[0]
         one["regeneration_mode"] = modes[0]
-        return _regenerate_one_mode(annotation_dir, out, one, data)
+        if not (out / 'table_selection.json').is_file():
+            return _regenerate_one_mode(annotation_dir, out, one, data)
+        if select_best:
+            # This single-method entry point never scores. It cannot replace
+            # the data underneath an existing published report.
+            raise ValueError('Published table selection exists; use staged generation and scoring or a fresh output')
+        # Match the name used by load_tables_by_mode_from_run for a single
+        # unscored table, but keep the previous publication intact on retry.
+        candidates = out / '.table_candidates'
+        target = candidates / 'generated'
+        one['output_dir'] = str(target)
+        tables = _regenerate_one_mode(annotation_dir, target, one, data)
+        write_table_selection(candidates / 'table_selection.json', {'active_tables': _candidate_files({'generated': tables})})
+        return tables
 
     scorer = cfg.get("table_score") or cfg.get("table_reads_scorer") or "shannon_ks"
     candidates_root = out / ".table_candidates"
@@ -877,12 +908,15 @@ def regenerate_annotation_tables(
         )
 
     if not select_best:
-        _write_abundance_tables(out, mixed)
+        if not (out / 'table_selection.json').is_file():
+            _write_abundance_tables(out, mixed)
         selected = next(mode for mode in modes if tables_by_mode.get(mode))
-        payload = {"winner": selected, "generate_errors": generate_errors, "unsupported": unsupported}
+        payload = {"winner": selected, "generate_errors": generate_errors, "unsupported": unsupported,
+                   "active_tables": _candidate_files(tables_by_mode)}
         if generate_errors:
             payload["failed"] = list(generate_errors)
-        write_table_selection(out / "table_selection.json", payload)
+        # The first success is provisional. Only scoring can replace the
+        # published selection consumed by prepare and MultiQC.
         write_table_selection(candidates_root / "table_selection.json", payload)
         return mixed
 
@@ -930,7 +964,9 @@ def regenerate_annotation_tables(
             break
     payload = {k: v for k, v in ranked.items() if k != "tables"}
     if select_best and not mixed:
-        write_table_selection(out / "table_selection.json", payload)
+        # Retain first-run diagnostics without overwriting a published score.
+        previous = out / "table_selection.json"
+        write_table_selection(candidates_root / "table_selection.json" if previous.exists() else previous, payload)
         raise RuntimeError(
             "No regeneration mode is comparable with the observed tables. "
             "An identity copy cannot win a comparison with itself."
@@ -942,14 +978,13 @@ def regenerate_annotation_tables(
             + (f" Errors: {generate_errors}" if generate_errors else "")
             + (f" Unsupported: {unsupported}" if unsupported else "")
         )
-    _write_abundance_tables(out, mixed)
-    write_table_selection(out / "table_selection.json", payload)
-    write_table_selection(candidates_root / "table_selection.json", payload)
-    try:
-        for dest in table_score_plot_dirs(out):
-            write_table_score_plots(payload, dest, config=cfg)
-    except Exception:
-        pass
+    # Candidate files already exist. Keep their inventory on scoring failure
+    # so a separate scoring retry sees this generation, not its predecessor.
+    write_table_selection(candidates_root / 'table_selection.json', {
+        'active_tables': _candidate_files(tables_by_mode),
+        'generate_errors': generate_errors, 'unsupported': unsupported,
+    })
+    publish_table_scores(payload, out, cfg, winners=mixed)
     return mixed
 
 
@@ -1013,6 +1048,11 @@ def validate_regeneration_resume(config):
         requested['selected_modes'] = selected
     if plan.get('configuration') != requested:
         raise ValueError('Regeneration library configuration changed after simulation; use a fresh run or branch before regeneration')
+    if 'silva_16s' in requested['regeneration']:
+        from samovar.genome_index import _file_sha256
+        mapping = Path(requested['regeneration']['silva_16s']['mapping'])
+        if _file_sha256(mapping) != plan.get('mapping_sha256'):
+            raise ValueError('16S reference mapping changed after simulation')
     for reference in plan.get('references', {}).values():
         path = Path(reference['path'])
         if not path.is_file() and reference.get('fasta_sha256'):
@@ -1054,8 +1094,8 @@ def library_templates(config):
 
     path = str(config.get('initial_reads_manifest') or '')
     settings = config.get('regeneration') or {}
-    if not isinstance(settings, dict) or set(settings) - {'template', 'library_weights'}:
-        raise ValueError('regeneration accepts template and library_weights')
+    from samovar.regeneration_reference import validate_settings
+    validate_settings(settings)
     samples = {}
     profile_samples = set()
     observed = config.get('observed_abundance_dir')
@@ -1134,6 +1174,8 @@ def library_templates(config):
             raise ValueError('Duplicate regeneration library_id')
         samples['__explicit__'] = libraries
     elif not samples:
+        if 'ani' in settings or 'silva_16s' in settings:
+            raise ValueError('Reference overrides require a reads manifest or explicit regeneration.template.libraries')
         return {}
     weights = settings.get('library_weights')
     for sample, libraries in samples.items():
@@ -1161,6 +1203,15 @@ def community_libraries(config, samples, community, source=None):
     original = sorted(key for key in samples if key != '__explicit__')
     direct = kind == 'builtin' and mode == 'direct'
     parents = [community] if direct else original
+    if kind == 'builtin' and mode == 'cat-bootstrap':
+        parent = community
+        if community not in original:
+            stem, _, suffix = community.rpartition('_r')
+            if stem in original and suffix.isdigit() and int(suffix) >= 2:
+                parent = stem
+        if parent not in original and not template:
+            raise ValueError(f'No initial library template for bootstrap sample {community!r}')
+        parents = [parent]
     if direct and community not in samples and not template:
         raise ValueError(f'Direct community {community!r} has no initial library template')
     selected = [template] if isinstance(template, str) else ['__explicit__'] if template else parents
@@ -1170,6 +1221,13 @@ def community_libraries(config, samples, community, source=None):
     if not choices or any(schema(item) != schema(choices[0]) for item in choices[1:]):
         raise ValueError(f'{mode} combines incompatible initial library templates; set regeneration.template explicitly')
     libraries = [dict(item) for item in choices[0]]
+    settings = config.get('regeneration') or {}
+    if 'ani' in settings or 'silva_16s' in settings:
+        from samovar.reads_generators import resolve_reads_generator
+        if any(resolve_reads_generator(lib['reads_generator']) != ('builtin', 'iss') for lib in libraries):
+            raise ValueError('Reference overrides require ISS libraries')
+        if 'silva_16s' in settings and (len(libraries) != 1 or libraries[0].get('hybrid')):
+            raise ValueError('16S regeneration requires one non-hybrid ISS library')
     for index, item in enumerate(libraries):
         item['weight'] = sum(choice[index]['weight'] for choice in choices)
         if not direct:
@@ -1532,10 +1590,21 @@ def stage_regenerate_tables(
 
     root = Path(output_dir)
     observed = observed_abundance_dir(root)
-    if not has_abundance_tables(observed):
-        materialize_observed_abundance(root)
+    from samovar.abundance import input_to_abundance_tables, load_initial_fragments
+    from samovar.table_regenerators import canonical_regeneration_modes
+
+    cfg = dict(config or {})
+    modes = cfg.get("table_reads_generators") or cfg.get("table_reads_generator") or cfg.get("regeneration_mode", "direct")
+    fragments = None
+    if "cat-bootstrap" in canonical_regeneration_modes(modes):
+        fragments = load_initial_fragments(root)
+    if fragments is not None:
+        tables = input_to_abundance_tables(fragments)
+    else:
+        if not has_abundance_tables(observed):
+            materialize_observed_abundance(root)
+        tables = load_abundance_dir(observed)
     dest = regenerated_abundance_dir(root)
-    tables = load_abundance_dir(observed)
     reports = root / "initial_reports"
     tables = filter_classified_abundance_tables(
         tables,
@@ -1543,9 +1612,9 @@ def stage_regenerate_tables(
         fatal_if_none=True,
     )
     write_abundance_dir(observed, tables)
-    return regenerate_annotation_tables(
-        observed, dest, dict(config or {}), select_best=False
-    )
+    if fragments is not None:
+        fragments.abundance_tables = tables
+    return regenerate_annotation_tables(observed, dest, cfg, data=fragments, select_best=False)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

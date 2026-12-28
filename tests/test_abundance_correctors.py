@@ -146,8 +146,8 @@ def test_identity_when_no_true(tmp_path, monkeypatch):
 
     def bounded_read(path, **kwargs):
         if Path(path).name == "combined_annotation_table.csv" and kwargs.get("nrows") != 0:
-            assert kwargs["chunksize"] == 50_000
-            assert "seq" not in kwargs["usecols"]
+            assert 0 < kwargs["chunksize"] <= 50_000
+            assert not kwargs["usecols"]("seq") if callable(kwargs["usecols"]) else "seq" not in kwargs["usecols"]
             kwargs["chunksize"] = 1
             chunks.append(path)
         return read_csv(path, **kwargs)

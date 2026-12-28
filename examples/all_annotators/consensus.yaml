@@ -1,0 +1,9 @@
+# Merge this section into the YAML passed to samovar prepare --input_config.
+# Replace fixture labels with actual output names and a common validated
+# calibration. Incomparable raw scores must not share a calibration label.
+consensus:
+  strategy: local
+  fallback: mean
+  confidence:
+    taxID_a_0: {scale: probability, calibration: fixture}
+    taxID_a_1: {scale: percent, calibration: fixture}

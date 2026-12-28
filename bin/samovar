@@ -68,6 +68,7 @@ show_usage() {
     echo "       samovar -h | --help | help"
     echo ""
     echo "Commands:"
+    echo "  wizard      Save a pipeline script or an offline plan editor"
     echo "  prepare     Generate main pipeline configuration (alias: preprocess)"
     echo "  build       Build Kaiju, Kraken2, KrakenUniq, Centrifuge, MetaPhlAn, Sylph, Bracken or KMCP database (alias: build_database)"
     echo "  exec        Execute the pipeline(s) (resumes from checkpoints; --redo reruns all)"
@@ -88,7 +89,7 @@ show_usage() {
     echo "  apply       Apply a completed pipeline to one new sample (optional --full to refit)"
     echo "  merge       Combine two or more run directories (modes: initial, regenerated)"
     echo "  methods     Write methods.md from a prepared run (alias: samovar-method)"
-    echo "  score       Score annotators, profiles or raw/corrected abundances (score annotators | profiles | correction)"
+    echo "  score       Score annotators, profiles or corrections; render saved scores (score annotators | profiles | correction | render)"
     echo "  help        Show this help message (also: -h, --help)"
     echo ""
     echo "Examples:"
@@ -304,6 +305,11 @@ case "${1:-}" in
     "build"|"build_database")
         shift
         "$ROOT/workflow/database_prep/samovar_build_database.sh" "$@"
+        ;;
+    "wizard")
+        shift
+        PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+            "$PYTHON" -m samovar.wizard "$@"
         ;;
     "convert")
         shift

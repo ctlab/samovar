@@ -37,7 +37,7 @@ samovar generate \
     --output_dir "$output_dir" \
     --cores "${SAMOVAR_GENERATE_CORES:-4}"
 
-samovar prepare \
+samovar prepare --viz-style cnsplots \
     --output_dir "$output_dir" \
     --kraken2 "kraken2 ${k2}" \
     --kaiju "kaiju ${kaiju_name}" \

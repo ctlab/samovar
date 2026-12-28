@@ -179,7 +179,7 @@ def warn_direct_samovar_flags(path: str, *, name: str, flags_translate: str) -> 
     if str(flags_translate or "").strip():
         return
     exe = Path(path).expanduser()
-    if exe.name == "kmcp":
+    if exe.name == "kmcp" or exe.name == name and name in {"kaiju", "kraken2"}:
         return  # Native search/profile adapter owns the SAMOVAR CLI contract.
     if not (exe.is_file() and os.access(exe, os.X_OK)):
         return
@@ -451,7 +451,7 @@ def import_database(
     also_repo_build: bool = True,
 ) -> dict:
     """Write ``databases.<tool>.<name:version>``; return the object record."""
-    from samovar.db_spec import lookup_database_record, parse_tool_and_name
+    from samovar.db_spec import lookup_database_record, parse_tool_and_name, ready_catalog_database
     from samovar.main_config import set_database
     from samovar.repro import load_lazy_install_text
 
@@ -460,8 +460,14 @@ def import_database(
         raise ValueError("--tool is required for --type database (or pass -n kraken2:dbname)")
     if not db_name:
         raise ValueError("--name is required")
-    path = resolve_database_path(exec_path)
     lazy = load_lazy_install_text(str(lazy_download or ""))
+    if lazy or str(url or "").strip():
+        raw = str(exec_path or "").strip()
+        if not raw:
+            raise FileNotFoundError("--exec-path is required for --type database")
+        path = str(Path(raw).expanduser().resolve())
+    else:
+        path = resolve_database_path(exec_path)
     cfg = load_config()
     rec = set_database(
         cfg,
@@ -473,6 +479,13 @@ def import_database(
         version=str(version or "").strip() or None,
         url=str(url or "").strip() or None,
     )
+    candidate = {"databases": {annotator: {db_name: rec}}}
+    if Path(path).is_dir() and not ready_catalog_database(annotator, rec.get("name") or db_name, candidate):
+        if not lazy and not str(url or "").strip():
+            raise ValueError(
+                f"Database {annotator}/{db_name} is incomplete at {path}. "
+                "Build the index first, or pass --lazy-download/--url for a future download."
+            )
     update_config({"databases": cfg.get("databases") or {}}, also_repo_build=also_repo_build)
     stored = lookup_database_record(load_config(), annotator, rec.get("name") or db_name) or rec
     return stored
@@ -540,7 +553,7 @@ def format_import_status(cfg: Optional[dict] = None) -> str:
                 (
                     tool,
                     key or str(rec.get("name") or ""),
-                    _path_status(path),
+                    _path_status(path, tool=tool, name=key, cfg=cfg),
                     path,
                     str(rec.get("flags") or ""),
                     str(rec.get("url") or ""),
@@ -590,9 +603,13 @@ def _file_status(path: str) -> str:
         return "missing"
 
 
-def _path_status(path: str) -> str:
+def _path_status(path: str, *, tool: str, name: str, cfg: dict) -> str:
+    from samovar.db_spec import ready_catalog_database
+
     if not str(path or "").strip():
         return "missing"
+    if Path(path).expanduser().is_dir():
+        return "ok" if ready_catalog_database(tool, name, cfg) else "incomplete"
     return "ok" if Path(path).expanduser().exists() else "missing"
 
 
@@ -880,14 +897,27 @@ def main(argv: Optional[list] = None) -> int:
         )
         group = normalize_tool_group(args.type)
         if args.pytest:
-            print(f"Running contract pytest for {group} on {dest} …")
+            test_dest = tool_path([args.env, "", dest, group], args.exec_name or args.name)
+            print(f"Running contract pytest for {group} on {test_dest} …")
             db = str(getattr(args, "db_path", "") or "").strip()
             if not db:
                 db = os.environ.get("SAMOVAR_CONTRACT_DB", "").strip()
             if not db and group in {"annotator", "profiler"}:
                 db = _imported_database_path(args.name)
             try:
-                code, output = run_contract_pytest(dest, group, db_path=db)
+                candidate = load_config()
+                set_tool(
+                    candidate, args.name, path=dest, env=args.env,
+                    workflow=args.env or "bash", group=group,
+                    flags=_flags_with_import_mem(args.name, args.flags, args.mem_mb, args.flags_translate),
+                    flags_translate=args.flags_translate or None,
+                    version=args.version or None,
+                    hybrid=hybrid_from_cli(args.hybrid),
+                )
+                options = {"tool_name": args.name, "config": candidate}
+                if group == "annotator" and args.flags:
+                    options["annotator_flags"] = args.flags
+                code, output = run_contract_pytest(test_dest, group, db_path=db, **options)
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 print(format_contract(group), file=sys.stderr)

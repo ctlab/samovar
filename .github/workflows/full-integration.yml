@@ -1,18 +1,20 @@
 # Full pytest uses ./install.sh full. Example jobs install only what those
 # pipelines call (MultiQC; SparseDOSSA2 only for examples/multiple_tables).
-# Not used on ordinary PR/push (those run python-package.yml / mandatory tests).
-# checkout ref is the triggering commit: workflow_dispatch on a branch installs
-# that branch; a run from main installs main; a release installs the tagged commit.
+# On pull requests, github.sha is the test merge commit.
 
 name: Full integration
 
 on:
+  pull_request:
   release:
     types: [published]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: full-integration
+  group: full-integration-${{ github.event.pull_request.number || 'non-pr' }}
   cancel-in-progress: false
 
 env:

@@ -25,7 +25,7 @@ if [[ "${SAMOVAR_CI_LIGHT_INDEXES:-0}" == 1 ]]; then
     --total_reads "${SAMOVAR_N_READS:-8000}" \
     --output_dir "$output_dir" \
     --cores "${SAMOVAR_GENERATE_CORES:-4}"
-  samovar prepare \
+  samovar prepare --viz-style cnsplots \
     --output_dir "$output_dir" \
     "${samovar_example_prepare_limits[@]}" \
     --kraken2-test "kraken2 phage_test" \
@@ -45,7 +45,7 @@ else
     --total_reads "${SAMOVAR_N_READS:-8000}" \
     --output_dir "$output_dir" \
     --cores "${SAMOVAR_GENERATE_CORES:-4}"
-  samovar prepare \
+  samovar prepare --viz-style cnsplots \
     --output_dir "$output_dir" \
     "${samovar_example_prepare_limits[@]}" \
     --kraken2-test "kraken2 standard_8GB" \

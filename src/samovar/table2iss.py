@@ -718,10 +718,14 @@ def generate_reads_metagenome(
     output_file_R1 = f"{output_prefix}_R1.fastq"
     output_file_R2 = f"{output_prefix}_R2.fastq"
 
+    missing = [str(gid) for path, gid, n in zip(genome_files, genome_ids, amount)
+               if int(n) > 0 and (path is None or not os.path.isfile(path))]
+    if missing:
+        raise RuntimeError(f"Selected genome files disappeared before ISS: {', '.join(missing)}")
     pairs = [
         (path, gid, n)
         for path, gid, n in zip(genome_files, genome_ids, amount)
-        if path is not None and os.path.exists(path) and int(n) > 0
+        if int(n) > 0
     ]
     requested = sum(max(0, int(n)) for n in amount)
     if not pairs:
@@ -1248,17 +1252,26 @@ def process_annotation_tables(
     ranked_taxids = sorted(taxid_totals, key=taxid_totals.get, reverse=True)
 
     annotators = list(annotator_cols.keys()) or ["any"]
-    available_genomes = _resolve_genomes_for_taxids(
-        ranked_taxids,
-        genome_dir,
-        email,
-        reference_only,
-        max_genomes=max_genomes,
-        gzip_genomes=gzip_genomes,
-        reannotation_level=reannotation_level,
-        max_genome_mb=max_genome_mb,
-        genome_skip_list=genome_skip_list,
-    )
+    marker = (regen_cfg.get('regeneration') or {}).get('silva_16s')
+    if marker:
+        from samovar.regeneration_reference import marker_paths
+        requested = [t for t in ranked_taxids if taxid_totals[t] > 0]
+        if max_genomes is not None and len(requested) > max_genomes:
+            raise ValueError('16S mapping exceeds max_genomes; supply a larger explicit limit')
+        regen_cfg['_marker_truth'] = {}
+        available_genomes = marker_paths(marker, requested, regen_cfg['_marker_truth'])
+    else:
+        available_genomes = _resolve_genomes_for_taxids(
+            ranked_taxids,
+            genome_dir,
+            email,
+            reference_only,
+            max_genomes=max_genomes,
+            gzip_genomes=gzip_genomes,
+            reannotation_level=reannotation_level,
+            max_genome_mb=max_genome_mb,
+            genome_skip_list=genome_skip_list,
+        )
     if not available_genomes:
         if any(_abundance_total(table) > 0 for table in sample_tables.values()):
             raise RuntimeError(

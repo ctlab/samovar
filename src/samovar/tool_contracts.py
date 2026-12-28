@@ -9,9 +9,11 @@ Each group has a documented input and output. Pytest in
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Sequence, Tuple
 
@@ -54,7 +56,8 @@ CONTRACTS: Dict[str, Dict[str, str]] = {
         "feat_<tool>_<n>[_id]. A tool may emit only tax, only features, or both. "
         "Optional <output>_confidence columns bind to that exact tax/feature output; "
         "combined names append _confidence to its combined column. Missing values "
-        "stay missing (not zero), and confidence is never a taxonomic vote. "
+        "stay missing (not zero). Supply finite native scores without scaling or "
+        "copying between outputs. Confidence is never a taxonomic vote. "
         "taxID cells must be non-negative integers, unclassified, or GTDB tokens. "
         "Other columns are features only when named feat_*, length, GC, MAG_ID, "
         "an ACGT k-mer id, or z<n>; any other column is an error. "
@@ -175,9 +178,11 @@ CONTRACTS: Dict[str, Dict[str, str]] = {
     },
     "mag_homology": {
         "in": "Query MAG directory -c, optional reference catalog or MAG directory -r, "
-        "assignment table -o. Optional --fasta-out and --catalog.",
+        "assignment table -o. Optional --fasta-out and --catalog. The built-in skani backend "
+        "requires --mag-min-ani and --mag-min-af percentages.",
         "out": "TSV query, mag_id, reference, rms_z, match. mag_id is stable across "
-        "assemblies when the tetranucleotide profiles agree within the normal-model error.",
+        "assemblies for a catalog hit. skani leaves rms_z blank and writes .ani.tsv "
+        "with directional coverage, ANI and decision. Unresolved IDs are blank.",
     },
     "mag_mapping": {
         "in": "FASTQ -i/-I, initial MAG directory -r, frozen MAG taxonomy -x, TSV -o, -t threads. Optional --markers TSV (zero-based half-open GTDB marker coordinates).",
@@ -401,7 +406,10 @@ def run_contract_pytest(
     tool_type: str,
     *,
     extra_args: Optional[list] = None,
+    annotator_flags: str = "",
+    tool_name: str = "",
     db_path: str = "",
+    config: Optional[dict] = None,
 ) -> Tuple[int, str]:
     """Run the matching contract test. Return (returncode, combined output)."""
     group = normalize_tool_group(tool_type)
@@ -425,6 +433,9 @@ def run_contract_pytest(
     env["PYTHONPATH"] = src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env["SAMOVAR_CONTRACT_TOOL"] = str(Path(tool_path).resolve())
     env["SAMOVAR_CONTRACT_TYPE"] = group
+    if group == "annotator":
+        env["SAMOVAR_CONTRACT_FLAGS"] = annotator_flags or ""
+    env["SAMOVAR_CONTRACT_NAME"] = str(tool_name or "").strip()
     db = str(db_path or "").strip()
     if db:
         env["SAMOVAR_CONTRACT_DB"] = db
@@ -445,12 +456,19 @@ def run_contract_pytest(
         cmd.extend(["--db-path", db])
     if extra_args:
         cmd.extend(extra_args)
-    proc = subprocess.run(
-        cmd,
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    with tempfile.TemporaryDirectory(prefix="samovar-contract-") as temporary:
+        if config is not None:
+            from samovar.main_config import disk_payload
+
+            candidate = Path(temporary) / "config.json"
+            candidate.write_text(json.dumps(disk_payload(config)), encoding="utf-8")
+            env["SAMOVAR_CONFIG"] = str(candidate)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
     text = (proc.stdout or "") + (proc.stderr or "")
     return proc.returncode, text

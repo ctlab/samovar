@@ -33,11 +33,27 @@ while [[ $# -gt 0 ]]; do
             export SAMOVAR_END="$2"
             shift 2
             ;;
+        --cleanup-level|--cleanup-level=*)
+            if [[ "$1" == --cleanup-level ]]; then
+                shift
+                level="${1:-}"
+            else
+                level="${1#*=}"
+            fi
+            case "$level" in
+                tmp|intermediates|aggressive) ;;
+                *) echo "Expected --cleanup-level tmp|intermediates|aggressive" >&2; exit 2 ;;
+            esac
+            export SAMOVAR_CLEANUP_LEVEL="$level" SAMOVAR_CLEANUP_TMP=0
+            shift
+            ;;
         --cleanup-tmp)
+            unset SAMOVAR_CLEANUP_LEVEL
             export SAMOVAR_CLEANUP_TMP=1
             shift
             ;;
         --no-cleanup-tmp)
+            unset SAMOVAR_CLEANUP_LEVEL
             export SAMOVAR_CLEANUP_TMP=0
             shift
             ;;
@@ -48,6 +64,9 @@ while [[ $# -gt 0 ]]; do
             echo "  --redo          Ignore completed checkpoints and rerun every exec step"
             echo "  --startpoint    First checkpoint to run (overrides prepare; aliases: tables, viz, ml, …)"
             echo "  --endpoint      Last checkpoint to run (e.g. combine_initial / tables)"
+            echo "  --cleanup-level tmp|intermediates|aggressive  Clean after success (default off)"
+            echo "    intermediates removes raw reports after combine. aggressive also removes working reads."
+            echo "    Restarting from cleaned inputs may require --redo."
             echo "  --cleanup-tmp   After a successful run, remove .tmp / ISS scratch dirs"
             echo "  --no-cleanup-tmp  Keep temporary directories (default)"
             echo "  Flags baked by prepare (--cores, annotators, …) are not applied here."
@@ -114,6 +133,11 @@ _cleanup_tmp_if_requested() {
         "$PYTHON" -m samovar.exec_control cleanup "$OUTPUT_DIR" || true
 }
 
+if [ -f "$OUTPUT_DIR/regenerated/.regeneration.json" ]; then
+    PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+        "$PYTHON" -c 'import sys; from samovar.regeneration_reference import validate_exec_references; validate_exec_references(sys.argv[1])' "$OUTPUT_DIR"
+fi
+
 # Old mapping features cannot be reused with the unified initial/regen schema.
 PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
     "$PYTHON" -c 'import sys; from samovar.MAG.mapping import validate_mapping_resume; validate_mapping_resume(sys.argv[1])' "$OUTPUT_DIR"
@@ -121,8 +145,7 @@ PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
 if [ "${SAMOVAR_REDO:-0}" != "0" ]; then
     echo "Clearing pipeline checkpoints (--redo)"
     PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
-        "$PYTHON" -m samovar.exec_control clear "$OUTPUT_DIR" || \
-        rm -f "$OUTPUT_DIR/.log/checkpoints/"*.done 2>/dev/null || true
+        "$PYTHON" -m samovar.exec_control clear "$OUTPUT_DIR"
 fi
 
 if [ -f "$OUTPUT_DIR/.log/repeats.json" ]; then
@@ -154,6 +177,10 @@ if [ -d "$OUTPUT_DIR/.generate" ] && [ -f "$OUTPUT_DIR/.generate/generate.sh" ];
     else
         echo "Running generate pipeline..."
         bash "$OUTPUT_DIR/.generate/generate.sh" --directory "$OUTPUT_DIR"
+    fi
+    if [ -d "$OUTPUT_DIR/generations" ]; then
+        PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+            "$PYTHON" -c 'import sys; from samovar.config import recover_named_manifests; recover_named_manifests(sys.argv[1])' "$OUTPUT_DIR"
     fi
 fi
 
@@ -189,7 +216,12 @@ else
     exit 1
 fi
 
-_cleanup_tmp_if_requested
+if [[ -n "${SAMOVAR_CLEANUP_LEVEL:-}" ]]; then
+    PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+        "$PYTHON" -m samovar.exec_control cleanup "$OUTPUT_DIR" --level "$SAMOVAR_CLEANUP_LEVEL"
+else
+    _cleanup_tmp_if_requested
+fi
 
 PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
     "$PYTHON" -m samovar.repro record --output_dir "$OUTPUT_DIR" exec -- "${ORIG_ARGS[@]}" || true

@@ -937,6 +937,10 @@ def predict_taxid(df, model_path=None, feature_cols=None):
     else:
         model, _, _, feature_cols = train_models(df)
 
+    from samovar.regeneration_chain import RegenerationChain
+    if isinstance(model, RegenerationChain):
+        return model.predict_frame(df)
+
     df_processed = preprocess_for_model(df, model, drop_missing_true=False)
     if feature_cols is None:
         feature_cols = sorted(col for col in df_processed.columns if col != 'true')

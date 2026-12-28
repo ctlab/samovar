@@ -118,6 +118,8 @@ def test_annotator_contract(request, tmp_path, tiny_fastq):
     path = _tool_path(request, "annotator")
     assert path.is_file(), f"annotator dest not found: {path}"
     r1, r2 = tiny_fastq
+    import shlex
+    flags = shlex.split(os.environ.get("SAMOVAR_CONTRACT_FLAGS", ""))
     out = tmp_path / "clf.out"
     if path.suffix.lower() == ".py":
         module = load_python_module(path, "contract_annotator")
@@ -126,10 +128,10 @@ def test_annotator_contract(request, tmp_path, tiny_fastq):
             module.train([(str(r1), str(r2))], model, k=2, max_clusters=2)
             db_argument = model
         else:
-            db_argument = tmp_path
+            db_argument = _annotator_db(request) or tmp_path
         main = getattr(module, "main", None)
         assert callable(main), f"{path} must define main(argv) for the annotator CLI contract"
-        rc = main(["-i", str(r1), "-I", str(r2), "-d", str(db_argument), "-o", str(out), "-t", "1"])
+        rc = main(["-i", str(r1), "-I", str(r2), "-d", str(db_argument), "-o", str(out), "-t", "1", *flags])
         assert rc in (None, 0)
         parse = getattr(module, "parse_output", None)
         if callable(parse):
@@ -144,18 +146,30 @@ def test_annotator_contract(request, tmp_path, tiny_fastq):
         db = _annotator_db(request)
         if db is None:
             pytest.skip("contract needs a DB (pass --db-path or SAMOVAR_CONTRACT_DB)")
-        if path.name.lower() == "kmcp":
-            from samovar.annotators_wrapper import KMCPAnnotator
-            native = KMCPAnnotator(dict(run_name="clf", type="kmcp", cmd=str(path), db_path=str(db), threads=1), {})
-            subprocess.run(["bash", "-e", "-c", native.get_snakemake_shell_cmd(str(r1), str(r2), [str(out)])], check=True)
-        else:
-            subprocess.check_call([str(path), "-i", str(r1), "-I", str(r2), "-d", str(db), "-o", str(out), "-t", "1"])
-        from samovar.annotators_wrapper import CustomAnnotator
-        inst = CustomAnnotator({"run_name": "clf", "type": "clf", "cmd": str(path), "db_path": str(db), "threads": 1}, {}, "clf")
-        frame = inst.parse_output(str(out))
+        from samovar.annotators_wrapper import get_annotator_instance
+        tool_name = (os.environ.get("SAMOVAR_CONTRACT_NAME") or path.name).strip()
+        for mate in (r1, r2):
+            mate.write_text("@r0\n" + "ACGT" * 25 + "\n+\n" + "I" * 100 + "\n")
+        mate2 = str(r2)
+        if path.name.lower() == "kraken_bracken.sh":
+            lengths = [x.name[8:-len("mers.kmer_distrib")] for x in Path(db).glob("database*mers.kmer_distrib")]
+            length = min(int(n) for n in lengths if n.isdigit() and int(n) > 0)
+            r1.write_text("@r0\n" + "A" * length + "\n+\n" + "I" * length + "\n")
+            mate2 = ""
+        native = get_annotator_instance(tool_name, dict(run_name="clf", type=tool_name,
+                                        cmd=shlex.quote(str(path)), db_path=str(db),
+                                        threads=1, extra=shlex.join(flags)), {})
+        outputs = native.get_expected_outputs("contract", str(tmp_path))
+        command = native.get_snakemake_shell_cmd(str(r1), mate2, outputs)
+        subprocess.run(["bash", "-e", "-c", command], check=True)
+        frame = native.parse_output(next(output for output in outputs if output.endswith(".out")))
     assert "seq" in frame.columns
     from samovar.annotation_columns import confidence_columns
-    confidence_columns(frame.columns)
+    import numpy as np
+
+    for column in confidence_columns(frame.columns):
+        present = frame[column].dropna()
+        assert np.isfinite(pd.to_numeric(present, errors="coerce")).all(), f"Invalid native score in {column}"
     cols_l = {c.lower() for c in frame.columns}
     has_tax = "taxid" in cols_l or any(str(c).lower().startswith("taxid") for c in frame.columns)
     has_feat = any(str(c).lower().startswith("feat") or str(c) not in {"seq", "taxID", "taxid"}
@@ -745,6 +759,21 @@ def test_read_assigner_contract(request, tmp_path):
 def test_mag_homology_contract(request, tmp_path):
     _skip_if_other_type(request, "mag_homology")
     path = _tool_path(request, "mag_homology")
+    if os.environ.get("SAMOVAR_CONTRACT_NAME") == "skani":
+        # The imported dependency serves the built-in adapter, not its -c/-o CLI.
+        import random
+        from samovar.paths import resolve_executable
+        from samovar.MAG import homology
+        assert Path(resolve_executable("skani", tool_key="skani")).resolve() == path
+        query = tmp_path / "query.fa"
+        query.write_text(">bin\n" + "".join(random.Random(7).choices("ACGT", k=200000)) + "\n")
+        dest = tmp_path / "assignment.tsv"
+        homology.main(["-c", str(query), "-r", str(tmp_path), "-o", str(dest),
+                       "--mag-homology", "skani", "--mag-min-ani", "97", "--mag-min-af", "70"])
+        row, = pd.read_csv(dest, sep="\t").to_dict("records")
+        assert row["reference"] == "query" and row["match"] == 1
+        assert pd.isna(row["rms_z"])
+        return
     mag_dir = tmp_path / "mags"
     mag_dir.mkdir()
     same = "ACGT" * 400

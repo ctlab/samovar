@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="494" viewBox="0 0 1060 494" role="img" aria-labelledby="title description">
+  <title id="title">How SAMOVAR compares classifiers using data augmentation</title>
+  <desc id="description">Classifiers A, B and C annotate the original reads. SAMOVAR estimates community composition from those calls and simulates reads with known origins. It runs the same classifiers again, checks each call against the known origin and trains a model. The model combines the original calls into taxonomic assignments. Colors represent taxa and gray cells represent missing calls.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; font-size: 18px; fill: #162c3c; text-anchor: middle; }
+      .title { font-size: 22px; font-weight: bold; }
+      .label { font-weight: bold; font-size: 17px; }
+      .note { fill: #496279; font-size: 17px; }
+      .blue { fill: #007fb5; }
+      .teal { fill: #007c70; }
+      .route { fill: none; stroke: #496279; stroke-width: 2.6; stroke-linejoin: round; }
+      .training { stroke: #008677; }
+      .bacterium { fill: #d3f0e9; stroke: #008677; stroke-width: 2; }
+      .a { fill: #008677; }
+      .b { fill: #895eae; }
+      .c { fill: #c46823; }
+      .empty { fill: #dce5eb; }
+    </style>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 9 4.5 0 9Z" fill="#496279"/>
+    </marker>
+    <marker id="green" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 9 4.5 0 9Z" fill="#008677"/>
+    </marker>
+    <g id="pair">
+      <rect width="45" height="11" rx="5.5"/>
+      <rect x="54" width="45" height="11" rx="5.5"/>
+    </g>
+    <rect id="cell" width="42" height="15" rx="4"/>
+    <g id="rod">
+      <rect x="-20" y="-9" width="40" height="18" rx="9" class="bacterium"/>
+      <path d="M-13 0q4-8 9 0t9 0t9 0" fill="none" stroke="#008677" stroke-width="2"/>
+    </g>
+    <g id="yeast" stroke="#895eae" stroke-width="2">
+      <ellipse cx="0" cy="0" rx="12" ry="15" fill="#eee7f6"/>
+      <ellipse cx="11" cy="-11" rx="6" ry="7" fill="#eee7f6"/>
+      <ellipse cx="-2" cy="2" rx="5" ry="6" fill="#bc9fd7" stroke="none"/>
+    </g>
+    <g id="virus" stroke="#c46823" stroke-width="1.8">
+      <path d="M-11 0-5.5-9.5H5.5L11 0 5.5 9.5H-5.5Z" fill="#fbe6cc"/>
+      <path d="M-11 0H11M-5.5-9.5 5.5 9.5M-5.5 9.5 5.5-9.5"/>
+    </g>
+  </defs>
+
+  <rect x="1" y="1" width="1058" height="492" rx="12" fill="#fff" stroke="#c5d9e3" stroke-width="2"/>
+  <path d="M2 239H1058V481Q1058 492 1047 492H13Q2 492 2 481Z" fill="#edf8f7"/>
+  <path d="M2 239H1058" stroke="#c4e3df"/>
+
+  <!-- Inference on the original sample -->
+  <text x="146" y="43" class="title">Original reads</text>
+  <text x="461" y="43" class="title">Calls by classifier</text>
+  <text x="902" y="43" class="title blue">Combined calls</text>
+  <g fill="#7694a8">
+    <use href="#pair" x="76" y="93"/>
+    <use href="#pair" x="110" y="116"/>
+    <use href="#pair" x="84" y="139"/>
+    <use href="#pair" x="100" y="162"/>
+  </g>
+  <text x="288" y="118" class="label">Classify</text>
+  <path class="route" marker-end="url(#arrow)" d="M230 134H346"/>
+  <g transform="translate(384 68)">
+    <text class="label" x="21" y="9">A</text><text class="label" x="77" y="9">B</text><text class="label" x="133" y="9">C</text>
+    <use href="#cell" y="23" class="a"/><use href="#cell" x="56" y="23" class="empty"/><use href="#cell" x="112" y="23" class="a"/>
+    <use href="#cell" y="46" class="b"/><use href="#cell" x="56" y="46" class="b"/><use href="#cell" x="112" y="46" class="c"/>
+    <use href="#cell" y="69" class="empty"/><use href="#cell" x="56" y="69" class="c"/><use href="#cell" x="112" y="69" class="c"/>
+    <use href="#cell" y="92" class="a"/><use href="#cell" x="56" y="92" class="a"/><use href="#cell" x="112" y="92" class="b"/>
+  </g>
+  <path class="route" marker-end="url(#arrow)" d="M565 134H812"/>
+  <text x="690" y="118" class="label blue">Apply trained model</text>
+  <use href="#pair" x="832" y="93" class="a"/>
+  <use href="#pair" x="866" y="116" class="b"/>
+  <use href="#pair" x="840" y="139" class="c"/>
+  <use href="#pair" x="856" y="162" class="a"/>
+  <text x="902" y="207" class="note">On the original reads</text>
+
+  <!-- The same classifiers annotate a second, labeled set -->
+  <path d="M461 187V205Q461 217 449 217H158Q146 217 146 229V298" class="route training" marker-end="url(#green)"/>
+  <text x="297" y="205" class="note teal">Estimate composition</text>
+  <text x="498" y="272" class="title teal">Data augmentation</text>
+  <g transform="translate(146 362)">
+    <circle r="55" fill="#fff" stroke="#add6d1" stroke-width="2"/>
+    <use href="#rod" transform="translate(-12 -29) rotate(-17)"/>
+    <use href="#rod" transform="translate(-23 6) rotate(65)"/>
+    <use href="#rod" transform="translate(17 29) rotate(-24)"/>
+    <use href="#yeast" x="21" y="-6"/>
+    <use href="#virus" x="-7" y="32"/>
+    <use href="#virus" x="1" y="-5"/>
+  </g>
+  <text x="146" y="454" class="label">Inferred community</text>
+  <path d="M218 363H358" class="route training" marker-end="url(#green)"/>
+  <text x="288" y="332" class="note teal">Simulate</text>
+  <text x="288" y="351" class="note teal">labeled reads</text>
+  <g transform="translate(384 298)">
+    <text class="label" x="21" y="9">A</text><text class="label" x="77" y="9">B</text><text class="label" x="133" y="9">C</text>
+    <text class="label teal" x="209" y="9">Truth</text>
+    <path d="M168 0V117" stroke="#98c5bd" stroke-width="1.5"/>
+    <use href="#cell" y="23" class="c"/><use href="#cell" x="56" y="23" class="c"/><use href="#cell" x="112" y="23" class="empty"/><use href="#cell" x="188" y="23" class="c"/>
+    <use href="#cell" y="46" class="b"/><use href="#cell" x="56" y="46" class="a"/><use href="#cell" x="112" y="46" class="b"/><use href="#cell" x="188" y="46" class="b"/>
+    <use href="#cell" y="69" class="empty"/><use href="#cell" x="56" y="69" class="a"/><use href="#cell" x="112" y="69" class="a"/><use href="#cell" x="188" y="69" class="a"/>
+    <use href="#cell" y="92" class="a"/><use href="#cell" x="56" y="92" class="b"/><use href="#cell" x="112" y="92" class="a"/><use href="#cell" x="188" y="92" class="a"/>
+  </g>
+  <text x="498" y="449" class="label">Run the same classifiers</text>
+  <text x="498" y="472" class="note">Check each call against its known origin</text>
+  <path d="M637 363H818" class="route training" marker-end="url(#green)"/>
+  <text x="727" y="348" class="label teal">Train</text>
+  <g transform="translate(903 359)">
+    <path d="M0-40-34-1-58 40M-34-1-12 40M0-40 34-1 12 40M34-1 58 40" class="route" style="stroke:#0089c1"/>
+    <g fill="#0089c1"><circle cy="-40" r="10"/><circle cx="-34" cy="-1" r="9"/><circle cx="34" cy="-1" r="9"/></g>
+    <circle cx="-58" cy="40" r="9" class="a"/><circle cx="-12" cy="40" r="9" class="b"/>
+    <circle cx="12" cy="40" r="9" class="a"/><circle cx="58" cy="40" r="9" class="c"/>
+  </g>
+  <text x="903" y="454" class="label">Ensemble model</text>
+  <path d="M903 299V281Q903 269 891 269H702Q690 269 690 257V137" class="route training" marker-end="url(#green)"/>
+</svg>

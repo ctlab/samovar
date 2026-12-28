@@ -40,7 +40,7 @@ prep_args=(
 if [[ "${SAMOVAR_CI_LIGHT_INDEXES:-0}" == 1 ]]; then
   # phage_test is imported by examples/phage/pipeline.sh
   samovar generate --accessions "${phage_acc[@]}" --host_fraction 0.15 "${gen_args[@]}"
-  samovar prepare \
+  samovar prepare --viz-style cnsplots \
     --kraken2-test "kraken2 phage_test" \
     --kaiju-test "kaiju phage_test" \
     "${prep_args[@]}"
@@ -50,7 +50,7 @@ else
   samovar import --ensure --type database --tool kaiju --name refseq \
     --url https://kaiju-idx.s3.eu-central-1.amazonaws.com/2024/kaiju_db_refseq_2024-08-14.tgz
   samovar generate --accessions "${phage_acc[@]}" GCF_000005845.2 "${gen_args[@]}"
-  samovar prepare \
+  samovar prepare --viz-style cnsplots \
     --kraken2-test "kraken2 standard_8GB" \
     --kaiju-test "kaiju refseq" \
     "${prep_args[@]}"

@@ -462,6 +462,10 @@ def test_named_generate_adds_resumes_and_refuses_a_conflict(tmp_path, monkeypatc
     script = (root / ".generate" / "generate.sh").read_text(encoding="utf-8")
     assert "illumina" in manifest
     assert generation_complete(root, "illumina")
+    staged = root / "initial" / "1__illumina_R1.fastq"
+    assert staged.read_bytes() == r1.read_bytes()
+    assert (root / "initial" / "1__illumina_R2.fastq").read_bytes() == r2.read_bytes()
+    staged_mtime = staged.stat().st_mtime_ns
 
     def _boom(_args):
         raise AssertionError("resume downloaded again")
@@ -490,9 +494,117 @@ def test_named_generate_adds_resumes_and_refuses_a_conflict(tmp_path, monkeypatc
     write_generated_reads_manifest(str(root), ont_args)
     text = (root / "reads_manifest.tsv").read_text(encoding="utf-8")
     assert "illumina" in text and "\tont\t" in text
+    assert staged.stat().st_mtime_ns == staged_mtime
+    assert staged.read_bytes() == kept
+    assert (root / "initial" / "1__ont.fastq").read_bytes() == ont_r1.read_bytes()
+    assert not checkpoint.exists()
+    assert (root / ".log" / "reads_manifest.tsv").read_text() == text
     assert generate_pending(root) is False
     ont_r1.unlink()
     assert generate_pending(root) is True
     dispatcher = (root / ".generate" / "generate.sh").read_text(encoding="utf-8")
     assert "generation illumina is complete" in dispatcher
     assert "illumina.sh" in dispatcher and "ont.sh" in dispatcher
+
+
+def test_named_generation_preserves_normalized_single_end_on_restage(tmp_path):
+    from samovar.config import load_reads_manifest, write_generated_reads_manifest
+    from samovar.seqio import normalize_single_end_read_ids, stage_manifest_rows
+
+    args = _named_generate_args(tmp_path, generation='ont', reads_generator='ont', model='nanosim')
+    setup_iss_test(args)
+    root = Path(args.output_dir)
+    src = root / 'generations/ont/1_full_R1.fastq'
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_text('@a/1\nAC\n+\nII\n')
+    manifest = write_generated_reads_manifest(str(root), args)
+    work = root / 'initial'
+    copy, = normalize_single_end_read_ids(work)
+    assert copy.read_text() == '@a\nAC\n+\nII\n'
+    mtime = copy.stat().st_mtime_ns
+    rows = load_reads_manifest(manifest)
+    assert stage_manifest_rows(rows, work) == [copy]
+    assert copy.stat().st_mtime_ns == mtime
+    assert src.read_text().startswith('@a/1\n')
+    copy.write_text('@a\nTT\n+\nII\n')
+    with pytest.raises(ValueError, match='refusing to replace'):
+        stage_manifest_rows(rows, work)
+
+
+def test_named_generation_leaves_explicit_manifest_in_use(tmp_path):
+    from samovar.config import record_reads_manifest, write_generated_reads_manifest
+
+    args = _named_generate_args(tmp_path)
+    setup_iss_test(args)
+    root = Path(args.output_dir)
+    log = root / '.log'
+    external = tmp_path / 'chosen.tsv'
+    external.write_text('selected input\n')
+    record_reads_manifest(str(root), str(external), [])
+    config = log / 'configs/config_init.yaml'
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(yaml.safe_dump({'reads_manifest': str(external)}))
+    checkpoint = log / 'checkpoints/setup_reads.done'
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint.touch()
+    for mate in ('R1', 'R2'):
+        source = root / f'generations/illumina/1_full_{mate}.fastq'
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('@a\nAC\n+\nII\n')
+    assert write_generated_reads_manifest(str(root), args)
+    assert checkpoint.exists()
+    assert (log / 'reads_manifest.tsv').read_bytes() == external.read_bytes()
+    assert not list((root / 'initial').glob('*.fastq'))
+
+
+def test_named_generation_refreshes_derived_pool_on_append(tmp_path, monkeypatch):
+    from samovar.config import load_reads_manifest, write_generated_reads_manifest
+
+    args = _named_generate_args(tmp_path, generation='A')
+    setup_iss_test(args)
+    root = Path(args.output_dir)
+    log = root / '.log'
+    derived = log / 'inputs' / 'pooled_reads_manifest.tsv'
+    config = log / 'configs' / 'config_init.yaml'
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(yaml.safe_dump({'reads_manifest': str(derived), 'pool_groups': {'p': ['1']},
+                                      'pool_source_manifest': str(root / 'reads_manifest.tsv')}))
+    checkpoint = log / 'checkpoints' / 'setup_reads.done'
+    for name in ('A', 'B'):
+        if name == 'B':
+            args = _named_generate_args(tmp_path, generation=name)
+            setup_iss_test(args)
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            checkpoint.touch()
+        for mate in ('R1', 'R2'):
+            src = root / 'generations' / name / f'1_full_{mate}.fastq'
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text(f'@{name}\nAC\n+\nII\n')
+        if name == 'A':
+            write_generated_reads_manifest(str(root), args)
+        else:
+            from samovar.config import recover_named_manifests
+
+            def interrupt(*args):
+                raise OSError('interrupted')
+
+            with monkeypatch.context() as m:
+                m.setattr('samovar.seqio.stage_pool_groups', interrupt)
+                with pytest.raises(OSError, match='interrupted'):
+                    write_generated_reads_manifest(str(root), args)
+            assert checkpoint.exists()
+            assert {r['library_id'] for r in load_reads_manifest(str(root / 'reads_manifest.tsv'))} == {'A'}
+            recover_named_manifests(str(root))
+    assert not checkpoint.exists()
+    assert {(r['library_id'], r['pool']) for r in load_reads_manifest(str(derived))} == {('A', 'p'), ('B', 'p')}
+    assert (log / 'reads_manifest.tsv').read_bytes() == derived.read_bytes()
+
+
+def test_old_pool_requires_prepare_before_new_generation(tmp_path):
+    from samovar.config import admit_generation
+
+    config = tmp_path / '.log/configs/config_init.yaml'
+    config.parent.mkdir(parents=True)
+    config.write_text(yaml.safe_dump({'pool_groups': {'p': ['1']}, 'reads_manifest': 'derived.tsv'}))
+    with pytest.raises(ValueError, match='samovar prepare'):
+        admit_generation(tmp_path, {'name': 'B'})

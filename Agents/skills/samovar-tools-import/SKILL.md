@@ -79,7 +79,8 @@ files. Test the selected tool's actual combinations in its consuming stage.
 
 A CLI-only ML program that has no `reprofile()` will fail `--pytest` for
 `--type ml` / `reprofiler`. Say that, and offer a Python wrapper that
-implements `reprofile()`. Import without `--pytest` only after the user
+implements `reprofile()`. Include that option in the refusal report even when
+the user did not authorize writing the wrapper. Import without `--pytest` only after the user
 explicitly accepts it, and label the result "not contract-certified".
 
 ## 4. Tests, then the stage
@@ -90,6 +91,13 @@ real program or adapter and check non-empty, meaningful output (columns,
 taxids, row or read counts), not only the exit code. Include negative cases: empty or corrupt
 input, wrong columns, and a missing database when the tool needs one. Those
 must fail with the expected error, not an empty success.
+
+For native QC, exercise the actual SAMOVAR QC adapter on both valid and
+malformed input. For example, fastp can print `ERROR:` for unequal sequence
+and quality lengths but exit zero. Check that SAMOVAR rejects that record
+and does not publish a partial FASTQ. Record the native diagnostic separately;
+do not claim the binary exited nonzero or patch it to make the test pass.
+A valid input whose reads all fail filters is a different case.
 
 Then run the shipped contract:
 
@@ -118,12 +126,15 @@ logistic classifier described as an ML program is `--type ml` and must provide
 
 ## 5. Respect the user's authorization
 
-Reading `--help` and running pytest against a temporary config do not need
-confirmation. A request to import a specified tool authorizes its registration;
-use existing authorization and user preferences rather than asking again.
-Ask only when the intended registration, installation, or scientific choice
-remains unclear. Do not install packages or replace an existing registration
-unless the request authorizes that action.
+Run the checks in an isolated temporary config. Do not write to the user's
+installation just because they described a tool or asked for an import.
+After validation, show the exact registration command with all flags and
+its destination. Require explicit approval for that command before writing
+it to the user's config. If that exact command and destination were already
+approved, do not ask again. Record the decision in `approval.txt`. Without
+approval, leave the user's config unchanged, including in noninteractive
+sessions. Never install packages or overwrite a registration without explicit
+permission.
 
 If the work is blocked (no executable, wrong group, contract failed, native
 path unsupported, or the user said no), report that and stop. Do not swap in
@@ -135,5 +146,5 @@ Keep the session in the user's project so it can be repeated with
 `bash commands.sh` on the same SAMOVAR version: `description.md`,
 `questions.md`, `manifest.yaml`, `adapter.py` when needed, `test_<tool>.py`,
 `fixtures/`, `commands.sh`, `pytest.log`, `contract_pytest.log`, `smoke.log`,
-and a record of the user's authorization. Do not put secrets or machine-local
+`approval.txt` documenting the user's authorization. Do not put secrets or machine-local
 trees in those files.

@@ -335,7 +335,8 @@ def test_generate_pipeline(tmp_path):
         assert "set -e" in pipeline_content
         assert "_runtime-env" in pipeline_content
         assert "samovar\" score annotators" in pipeline_content or "samovar score annotators" in pipeline_content
-        assert "score profiles" in pipeline_content
+        assert "score profiles --pipeline-stage" in pipeline_content
+        assert "score annotators --pipeline-stage" in pipeline_content
         assert "workflow/compare_annotations.py" not in pipeline_content
         assert "workflow/compare_annotations.R" not in pipeline_content
         assert "export R_PATH=" not in pipeline_content
@@ -367,9 +368,8 @@ def test_generate_pipeline(tmp_path):
             marker = f'"$out_dir/{stage}_annotations_plots" \\\n'
             assert marker in pipeline_content
             follow = pipeline_content.split(marker, 1)[1].lstrip()
-            assert follow.startswith(
-                f'--csv "$out_dir/{stage}_annotations/combined_annotation_table.csv"'
-            )
+            assert follow.startswith('--show-top')
+            assert f'--csv "$out_dir/{stage}_annotations/combined_annotation_table.csv"' not in pipeline_content
         assert "workflow/ML.py" in pipeline_content
         assert "--seed 42" in pipeline_content
         assert "samovar.seqio" in pipeline_content
@@ -682,15 +682,17 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
 
     source = tmp_path / "viz.yaml"
     source.write_text(yaml.safe_dump({"input_dir": "/path/to/reads", "viz": {
-        "full": True, "opal": True, "metrics_sample": 50000, "metrics": ["accuracy", "tnr"],
+        "full": True, "opal": True, "metrics_sample": 50000, "metrics": ["accuracy", "tnr"], "style": "opal",
     }}))
     args = argparse.Namespace(input_config=str(source), input_dir=None, output_dir=str(tmp_path / "run with spaces"),
                               cores=2, viz_full=False if override else None,
                               viz_opal=False if override else None,
+                              viz_style=["altair", "opal"] if override else None,
                               viz_metrics_sample=0 if override else None,
                               viz_metrics=["accuracy,f1"] if override else None)
     config = PipelineConfig.from_args(args)
-    assert config.viz == {"full": not override, "opal": not override,
+    assert config.viz == {"style": ["altair", "opal"] if override else "opal",
+                          "full": not override, "opal": not override,
                           "metrics_sample": 0 if override else 50000,
                           "metrics": ["accuracy", "f1"] if override else ["accuracy", "tnr"]}
     configs = config.generate_configs(config.output_dir)
@@ -710,7 +712,7 @@ def test_viz_settings_yaml_cli_and_all_pipeline_stages(tmp_path, override):
 
 
 @pytest.mark.parametrize("viz", [{"metrics_sample": -1}, {"metrics_sample": 1.5},
-                                 {"opal": "false"}, {"metrics": "typo"}, {"typo": True}])
+                                 {"style": "typo"}, {"style": []}, {"style": ["altair", "oops"]}, {"opal": "false"}, {"metrics": "typo"}, {"typo": True}])
 def test_viz_settings_reject_invalid_values(viz):
     with pytest.raises(ValueError):
         PipelineConfig(viz=viz)
@@ -1000,3 +1002,249 @@ def test_prepare_seed_overrides_are_recorded_in_hydra(tmp_path):
                                            'reads_generator': 11, 'reprofiler': 19}
     for key in ('annotation2iss', 'reprofiling', 'scoring'):
         assert snapshot['stage_configs'][key]['seed'] == 0
+
+
+def test_prepare_redraws_both_table_score_copies_before_viz(tmp_path):
+    import json
+    from samovar.table_scorers import write_table_score_plots
+
+    root = tmp_path / 'run'
+    args = argparse.Namespace(input_config=None, input_dir='/path/to/reads', output_dir=str(root), cores=1,
+                              viz_style=['altair'], viz_full=True)
+    config = PipelineConfig.from_args(args)
+    config.generate_configs(str(root))
+    selection = root / 'regenerated/.regenerated_abundance/table_selection.json'
+    selection.parent.mkdir(parents=True, exist_ok=True)
+    payload = {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                      'candidates': [{'mode': 'direct', 'ks_statistic': 0.5}]}}}
+    selection.write_text(json.dumps(payload))
+    mirror = selection.parent / 'table_score_plots'
+    write_table_score_plots(payload, mirror)
+    assert not (root / '.log/checkpoints/viz_regenerated.done').exists()
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in selection.parent.rglob('*.json')}
+    args.viz_style = ['cnsplots']
+    PipelineConfig.from_args(args).generate_configs(str(root))
+    for folder in (root / 'regenerated_annotations_plots', mirror):
+        assert (folder / 'TableScore_toy_bars.png').is_file()
+        assert not list(folder.glob('TableScore_*.html'))
+    assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before}
+
+
+@pytest.mark.parametrize('failure', ['csv', 'mirror'])
+@pytest.mark.parametrize('route', ['combined', 'staged', 'single'])
+def test_prepare_after_failed_table_report_uses_last_published_selection(tmp_path, monkeypatch, route, failure):
+    import json
+    import pandas as pd
+    from samovar import score_views, table_scorers
+
+    root = tmp_path / 'run'
+    args = argparse.Namespace(input_config=None, input_dir='/path/to/reads', output_dir=str(root), cores=1,
+                              viz_style=['altair'])
+    PipelineConfig.from_args(args).generate_configs(str(root))
+    dest = root / 'regenerated/.regenerated_abundance'
+    candidates = dest / '.table_candidates'
+    primary, mirror = table_scorers.table_score_plot_dirs(dest)
+
+    def result(value):
+        return {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                        'candidates': [{'mode': 'direct', 'ks_statistic': value}]}}}
+
+    winner = dest / 'toy.csv'
+    initial = pd.DataFrame({'taxid': [562, 9606], 'N_1': [1, 9], 'N_2': [3, 7]})
+    replacement = pd.DataFrame({'taxid': [562, 9606], 'N_1': [9, 1], 'N_2': [7, 3]})
+    table_scorers.publish_table_scores(result(0.25), dest, {}, candidates=candidates,
+                                      winners={'toy': initial, 'old': initial})
+    old_result = json.loads((dest / 'table_selection.json').read_text())
+    unrelated = dest / 'notes.csv'
+    unrelated.write_text('not managed')
+    retired = dest / 'old.csv'
+    old_csv = winner.read_bytes()
+    before = {p: p.read_bytes() for folder in (primary, mirror) for p in folder.glob('*_mqc.json')}
+    assert len(before) >= 2
+    from samovar.abundance import observed_abundance_dir, write_abundance_dir
+    from samovar.regenerate import regenerate_annotation_tables, stage_regenerate_tables
+
+    observed = observed_abundance_dir(root)
+    write_abundance_dir(observed, {'toy': replacement})
+    modes = ['direct'] if route == 'single' else ['direct', 'bootstrap']
+    cfg = {'table_reads_generators': modes, 'N': 2, 'N_reads': 10, 'seed': 1}
+    for name in ['old', 'generated', *modes]:
+        write_abundance_dir(candidates / name, {'old': initial})
+    if route == 'single':
+        with pytest.raises(ValueError, match='Published table selection'):
+            regenerate_annotation_tables(observed, dest, cfg, select_best=True)
+        assert winner.read_bytes() == old_csv
+    if route != 'combined':
+        stage_regenerate_tables(root, cfg)
+        expected = ['generated'] if route == 'single' else modes
+        current_tables = table_scorers.load_tables_by_mode_from_run(root)
+        assert set(current_tables) == set(expected)
+        assert all(set(tables) == {'toy'} for tables in current_tables.values())
+        assert json.loads((dest / 'table_selection.json').read_text()) == old_result
+
+    def score():
+        if route == 'combined':
+            return regenerate_annotation_tables(observed, dest, cfg, select_best=True)
+        return table_scorers.stage_score_regenerated_tables(root, cfg)['tables']
+
+    assert winner.read_bytes() == old_csv
+    publish = score_views._publish
+
+    def fail(page, staging, base):
+        target = base / page.relative_to(staging)
+        if failure == 'csv' and target == winner:
+            raise PermissionError('csv blocked')
+        if failure == 'mirror' and page.name.endswith('_mqc.json') and target.parent == mirror:
+            raise PermissionError('mirror blocked')
+        return publish(page, staging, base)
+
+    with monkeypatch.context() as m:
+        m.setattr(score_views, '_publish', fail)
+        with pytest.raises(PermissionError, match=f'{failure} blocked'):
+            score()
+    assert winner.read_bytes() == old_csv
+    assert json.loads((dest / 'table_selection.json').read_text()) == old_result
+    pending = table_scorers.load_tables_by_mode_from_run(root)
+    assert set(pending) == ({'generated'} if route == 'single' else set(modes))
+    assert all(set(group) == {'toy'} for group in pending.values())
+    actual = []
+    draw = table_scorers.write_table_score_plots
+
+    def record(payload, *a, **kw):
+        actual.append(payload)
+        return draw(payload, *a, **kw)
+
+    monkeypatch.setattr(table_scorers, 'write_table_score_plots', record)
+    args.viz_style = ['cnsplots']
+    PipelineConfig.from_args(args).generate_configs(str(root))
+    assert actual == [old_result]
+    assert {p: p.read_bytes() for p in before} == before
+    for folder in (primary, mirror):
+        assert (folder / 'TableScore_toy_bars.png').is_file()
+    assert retired.read_bytes() == old_csv
+    if route == 'combined' and failure == 'mirror':
+        current = table_scorers.stage_score_regenerated_tables(root, cfg)['tables']
+    else:
+        current = score()
+    assert not retired.exists()
+    assert unrelated.read_text() == 'not managed'
+    published = json.loads((dest / 'table_selection.json').read_text())
+    assert published['published_tables'] == ['toy']
+    assert published['by_annotator'] != old_result['by_annotator']
+    if route == 'single':
+        assert not current and not published['winner_by_annotator']
+        assert winner.read_bytes() == replacement.to_csv(index=False).encode() != old_csv
+    else:
+        assert winner.read_bytes() == current['toy'].to_csv(index=False).encode() != old_csv
+    expected = tmp_path / 'expected'
+    table_scorers._table_panels(published, expected, set())
+    reports = {p.name: p.read_bytes() for p in expected.glob('*_mqc.json')}
+    assert reports
+    for folder in (primary, mirror):
+        assert {p.name: p.read_bytes() for p in folder.glob('TableScore_*_mqc.json')} == reports
+    if route == 'combined':
+        loaded = table_scorers.load_tables_by_mode_from_run(root)
+        assert set(loaded) == set(modes)
+        assert all(set(tables) == {'toy'} for tables in loaded.values())
+        reranked = table_scorers.stage_score_regenerated_tables(root, cfg)
+        assert set(reranked['tables']) == {'toy'}
+
+
+def test_legacy_candidate_name_does_not_authorize_csv_deletion(tmp_path):
+    import json
+    import pandas as pd
+    from samovar.table_scorers import publish_table_scores, rank_methods_per_annotator
+
+    dest = tmp_path / 'regenerated/.regenerated_abundance'
+    dest.mkdir(parents=True)
+    selection = dest / 'table_selection.json'
+    source = pd.DataFrame({'taxid': [562, 9606], 'N_1': [1, 9], 'N_2': [3, 7]})
+    alternative = pd.DataFrame({'taxid': [562, 9606], 'N_1': [5, 5], 'N_2': [4, 6]})
+    ranked = rank_methods_per_annotator({'notes': source, 'old': source},
+                                        {'A': {'notes': source, 'old': alternative}}, 'shannon_ks')
+    assert 'notes' in ranked['by_annotator'] and set(ranked['winner_by_annotator']) == {'old'}
+    selection.write_text(json.dumps({k: v for k, v in ranked.items() if k != 'tables'}))
+    (dest / 'old.csv').write_text('old')
+    (dest / 'notes.csv').write_text('keep')
+    with pytest.raises(ValueError, match='fresh output directory'):
+        publish_table_scores({'winner': 'new'}, dest, {}, winners={'new': alternative})
+    assert {p.name for p in dest.glob('*.csv')} == {'old.csv', 'notes.csv'}
+    assert (dest / 'notes.csv').read_text() == 'keep'
+    assert (dest / 'old.csv').read_text() == 'old'
+    (dest / 'notes.csv').rename(dest / 'user.csv')
+    publish_table_scores({'winner': 'new'}, dest, {}, winners={'new': alternative})
+    assert {p.name for p in dest.glob('*.csv')} == {'new.csv', 'user.csv'}
+    assert (dest / 'user.csv').read_text() == 'keep'
+
+
+def test_retry_after_mirror_failure_preserves_tied_winner_order(tmp_path, monkeypatch):
+    import json
+    import pandas as pd
+    from samovar import regenerate, score_views, table_scorers
+    from samovar.abundance import observed_abundance_dir, regenerated_abundance_dir, write_abundance_dir
+
+    observed = observed_abundance_dir(tmp_path)
+    dest = regenerated_abundance_dir(tmp_path)
+    primary, mirror = table_scorers.table_score_plot_dirs(dest)
+    original = pd.DataFrame({'taxid': [562, 9606], 'N_1': [1, 9], 'N_2': [2, 8]})
+    write_abundance_dir(observed, {'toy': original})
+    first = pd.DataFrame({'taxid': [562, 9606], 'N_1': [4, 6], 'N_2': [5, 5]})
+    second = first.copy()
+    second['N_1'] = [6, 4]
+    candidates = {'direct': first, 'bootstrap': second}
+
+    def supply(_source, target, config, _data):
+        tables = {'toy': candidates[config['regeneration_mode']]}
+        write_abundance_dir(target, tables)
+        return tables
+
+    publish = score_views._publish
+    failed_winners = []
+
+    def fail(page, staging, base):
+        if page.name.endswith('_mqc.json') and (base / page.relative_to(staging)).parent == mirror:
+            failed_winners.append((dest / 'toy.csv').read_bytes())
+            raise PermissionError('mirror blocked')
+        return publish(page, staging, base)
+
+    cfg = {'table_reads_generators': list(candidates), 'table_score': 'shannon_ks'}
+    with monkeypatch.context() as m:
+        m.setattr(regenerate, '_regenerate_one_mode', supply)
+        m.setattr(score_views, '_publish', fail)
+        with pytest.raises(PermissionError, match='mirror blocked'):
+            regenerate.regenerate_annotation_tables(observed, dest, cfg, select_best=True)
+    assert not (dest / 'toy.csv').exists()
+    result = table_scorers.stage_score_regenerated_tables(tmp_path, cfg)
+    rows = result['by_annotator']['toy']['candidates']
+    assert len(rows) == 2 and len({(r['rank_value'], r['pvalue']) for r in rows}) == 1
+    assert json.loads((dest / 'table_selection.json').read_text())['winner'] == 'direct'
+    assert failed_winners == [first.to_csv(index=False).encode()] == [(dest / 'toy.csv').read_bytes()]
+
+
+def test_no_comparable_winner_preserves_complete_publication(tmp_path):
+    import pandas as pd
+    from samovar import table_scorers
+    from samovar.abundance import observed_abundance_dir, regenerated_abundance_dir, write_abundance_dir
+
+    observed = pd.DataFrame({'taxid': [562, 9606], 'N_1': [1, 9], 'N_2': [3, 7]})
+    first = pd.DataFrame({'taxid': [562, 9606], 'N_1': [6, 4], 'N_2': [8, 2]})
+    dest = regenerated_abundance_dir(tmp_path)
+    candidates = dest / '.table_candidates'
+    primary, mirror = table_scorers.table_score_plot_dirs(dest)
+    write_abundance_dir(observed_abundance_dir(tmp_path), {'toy': observed})
+    write_abundance_dir(candidates / 'A', {'toy': first})
+    table_scorers.stage_score_regenerated_tables(tmp_path)
+
+    def publication():
+        files = [dest / 'toy.csv', dest / 'table_selection.json']
+        for folder in (primary, mirror):
+            assert list(folder.glob('TableScore_*_mqc.json'))
+            files.extend(p for p in folder.iterdir() if p.is_file())
+        return {p: p.read_bytes() for p in files}
+
+    before = publication()
+    for mode in ('A', 'B'):
+        write_abundance_dir(candidates / mode, {'toy': observed})
+    with pytest.raises(RuntimeError, match='No comparable winner'):
+        table_scorers.stage_score_regenerated_tables(tmp_path)
+    assert publication() == before

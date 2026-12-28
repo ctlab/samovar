@@ -41,7 +41,7 @@ from samovar.seqio import (
 from samovar.table_scorers import stage_score_regenerated_tables
 from samovar.sample_scorers import sample_qc_configured, stage_score_sample_qc
 from samovar.sample_filters import sample_filter_configured, stage_filter_sample_qc
-from samovar.viz_annotation import compare_annotations
+from samovar.viz_annotation import _finish_annotator_scores, compare_annotations, normalize_viz_config
 
 PathLike = Union[str, os.PathLike]
 
@@ -378,11 +378,11 @@ def _viz_and_score(
     *,
     combined: Optional[Path] = None,
 ) -> None:
+    viz = normalize_viz_config(scoring_cfg.get("viz"))
+    published = set()
     try:
-        from samovar.viz_annotation import normalize_viz_config
-
-        viz = normalize_viz_config(scoring_cfg.get("viz"))
         compare_annotations(
+            published=published,
             annotation_dir=str(annotation_dir),
             output_dir=str(plots_dir),
             csv_file=str(combined) if combined else None,
@@ -393,11 +393,13 @@ def _viz_and_score(
             metrics_sample=viz["metrics_sample"],
             consensus=scoring_cfg.get('consensus'),
             metrics=viz["metrics"],
+            style=viz["style"],
             seed=int(scoring_cfg.get("seed", 42)),
             threads=int(scoring_cfg.get("cores", 1)),
         )
     except Exception as exc:
         print(f"[apply] visualization skipped ({stage}): {exc}", file=sys.stderr)
+    _finish_annotator_scores(plots_dir, viz, published)
     cfg = dict(scoring_cfg)
     cfg["output_dir"] = str(dest)
     run_custom_scorers(dest, config=cfg, stage=stage)

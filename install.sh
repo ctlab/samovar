@@ -1067,8 +1067,9 @@ if [ -n "${CXX_BIN:-}" ]; then
     make -C src/cpp CXX="$CXX_BIN"
     chmod +x bin/samovar_combine_annotations 2>/dev/null || true
 else
-    echo "Warning: no C++ compiler (g++/c++/clang++); annotation merge will try to compile on first use."
+    echo "No C++ compiler (g++/c++/clang++); checking the prebuilt annotation combiner."
 fi
+"$PYTHON_PATH" -m samovar.combine_tables preflight
 
 if [ "$INSTALL_ASK" = "1" ]; then
     echo "Ask mode: optional extras are imported from your answers after the core install."

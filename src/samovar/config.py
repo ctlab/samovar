@@ -644,6 +644,8 @@ def admit_generation(output_dir, identity: Mapping[str, Any]) -> str:
     name = str(identity["name"])
     stored = generation_record(root, name)
     if not stored:
+        if name != DEFAULT_GENERATION:
+            _generated_manifest_settings(root)
         return "add"
     if stored.get("identity") != dict(identity):
         raise ValueError(
@@ -676,6 +678,30 @@ def _manifest_rows(path: Path) -> List[Dict[str, str]]:
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         return [{key: value or "" for key, value in row.items()} for row in reader]
+
+
+def _generated_manifest_settings(root: Path):
+    """Return whether the prepared run uses the generated TSV and its pool mapping."""
+    config = root / '.log' / 'configs' / 'config_init.yaml'
+    if not config.is_file():
+        return True, None
+    saved = yaml.safe_load(config.read_text()) or {}
+    selected = saved.get('pool_source_manifest') or saved.get('reads_manifest')
+    active = bool(selected and Path(selected).resolve() == (root / 'reads_manifest.tsv').resolve())
+    if (saved.get('pool_groups') and not saved.get('pool_source_manifest')) or (
+            active and 'pool_source_manifest' not in saved):
+        raise ValueError('Run samovar prepare again before appending to this older generated run')
+    return active, saved.get('pool_groups')
+
+
+def recover_named_manifests(output_dir: str) -> None:
+    """Finished FASTQ may outlive an interrupted manifest publication."""
+    root = Path(output_dir)
+    for record in iter_generations(root):
+        identity = record['identity']
+        name = identity['name']
+        if name != DEFAULT_GENERATION and generation_complete(root, name):
+            write_generated_reads_manifest(output_dir, argparse.Namespace(generation=name, **identity))
 
 
 def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
@@ -783,13 +809,28 @@ def write_generated_reads_manifest(output_dir: str, args: Any) -> Optional[str]:
             })
     if not rows:
         return None
-    if previous:
-        known = {str(Path(row.get("path") or "").resolve()) for row in previous if row.get("path")}
-        added = [row for row in rows if row["path"] not in known]
-        if not added:
-            return None
-        return write_reads_manifest(str(dest), previous + added)
-    return write_reads_manifest(str(dest), rows)
+    known = {str(Path(row["path"]).resolve()) for row in previous if row.get("path")}
+    added = [row for row in rows if row["path"] not in known]
+    if not added:
+        return None
+    rows = previous + added
+    if name == DEFAULT_GENERATION:
+        return write_reads_manifest(str(dest), rows)
+    active, groups = _generated_manifest_settings(root)
+    # Publish the source TSV last. On interruption exec can rediscover the
+    # missing rows and finish staging without generating FASTQ again.
+    pending = root / '.reads_manifest.tsv.pending'
+    write_reads_manifest(str(pending), rows)
+    if active:
+        from samovar.seqio import stage_manifest_rows, stage_pool_groups
+
+        if groups:
+            stage_pool_groups(str(pending), str(root), groups)
+        else:
+            stage_manifest_rows(added, root / 'initial')
+            record_reads_manifest(str(root), str(pending), rows)
+    pending.replace(dest)
+    return str(dest)
 
 
 def record_reads_manifest(output_dir: str, manifest_path: str, rows: List[Dict[str, str]]) -> List[str]:
@@ -859,6 +900,7 @@ class PipelineConfig:
     reads_rows: Optional[List[Dict[str, str]]] = None
     routing: Optional[Dict] = None
     pool_groups: Optional[Dict] = None
+    pool_source_manifest: Optional[str] = None
     regeneration: Optional[Dict] = None
     output_dir: str = DEFAULT_OUTPUT_DIR
     annotators: List[AnnotatorConfig] = None
@@ -1051,6 +1093,13 @@ class PipelineConfig:
                 config.routing = input_config.get('routing') or {}
                 config.pool_groups = input_config.get('pool_groups')
                 config.regeneration = input_config.get('regeneration')
+                if isinstance(config.regeneration, dict) and 'silva_16s' in config.regeneration:
+                    from samovar.regeneration_reference import validate_settings
+                    validate_settings(config.regeneration)
+                    source = config.regeneration['silva_16s']
+                    source['mapping'] = str((Path(args.input_config).parent / source['mapping']).resolve())
+                    if not Path(source['mapping']).is_file():
+                        raise ValueError(f"Missing 16S mapping: {source['mapping']}")
                 raw_manifest = str(input_config.get("reads_manifest") or "").strip()
                 if raw_manifest:
                     manifest_path = Path(raw_manifest)
@@ -1459,6 +1508,9 @@ class PipelineConfig:
 
         validate_annotation_routing(config.routing)
         validate_routing_resume(config)
+        if config.pool_groups:
+            # configure_pool_groups replaces reads_manifest with its derived table.
+            config.pool_source_manifest = config.reads_manifest or str(Path(config.output_dir).resolve() / 'reads_manifest.tsv')
         configure_pool_groups(config, input_config.get('pool_groups'))
         if config.input_dir and not config.reads_rows:
             from samovar.seqio import link_or_copy_reads
@@ -2062,7 +2114,7 @@ class PipelineConfig:
         if not isinstance(viz, dict):
             raise ValueError("viz must be a mapping")
         viz = dict(viz)
-        for key in ("full", "opal", "metrics_sample", "metrics"):
+        for key in ("full", "opal", "metrics_sample", "metrics", "style"):
             value = getattr(args, f"viz_{key}", None)
             if value is not None:
                 viz[key] = value
@@ -2137,6 +2189,9 @@ class PipelineConfig:
             aligner=getattr(args, "assembly_aligner", None) or "",
             mag_quantifier=getattr(args, "assembly_mag_quantifier", None) or "",
             mag_mode=getattr(args, "assembly_mag_mode", None) or "",
+            mag_homology=getattr(args, "mag_homology", "tetra"),
+            mag_min_ani=getattr(args, "mag_min_ani", None),
+            mag_min_af=getattr(args, "mag_min_af", None),
         )
         if slot:
             for ann in config.annotators or []:
@@ -2196,8 +2251,8 @@ class PipelineConfig:
         config._reject_unused_initial_ground_truth()
         from samovar.regenerate import validate_regeneration_resume
         validate_regeneration_resume(config)
-        if config.regeneration and (not isinstance(config.regeneration, dict) or set(config.regeneration) - {'template', 'library_weights'}):
-            raise ValueError('regeneration accepts template and library_weights')
+        from samovar.regeneration_reference import validate_settings
+        validate_settings(config.regeneration if config.regeneration is not None else {})
         from samovar.exec_control import step_in_window
         if step_in_window('regenerate_reads', config.startpoint, config.endpoint):
             from samovar.regenerate import validate_legacy_hybrid_template
@@ -2282,6 +2337,7 @@ class PipelineConfig:
         # Generate initial annotator config
         init_annotator_config = {
             'pool_groups': self.pool_groups,
+            'pool_source_manifest': self.pool_source_manifest,
             'reads_manifest': str(base_path / '.log' / 'inputs' / 'pooled_reads_manifest.tsv') if self.pool_groups else (self.reads_manifest or generated_manifest),
             'manifest_annotations': manifest_annotations,
             'routing': (self.routing or {}).get('initial', {}),
@@ -2319,6 +2375,7 @@ class PipelineConfig:
 
         # Generate annotation2iss config
         annotation2iss_config = {
+            "viz": self.viz,
             'run_dir': str(base_path),
             'initial_reads_manifest': init_annotator_config['reads_manifest'] or str(base_path / 'reads_manifest.tsv'),
             'regeneration': self.regeneration or {},
@@ -2415,6 +2472,15 @@ class PipelineConfig:
                 from samovar.exec_control import clear_checkpoints
                 for stage in ('viz_initial', 'viz_regenerated', 'viz_reprofiled'):
                     clear_checkpoints(str(base_path), stage)
+            elif (previous.get('viz') or {}).get('style') != self.viz.get('style'):
+                from samovar.score_views import redraw_stage
+
+                from samovar.stage_report import table_selection_paths
+
+                for stage in ('initial', 'regenerated', 'reprofiled'):
+                    table_only = stage == 'regenerated' and any(p.is_file() for p in table_selection_paths(base_path))
+                    if table_only or (base_path / '.log/checkpoints' / f'viz_{stage}.done').is_file():
+                        redraw_stage(base_path / f'{stage}_annotations_plots', self.viz.get('style'))
         with open(scoring_path, 'w') as f:
             yaml.dump(scoring_config, f)
         configs['scoring'] = str(scoring_path)
@@ -2592,7 +2658,7 @@ class PipelineConfig:
         if self.pool_groups:
             import json
 
-            source = shlex.quote(str(self.reads_manifest)) if self.reads_manifest else '"$out_dir/reads_manifest.tsv"'
+            source = shlex.quote(self.pool_source_manifest) if self.pool_source_manifest else '"$out_dir/reads_manifest.tsv"'
             groups = shlex.quote(json.dumps(self.pool_groups))
             return (
                 '"$PYTHON_PATH" -c \'import sys,json; from samovar.seqio import stage_pool_groups; '
@@ -2852,21 +2918,17 @@ mkdir -p "$XDG_CACHE_HOME"
 
         score_bin = shlex.quote(str(root / "bin" / "samovar"))
 
-        def _viz_body(stage: str, *, csv: bool) -> str:
+        def _viz_body(stage: str) -> str:
             lines = []
             if has_read_tools:
-                csv_flag = (
-                    f' \\\n    --csv "$out_dir/{stage}_annotations/combined_annotation_table.csv"'
-                    if csv else ""
-                )
                 lines.append(
-                    f"{score_bin} score annotators \\\n"
+                    f"{score_bin} score annotators --pipeline-stage \\\n"
                     f'    --annotation-dir "$out_dir/{stage}_annotations" \\\n'
-                    f'    --output-dir "$out_dir/{stage}_annotations_plots"{csv_flag} \\\n'
+                    f'    --output-dir "$out_dir/{stage}_annotations_plots" \\\n'
                     f"    --show-top 0 --config {configs['scoring']}"
                 )
             lines.append(
-                f"{score_bin} score profiles \\\n"
+                f"{score_bin} score profiles --pipeline-stage \\\n"
                 f'    --output-dir "$out_dir" --stage {stage} \\\n'
                 f"    --config {configs['scoring']}"
             )
@@ -2876,13 +2938,20 @@ mkdir -p "$XDG_CACHE_HOME"
             )
             return "\n".join(lines)
 
-        viz_initial = _checkpoint_block("viz_initial", _viz_body("initial", csv=False))
+        viz_initial = _checkpoint_block("viz_initial", _viz_body("initial"))
 
-        abundance_tables = _checkpoint_block(
-            "abundance_tables",
-            (f'"$PYTHON_PATH" -m samovar.profiles materialize --output-dir "$out_dir" --config {configs["annotation2iss"]}'
-             if profile_mode else '"$PYTHON_PATH" -m samovar.abundance materialize --output_dir "$out_dir"'),
-        )
+        if profile_mode:
+            materialize = f'"$PYTHON_PATH" -m samovar.profiles materialize --output-dir "$out_dir" --config {configs["annotation2iss"]}'
+        else:
+            materialize = '"$PYTHON_PATH" -m samovar.abundance materialize --output_dir "$out_dir"'
+            generated = base_path / "reads_manifest.tsv"
+            source = self.pool_source_manifest or self.reads_manifest
+            if "cat-bootstrap" in (self.regeneration_modes or [self.regeneration_mode]):
+                materialize += " --from-cat"
+            elif (has_read_tools and (base_path / '.generate' / 'generate.sh').is_file()
+                    and (not source or Path(source).resolve() == generated.resolve())):
+                materialize += " --from-annotations"
+        abundance_tables = _checkpoint_block("abundance_tables", materialize)
 
         regenerate_tables = _checkpoint_block(
             "regenerate_tables",
@@ -3005,7 +3074,7 @@ fi
             combine_regen_body,
         )
 
-        viz_regenerated = _checkpoint_block("viz_regenerated", _viz_body("regenerated", csv=True))
+        viz_regenerated = _checkpoint_block("viz_regenerated", _viz_body("regenerated"))
 
         if self.no_gpu:
             gpu_line = " \\\n    --no-gpu"
@@ -3037,7 +3106,7 @@ fi
                 f'\n"$PYTHON_PATH" -m samovar.profiles correct --output-dir "$out_dir" --config {configs["scoring"]}\n')
         reprofile = _checkpoint_block("reprofile", reprofile_body)
 
-        viz_reprofiled = _checkpoint_block("viz_reprofiled", _viz_body("reprofiled", csv=True))
+        viz_reprofiled = _checkpoint_block("viz_reprofiled", _viz_body("reprofiled"))
 
         footer = """"$PYTHON_PATH" -m samovar.stage_report overview "$out_dir" || true
 "$PYTHON_PATH" -m samovar.stage_report bundle "$out_dir" || true

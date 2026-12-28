@@ -749,8 +749,8 @@ def _argv_from_args(stage: str, args: Mapping[str, Any]) -> List[str]:
         if value is False or value in (None, "", [], {}) or key in {"custom_cli_flags", "tool_flags"}:
             continue
         flag = f"--{key}" if not str(key).startswith("-") else str(key)
-        if stage == "prepare" and key == "viz_metrics":
-            flag = "--viz-metrics"
+        if stage == "prepare" and key in {"viz_metrics", "viz_style"}:
+            flag = "--" + key.replace("_", "-")
         if value is True:
             out.append(flag)
             continue
@@ -825,6 +825,10 @@ def export_run(
                 models = source_root / 'reprofiled_annotations'
                 if models.is_dir():
                     for artifact in models.iterdir():
+                        if artifact.name == '.predictions.json' or (
+                            artifact.name.endswith('.artifact.json') and artifact.name != 'resampled_training_table.artifact.json'
+                        ):
+                            continue  # Prediction CSVs are not included in this model-only payload.
                         if artifact.suffix in {'.json', '.joblib'} or artifact.name == 'resampled_training_table.csv':
                             _copy_tree(artifact, portable / 'reprofiled_annotations' / artifact.name)
                 _rewrite_paths(portable, [source_root], portable)

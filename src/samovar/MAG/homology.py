@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assign stable MAG ids by tetranucleotide homology.
+"""Assign stable MAG ids by tetranucleotide homology or ANI.
 
 Query FASTA stems are not ids. Profiles are clustered, then matched to a
 catalog from the initial MAGs. A hit keeps that catalog id. A new cluster
@@ -15,6 +15,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
 
+from samovar.MAG.ani import add_options, assign_ani, validate_backend, write_evidence
 from samovar.MAG.tetra import (
     DEFAULT_THRESHOLD,
     N_KMERS,
@@ -46,7 +47,8 @@ def _is_fasta(path: Path) -> bool:
 
 
 def catalog_fasta_dir(catalog: Path) -> Path:
-    return Path(catalog).parent / "fastas"
+    catalog = Path(catalog)
+    return catalog.parent / ("fastas" if catalog.name == "catalog.tsv" else catalog.name + ".fastas")
 
 
 def _parse_counts(text: str) -> np.ndarray:
@@ -90,7 +92,9 @@ def _write_catalog(path: Path, rows: Sequence[dict]) -> None:
         lines.append(
             f"{row['mag_id']}\t{int(row['n'])}\t{_format_counts(row['counts'])}\t{row.get('source', '')}"
         )
-    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    pending = dest.with_suffix(dest.suffix + ".pending")
+    pending.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    pending.replace(dest)
 
 
 def _next_ids(existing: Sequence[str], n_new: int) -> List[str]:
@@ -142,12 +146,14 @@ def assign_ids(
     catalog_rows: Optional[Sequence[dict]] = None,
     *,
     threshold: float = DEFAULT_THRESHOLD,
+    backend="tetra", min_ani=None, min_af=None, threads=1, references=None,
 ) -> List[dict]:
     """Map each query FASTA to a stable mag id.
 
     Homologous queries share an id. A catalog hit reuses that id; otherwise
     the cluster gets a new ``M####`` id. Returned rows follow the query order.
     """
+    validate_backend(backend, min_ani, min_af)
     records = load_fasta_profiles(query_fastas)
     if not records:
         return []
@@ -155,6 +161,8 @@ def assign_ids(
         catalog = []
     else:
         catalog = catalog_rows
+    if backend == "skani":
+        return assign_ani(records, catalog, dict(references or {}), min_ani, min_af, threads)
     clusters = _cluster(records, threshold)
     ranked = sorted(
         clusters,
@@ -216,9 +224,10 @@ def assign_ids(
 def write_assignment_table(rows: Sequence[dict], dest: Path) -> None:
     lines = ["query\tmag_id\treference\trms_z\tmatch"]
     for row in rows:
+        rms = "" if row["rms_z"] is None else format(row["rms_z"], ".6g")
         lines.append(
             f"{row['query']}\t{row['mag_id']}\t{row.get('reference', '')}\t"
-            f"{float(row['rms_z']):.6g}\t{int(row['match'])}"
+            f"{rms}\t{int(row['match'])}"
         )
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -233,6 +242,7 @@ def stabilize_mags(
     threshold: float = DEFAULT_THRESHOLD,
     reference_dir: Optional[Path] = None,
     preserve_contigs: bool = False,
+    backend="tetra", min_ani=None, min_af=None, threads=1,
 ) -> List[dict]:
     """Rewrite ``query_dir`` into ``fasta_out`` using catalog ids.
 
@@ -240,13 +250,24 @@ def stabilize_mags(
     FASTAs are concatenated under one ``<mag_id>.fa``.
     """
     catalog_path = Path(catalog_path)
+    output = Path(fasta_out).resolve()
+    protected = {catalog_fasta_dir(catalog_path).resolve(), catalog_path.resolve().parent,
+                 Path(query_dir).resolve()}
+    if reference_dir is not None:
+        protected.add(Path(reference_dir).resolve())
+    if output in protected:
+        raise ValueError("MAG output must be separate from input and catalog directories")
     catalog_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = catalog_path.with_suffix(catalog_path.suffix + ".lock")
     with lock_path.open("a+", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         catalog = load_catalog(catalog_path)
+        stored = catalog_fasta_dir(catalog_path)
+        previous = {r["mag_id"] for r in catalog}
+        references = {r["mag_id"]: stored / (r["mag_id"] + ".fa") for r in catalog}
         if reference_dir is not None and not catalog:
             for rec in load_fasta_profiles(iter_mag_fastas(Path(reference_dir))):
+                references[rec["name"]] = rec["path"]
                 catalog.append(
                     {
                         "mag_id": rec["name"],
@@ -255,7 +276,21 @@ def stabilize_mags(
                         "source": rec["name"],
                     }
                 )
-        rows = assign_ids(iter_mag_fastas(query_dir), catalog, threshold=threshold)
+        rows = assign_ids(iter_mag_fastas(query_dir), catalog, threshold=threshold, backend=backend,
+                          min_ani=min_ani, min_af=min_af, threads=threads, references=references)
+        if backend == "skani":
+            from samovar.seqio import iter_seqio_fasta
+
+            stored.mkdir(parents=True, exist_ok=True)
+            references.update({r["mag_id"]: r["path"] for r in rows if r["status"] == "novel"})
+            for key, path in references.items():
+                dest = stored / f"{key}.fa"
+                if key not in previous:
+                    pending = dest.with_suffix(".pending")
+                    with pending.open("w") as stream:
+                        for record in iter_seqio_fasta(path):
+                            stream.write(record.format("fasta"))
+                    pending.replace(dest)
         _write_catalog(catalog_path, catalog)
         fasta_out = Path(fasta_out)
         if fasta_out.exists():
@@ -265,7 +300,8 @@ def stabilize_mags(
         fasta_out.mkdir(parents=True, exist_ok=True)
         grouped: Dict[str, List[Path]] = {}
         for row in rows:
-            grouped.setdefault(row["mag_id"], []).append(Path(row["path"]))
+            if row["mag_id"]:
+                grouped.setdefault(row["mag_id"], []).append(Path(row["path"]))
         stored = catalog_fasta_dir(catalog_path)
         stored.mkdir(parents=True, exist_ok=True)
         for mag_id, paths in grouped.items():
@@ -320,21 +356,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--catalog", default="", help="Catalog TSV to create or extend")
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
     parser.add_argument("-t", dest="threads", default="1")
+    add_options(parser)
     args = parser.parse_args(list(argv) if argv is not None else None)
+    options = dict(backend=args.mag_homology, min_ani=args.mag_min_ani,
+                   min_af=args.mag_min_af, threads=int(args.threads))
     query = Path(args.c)
+    if args.r and not Path(args.r).exists():
+        raise ValueError(f"Missing MAG reference: {args.r}")
+    if args.r and Path(args.r).is_file() and args.catalog and Path(args.r).resolve() != Path(args.catalog).resolve():
+        raise ValueError("Extend the reference catalog in place or supply a reference directory")
     if args.fasta_out or args.catalog:
-        catalog = Path(args.catalog or args.r or (Path(args.o).with_suffix(".catalog.tsv")))
+        reference = Path(args.r) if args.r else None
+        catalog = Path(args.catalog or (reference if reference and reference.is_file()
+                                        else Path(args.o).with_suffix(".catalog.tsv")))
         rows = stabilize_mags(
             query,
             catalog,
             Path(args.fasta_out or (query.parent / (query.name + "_stable"))),
-            threshold=float(args.threshold),
+            threshold=float(args.threshold), **options,
             reference_dir=Path(args.r) if args.r and Path(args.r).is_dir() else None,
         )
     else:
         catalog_rows = _reference_catalog(args.r)
-        rows = assign_ids(iter_mag_fastas(query), catalog_rows, threshold=float(args.threshold))
+        refs = {}
+        if args.r:
+            source = Path(args.r)
+            if source.is_dir():
+                refs = {p.stem: p for p in iter_mag_fastas(source)}
+            else:
+                refs = {r["mag_id"]: catalog_fasta_dir(source) / (r["mag_id"] + ".fa") for r in catalog_rows}
+        rows = assign_ids(iter_mag_fastas(query), catalog_rows, threshold=float(args.threshold),
+                          references=refs, **options)
     write_assignment_table(rows, Path(args.o))
+    if args.mag_homology == "skani":
+        write_evidence(rows, args.o + ".ani.tsv")
     return 0
 
 

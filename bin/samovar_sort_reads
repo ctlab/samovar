@@ -5,20 +5,11 @@ import tempfile
 from pathlib import Path
 
 from samovar.seqio import (
-    fastq_record_id,
-    iter_fastq_records,
+    sorted_fastq_records,
     list_r1_files,
     open_text,
     r2_for_r1,
 )
-
-
-def read_fastq_records(path: Path):
-    records = []
-    for h, s, p, q in iter_fastq_records(path):
-        key = fastq_record_id(h)
-        records.append((key, h, s, p, q))
-    return records
 
 
 def write_fastq_records(path: Path, records):
@@ -39,8 +30,8 @@ def write_fastq_records(path: Path, records):
 
 
 def sort_paired_files(r1_path: Path, r2_path: Path):
-    r1 = sorted(read_fastq_records(r1_path), key=lambda x: x[0])
-    r2 = sorted(read_fastq_records(r2_path), key=lambda x: x[0])
+    r1 = sorted_fastq_records(r1_path)
+    r2 = sorted_fastq_records(r2_path)
     if len(r1) != len(r2):
         raise SystemExit(
             f"Paired FASTQ files do not match: {r1_path.name} has {len(r1)} reads, "
@@ -57,7 +48,7 @@ def sort_paired_files(r1_path: Path, r2_path: Path):
 
 
 def sort_single_file(r1_path: Path):
-    records = sorted(read_fastq_records(r1_path), key=lambda x: x[0])
+    records = sorted_fastq_records(r1_path)
     write_fastq_records(r1_path, records)
 
 

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAMOVAR pipeline builder</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:32px 5%;max-width:1180px;background:#f3f6f7;color:#152e40;font:15px/1.5 system-ui}
+header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #cddce2;padding-bottom:14px}
+strong,h2{color:#076968}h1{font-size:30px;margin:20px 0 0}h2{font-size:17px;margin:0 0 16px}
+main{display:grid;grid-template-columns:1.15fr 1fr;gap:22px;align-items:start}
+section{padding:24px;background:white;border-radius:12px;border:1px solid #dfe7ea;margin:0 0 16px}
+input,select,button,textarea{padding:10px;font:inherit;border:1px solid #b4c8d1;border-radius:6px;color:inherit;width:100%;background:white}
+label{display:block;font-weight:600;margin:10px 0 4px}small{color:#506677}
+button{color:white;background:#076968;cursor:pointer;width:auto;font-weight:600;border:0}
+button:hover{background:#014848}button:disabled{opacity:.5;cursor:default}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#102f42;color:#efefff;padding:16px;border-radius:6px;font-size:13px}
+.row{display:grid;grid-template-columns:1fr 1.5fr auto;gap:6px;margin:8px 0}
+#graph{text-align:center}.branch{display:flex;justify-content:center;gap:6px;flex-wrap:wrap}
+.node{background:#e8f4f3;padding:6px 12px;border-radius:6px;font:14px/1.5 monospace;overflow-wrap:anywhere}
+.branch .node{background:#ffefd6;color:#894213}.down{color:#437478;font-size:15px}
+@media(max-width:780px){main{display:block}section{padding:16px}body{padding:16px}}
+</style>
+<header><strong>SAMOVAR</strong><small>Offline editor &nbsp; / &nbsp; No execution</small></header>
+<h1>Build a pipeline</h1>
+<p>Enter paths on the machine that runs SAMOVAR. Review and save the recipe before running it there.</p>
+<main><div>
+<section><h2>01 &nbsp; Inputs</h2>
+<label for="mode">Source</label><select id="mode"><option value="reads">FASTQ directory</option><option value="manifest">Reads manifest</option><option value="add">Extend a prepared run</option></select>
+<div id="source"><label for="path">Input path</label><input id="path" placeholder="/project/reads"></div>
+<div id="links" hidden><label for="pool">Linked samples</label><textarea id="pool" placeholder="group1=s1,s2"></textarea><small>One pool per line. Include all samples if linking.</small>
+<label for="hybrid">Hybrid libraries</label><textarea id="hybrid" placeholder="s1 short illumina&#10;s1 long ont"></textarea><small>One sample, library and role per line, separated by spaces.</small></div>
+<label for="run">Run directory</label><input id="run" placeholder="/project/run">
+<label for="save">New plan directory</label><input id="save" placeholder="/project/plan"></section>
+<section><h2>02 &nbsp; Annotators</h2>
+<small>Enter a unique run name ending in -test and its tool specification.</small>
+<div id="tools"></div><button id="add">+ Add annotator</button></section>
+<section id="window"><h2>03 &nbsp; Checkpoints</h2>
+<label for="end">Stop after</label><select id="end"></select>
+<p><button id="next">+ Add next stage</button></p><small>The planner resolves optional steps during preparation.</small></section>
+</div><div>
+<section><h2>Recipe</h2>
+<pre id="preview"></pre><button id="download" disabled>Save recipe</button>
+<p><small>Run the saved recipe with sh to generate the plan. Inspect run.sh before launching it. Use only trusted tool specifications.</small></p></section>
+<section><h2>Checkpoint preview</h2><div id="graph"></div></section>
+</div></main>
+<script>
+const steps=@STEPS@;
+const by=id=>document.getElementById(id);
+const value=id=>by(id).value.trim();
+const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
+function add(name="",spec=""){
+ const row=document.createElement("div");row.className="row";
+ for(const [label,v] of [["Run name",name],["Tool and database",spec]]){
+  const i=document.createElement("input");i.placeholder=label;i.setAttribute("aria-label",label);i.value=v;row.append(i)
+ }
+ const b=document.createElement("button");b.textContent="×";b.setAttribute("aria-label","Remove annotator");
+ b.onclick=()=>{row.remove();update()};row.append(b);by("tools").append(row);update()
+}
+function update(){
+ const mode=value("mode"),extend=mode==="add",manifest=mode==="manifest";
+ by("source").hidden=extend;by("links").hidden=!manifest;by("window").hidden=extend;
+ const rows=Array.from(by("tools").children,r=>[r.children[0].value.trim(),r.children[1].value.trim()]);
+ const end=steps.indexOf(value("end"));by("next").disabled=end===steps.length-1;
+ const graph=by("graph");graph.replaceChildren();
+ function node(text,cls,parent=graph){const el=document.createElement("div");el.className=cls;el.textContent=text;parent.append(el);return el}
+ for(const s of extend?["Prepared run","annotate_initial","Keep saved endpoint"]:steps.slice(0,end+1)){
+  if(graph.children.length)node("↓","down");
+  if(s.startsWith("annotate_")){
+   node(s,"node");const branch=node("","branch");for(const [name] of rows)node(name||"…","node",branch)
+  }else node(s,"node")
+ }
+ let args=["samovar","wizard","--run",value("run"),"--save",value("save")];
+ if(extend)args.push("--add-annotator");else args.push("--"+mode,value("path"),"--through",value("end"));
+ if(manifest)for(const id of ["pool","hybrid"]){
+  for(const entry of value(id).split(/\r?\n/).map(x=>x.trim()).filter(Boolean)){
+   args.push(id==="pool"?"--link":"--hybrid",...(id==="pool"?[entry]:entry.split(/\s+/)))
+  }
+ }
+ for(const r of rows)args.push("--annotator",...r);
+ const ok=rows.length>0&&args.every(x=>x.length)&&new Set(rows.map(r=>r[0])).size===rows.length;
+ by("download").disabled=!ok;
+ by("preview").textContent=ok?args.map(quote).join(" "):"Complete the paths and add uniquely named annotators.";
+}
+for(const s of steps.slice(steps.indexOf("annotate_initial")))by("end").add(new Option(s,s));
+by("end").value="combine_initial";
+by("add").onclick=()=>add();by("next").onclick=()=>{by("end").selectedIndex++;update()};
+by("download").onclick=()=>{
+ const link=document.createElement("a");
+ link.href=URL.createObjectURL(new Blob(["#!/bin/sh\nset -eu\n"+by("preview").textContent+"\n"],{type:"text/plain"}));
+ link.download="build-plan.sh";link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)
+};
+document.addEventListener("input",update);document.addEventListener("change",update);
+add();
+</script></html>

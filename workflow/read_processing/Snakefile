@@ -8,8 +8,8 @@ rule sort_paired_reads:
         r1 = "{{out_dir}}/regenerated/{sample}_R1.fastq",
         r2 = "{{out_dir}}/regenerated/{sample}_R2.fastq"
     output:
-        r1 = "{{out_dir}}/regenerated/{sample}_R1.fastq.sorted",
-        r2 = "{{out_dir}}/regenerated/{sample}_R2.fastq.sorted"
+        r1 = temp("{{out_dir}}/regenerated/{sample}_R1.fastq.sorted"),
+        r2 = temp("{{out_dir}}/regenerated/{sample}_R2.fastq.sorted")
     shell:
         """
         paste <(paste - - - - < {input.r1}) <(paste - - - - < {input.r2}) | sort -k1,1 | tr '\t' '\n' > {output.r1}

@@ -1109,7 +1109,7 @@ def fetch_genome(
                 placed = place_genome(placed, output_folder, taxid)
             if index:
                 try:
-                    catalog_processed_genome(
+                    placed = catalog_processed_genome(
                         placed,
                         taxid=str(taxid),
                         keep_src=True,
@@ -1177,14 +1177,14 @@ def fetch_genome(
                 except Exception:
                     pass
             try:
-                catalog_processed_genome(
+                result = str(catalog_processed_genome(
                     result,
                     taxid=str(taxid),
                     accession=acc if is_assembly_accession(acc) else "",
                     species_taxid=species or str(taxid),
                     keep_src=True,
                     stage_dir=output_folder,
-                )
+                ))
             except Exception:
                 logger.warning("Processed %s but could not update install config", taxid, exc_info=True)
         return result

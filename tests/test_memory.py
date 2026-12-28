@@ -1,7 +1,5 @@
 """Memory budget, streaming feature rows, and chunked reprofile prediction."""
 
-import os
-
 import numpy as np
 import pandas as pd
 
@@ -142,7 +140,7 @@ def test_parallel_jobs_shrink_when_the_matrix_does_not_fit():
     assert parallel_jobs(16, nbytes=huge, mem_mb=512) == 1
 
 
-def test_predict_threads_are_capped_and_restored():
+def test_predict_threads_are_capped_and_restored(monkeypatch):
     assert predict_n_jobs(32) == 2
     assert predict_n_jobs(1) == 1
     rng = np.random.default_rng(0)
@@ -158,21 +156,28 @@ def test_predict_threads_are_capped_and_restored():
         preprocess_data(frame), test_size=0.25, n_jobs=8, methods="random_forest"
     )
     assert model.n_jobs == 8
+    frame.index = pd.RangeIndex(100, 100 + len(frame))
+    frame["sample"] = ["a", "b"] * 15
+    monkeypatch.delenv("SAMOVAR_PREDICT_CHUNK", raising=False)
+    expected = predict_taxid(frame, model_path=model, feature_cols=cols)
     seen = []
     real = model.predict_proba
 
     def _spy(block):
-        seen.append(model.n_jobs)
+        seen.append((model.n_jobs, len(block)))
         return real(block)
 
     model.predict_proba = _spy
-    os.environ["SAMOVAR_PREDICT_CHUNK"] = "4"
-    try:
-        out = predict_taxid(frame, model_path=model, feature_cols=cols)
-    finally:
-        os.environ.pop("SAMOVAR_PREDICT_CHUNK", None)
-    assert seen
-    assert max(seen) <= 2
+    monkeypatch.setenv("SAMOVAR_PREDICT_CHUNK", "4")
+    out = predict_taxid(frame, model_path=model, feature_cols=cols)
+    assert max(threads for threads, _ in seen) <= 2
+    assert {size for _, size in seen} == {2, 4}
+    # Parallel tree reductions can round the last bit differently. Only the
+    # confidence may vary; predicted labels and row identities must match exactly.
+    confidence = "taxid_SAMOVAR_confidence"
+    pd.testing.assert_frame_equal(out.drop(columns=confidence), expected.drop(columns=confidence), check_exact=True)
+    pd.testing.assert_series_equal(out[confidence], expected[confidence], rtol=0, atol=1e-14)
+    pd.testing.assert_frame_equal(out[frame.columns], frame)
     assert model.n_jobs == 8
     assert "taxid_SAMOVAR" in out.columns
     assert proba_chunk_rows(3, 3, mem_mb=64) >= 1

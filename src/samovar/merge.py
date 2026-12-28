@@ -644,11 +644,15 @@ def _check_artifact_compatibility(runs, mode):
         if any(identities) and any(item != identities[0] for item in identities[1:]):
             raise MergeError(f'Incompatible {folder} identities; matching labels do not identify the same fitted model/reference')
     if mode == 'regenerated':
-        regenerated_runs = [root for root in runs if _has_regenerated_data(root)]
-        plans = [json.loads((root / 'regenerated/.regeneration.json').read_text())
-                 for root in regenerated_runs if (root / 'regenerated/.regeneration.json').is_file()]
-        if plans and (len(plans) != len(regenerated_runs) or any(p.get('schema_version') != 1 or p.get('configuration') != plans[0].get('configuration') for p in plans)):
+        paths = {root: root / 'regenerated/.regeneration.json' for root in runs}
+        plans = [json.loads(path.read_text()) for path in paths.values() if path.is_file()]
+        missing = any(not path.is_file() and _has_regenerated_data(root) for root, path in paths.items())
+        if plans and (missing or any(p.get('schema_version') != 1 or
+                                     p.get('configuration') != plans[0].get('configuration') for p in plans)):
             raise MergeError('Incompatible regeneration provenance; merge initial artifacts and regenerate in a fresh branch')
+        for key in ('mapping_sha256', 'truth_basis'):
+            if any(plan.get(key) != plans[0].get(key) for plan in plans):
+                raise MergeError(f'Incompatible regeneration {key}')
 
 
 def _merge_regeneration_plans(runs, dest, mappings):
@@ -675,6 +679,9 @@ def _merge_regeneration_plans(runs, dest, mappings):
         merged = {'schema_version': 1, 'mode': 'merged', 'configuration': plans[0]['configuration'],
                   'references': references, 'source_plans': plans,
                   'communities': [c for plan in plans for c in plan['communities']]}
+        for key in ('mapping_sha256', 'truth_basis'):
+            if key in plans[0]:
+                merged[key] = plans[0][key]
         (dest / 'regenerated/.regeneration.json').write_text(json.dumps(merged, indent=2) + '\n')
 
 

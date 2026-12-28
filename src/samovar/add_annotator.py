@@ -14,7 +14,7 @@ from argparse import Namespace
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
-from samovar.exec_control import CHECKPOINT_STEPS, as_path, clear_checkpoints
+from samovar.exec_control import CHECKPOINT_STEPS, ISS_DONE, as_path, clear_checkpoints
 from samovar.paths import absolute_path
 
 ACTIVE_PIPELINE = "active_pipeline"
@@ -24,7 +24,6 @@ STALE_ABUNDANCE = (
     Path("initial_abundance"),
     Path("regenerated") / ".regenerated_abundance",
 )
-ISS_DONE = Path("regenerated") / ".process_annotations.done"
 
 
 def log_dir(output_dir) -> Path:

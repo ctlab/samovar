@@ -373,3 +373,22 @@ def test_merge_localizes_pooled_manifests_and_keeps_biological_samples(tmp_path)
                                for sample,lib,read in zip(merged['sample'],merged.library_id,merged.read_id)]
     inputs=yaml.safe_load((out/'.log/branch_input.yaml').read_text())
     assert len(load_reads_manifest(inputs['reads_manifest']))==4
+
+
+def test_force_keeps_destination_on_incompatible_marker_provenance(tmp_path):
+    import json
+    a, b = [_seed_run(tmp_path / name, name) for name in ('a', 'b')]
+    dest = tmp_path / 'out'
+    dest.mkdir()
+    prior = dest / 'previous.txt'
+    prior.write_text('keep')
+    rel = 'regenerated/.regeneration.json'
+    plan = dict(schema_version=1, configuration={'regeneration': {'silva_16s': {'mapping': 'map.tsv'}}},
+                communities=[], mapping_sha256='abc', truth_basis='mapped_16s_marker')
+    (a / rel).write_text(json.dumps(plan))
+    for key in ('mapping_sha256', 'truth_basis'):
+        (b / rel).write_text(json.dumps(dict(plan, **{key: 'different'})))
+        with pytest.raises(MergeError, match=key):
+            merge_runs([a, b], dest, 'regenerated', force=True)
+        assert prior.read_text() == 'keep'
+        assert list(dest.iterdir()) == [prior]

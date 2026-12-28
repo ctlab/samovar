@@ -991,7 +991,8 @@ def test_reprofiled_per_read_uses_the_initial_sample_id(tmp_path, monkeypatch):
     )
     ann = tmp_path / "reprofiled_annotations"
     ann.mkdir()
-    pd.DataFrame({"seq": ["r1", "r2"], "taxID_kraken2_0": [562, 562]}).to_csv(
+    pd.DataFrame({"seq": ["r1", "r2"], "taxID_kraken2_0": [562, 562],
+                  "taxid_SAMOVAR": [562, 562]}).to_csv(
         ann / "A_reprofiled.csv", index=False
     )
     fields = metadata({
@@ -1008,7 +1009,7 @@ def test_reprofiled_per_read_uses_the_initial_sample_id(tmp_path, monkeypatch):
     assert pipe.score(tmp_path, "reprofiled", {})
     scores = pd.read_csv(tmp_path / "reprofiled_annotations_plots" / "profile_quality_scores.csv")
     assert set(scores["sample"]) == {"A"}
-    assert set(scores["annotator"]) == {"kraken2", "ext"}
+    assert set(scores["annotator"]) == {"kraken2", "ext", "SAMOVAR"}
     assert set(scores["ground_truth"]) == {"reads"}
 
 
@@ -1093,6 +1094,105 @@ def test_regenerated_profile_scoring_requires_realized_truth(tmp_path):
         score(tmp_path, "regenerated", {})
 
 
+def test_regenerated_partial_zero_truth_requires_an_independent_complete_source(tmp_path):
+    from samovar.profile_pipeline import ground_truths
+
+    cat = tmp_path / "regenerated_annotations" / "combined_annotation_table.csv"
+    cat.parent.mkdir()
+    cat.write_text("seq,sample,true,taxID_tool\nr1,A,101,0\nr2,A,0,102\n")
+    with pytest.raises(ValueError, match="no realized read-level ground truth"):
+        ground_truths(tmp_path, "regenerated", {})
+
+    # An intact post-QC source can recover the entire reference, not a row-wise mix.
+    trimmed = tmp_path / "regenerated_trimmed"
+    trimmed.mkdir()
+    (trimmed / "A.fastq").write_text("@r1|taxid:102\nA\n+\nI\n@r2|taxid:102\nA\n+\nI\n")
+    (source, table, _), = ground_truths(tmp_path, "regenerated", {})
+    assert source == "reads" and table.set_index("taxid")["N_A"].to_dict() == {"102": 2}
+
+    # A zero prediction is an abstention and does not invalidate complete truth.
+    cat.write_text("seq,sample,true,taxID_tool\nr1,A,101,0\nr2,A,102,102\n")
+    (source, table, _), = ground_truths(tmp_path, "regenerated", {})
+    assert source == "per-read" and table.set_index("taxid")["N_A"].to_dict() == {"101": 1, "102": 1}
+
+
+@pytest.mark.parametrize("ids", [
+    ["r1"], ["wrong", "other"], ["r1", "r1"], ["r1", "r2", "extra"],
+])
+def test_regenerated_fallback_checks_fragment_set(tmp_path, ids):
+    from samovar.profile_pipeline import ground_truths
+
+    cat = tmp_path / "regenerated_annotations" / "combined_annotation_table.csv"
+    cat.parent.mkdir()
+    cat.write_text("seq,sample,true,taxID_tool\nr1,A,101,0\nr2,A,0,102\n")
+    reads = tmp_path / "regenerated_trimmed" / "A.fastq"
+    reads.parent.mkdir()
+    reads.write_text("".join(f"@{key}|taxid:102\nA\n+\nI\n" for key in ids))
+    with pytest.raises(ValueError, match="fragment"):
+        ground_truths(tmp_path, "regenerated", {})
+
+
+def test_regenerated_fallback_preserves_library_and_original_fragment_ids(tmp_path, monkeypatch):
+    from samovar import profile_pipeline as pipeline
+
+    cat = tmp_path / "regenerated_annotations" / "combined_annotation_table.csv"
+    cat.parent.mkdir()
+    header = "seq,sample,library_id,read_id,true,taxID_tool\n"
+    rows = "p1,A,01,r/1,0,0\np2,A,02,r/1,101,102\n"
+    cat.write_text(header + rows)
+    libraries = []
+    for library, taxon in [("02", 102), ("01", 101)]:
+        path = tmp_path / f"{library}.fastq"
+        path.write_text(f"@r|taxid:{taxon}/1\nA\n+\nI\n")
+        libraries.append(("A", library, path))
+    monkeypatch.setattr(pipeline, "_read_libraries", lambda *_: libraries)
+    (source, table, _), = pipeline.ground_truths(tmp_path, "regenerated", {})
+    assert source == "reads" and table.set_index("taxid")["N_A"].to_dict() == {"101": 1, "102": 1}
+    for invalid in (rows.replace(",02,", ",03,"), rows.replace("p2,A", "p2,B"),
+                    rows.replace(",02,", ",01,")):
+        cat.write_text(header + invalid)
+        with pytest.raises(ValueError, match="fragment"):
+            pipeline.ground_truths(tmp_path, "regenerated", {})
+
+
+@pytest.mark.parametrize("leftover", ["A", "B"])
+def test_regenerated_truth_and_predictions_share_complete_cat(tmp_path, leftover):
+    from samovar.profile_pipeline import ground_truths, stage_tables
+
+    ann = tmp_path / "regenerated_annotations"
+    reads = tmp_path / "regenerated_trimmed"
+    ann.mkdir()
+    reads.mkdir()
+    rows = {"A": "a,A,0,101", "B": "b,B,102,102"}
+    header = "seq,sample,true,taxID_tool\n"
+    (ann / "combined_annotation_table.csv").write_text(header + "\n".join(rows.values()) + "\n")
+    (ann / f"{leftover}.annotation.csv").write_text(header + rows[leftover] + "\n")
+    for sample, tax in [("A", 101), ("B", 102)]:
+        (reads / f"{sample}.fastq").write_text(f"@{sample.lower()}|taxid:{tax}\nA\n+\nI\n")
+    (source, truth, _), = ground_truths(tmp_path, "regenerated", {})
+    assert source == "reads"
+    predictions, = stage_tables(tmp_path, "regenerated")[0].values()
+    for table in (truth, predictions):
+        assert table[["N_A", "N_B"]].sum().tolist() == [1, 1]
+
+
+def test_regenerated_exact_ids_are_distinct_but_ambiguous_aliases_fail(tmp_path):
+    from samovar.profile_pipeline import ground_truths
+
+    cat = tmp_path / "regenerated_annotations" / "combined_annotation_table.csv"
+    cat.parent.mkdir()
+    reads = tmp_path / "regenerated_trimmed" / "A.fastq"
+    reads.parent.mkdir()
+    reads.write_text("@r|taxid:102\nA\n+\nI\n@r|taxid:101\nA\n+\nI\n")
+    header = "seq,sample,true,taxID_tool\n"
+    cat.write_text(header + "r|taxid:101,A,101,0\nr|taxid:102,A,0,102\n")
+    (_, truth, _), = ground_truths(tmp_path, "regenerated", {})
+    assert truth.set_index("taxid")["N_A"].to_dict() == {"101": 1, "102": 1}
+    cat.write_text(header + "r,A,101,0\nr|taxid:102,A,0,102\n")
+    with pytest.raises(ValueError, match="ambiguous"):
+        ground_truths(tmp_path, "regenerated", {})
+
+
 def test_profile_r2_uses_aligned_fractions_and_rejects_zero_variance():
     from samovar.profiles import metadata
     from samovar.scores import profile_scores
@@ -1171,6 +1271,8 @@ def test_profile_comparison_includes_annotators_on_each_stage(tmp_path, monkeypa
         ann.mkdir()
         name = "A_reprofiled.csv" if stage == "reprofiled" else "A.csv"
         table = pd.DataFrame({"seq": ["r1"], "taxID_kraken2_0": [562], "true": [562]})
+        if stage == 'reprofiled':
+            table['taxid_SAMOVAR'] = [562]
         table.to_csv(ann / name, index=False)
         write_profiles(
             child / f"{stage}_profiles",
@@ -1179,10 +1281,10 @@ def test_profile_comparison_includes_annotators_on_each_stage(tmp_path, monkeypa
         )
         assert pipe.score(child, stage, {})
         scores = pd.read_csv(child / f"{stage}_annotations_plots" / "profile_quality_scores.csv")
-        assert set(scores["annotator"]) == {"kraken2", "ext"}
+        assert set(scores["annotator"]) == ({"kraken2", "ext", "SAMOVAR"} if stage == "reprofiled" else {"kraken2", "ext"})
         assert set(scores.loc[scores["annotator"] == "kraken2", "rank"]) == {"taxid"}
         assert set(scores.loc[scores["annotator"] == "ext", "rank"]) == {"species"}
-        assert (child / f"{stage}_annotations_plots" / "profile_scores.png").is_file()
+        assert (child / f"{stage}_annotations_plots" / "views/altair/profile_quality_scores-1.html").is_file()
         assert not (child / f"{stage}_profiles" / "kraken2.csv").exists()
         read = score_annotators(table, ["taxID_kraken2_0"], include_consensus=False)
         assert "ext" not in set(read["annotator"].astype(str))
@@ -1194,7 +1296,7 @@ def test_profile_comparison_includes_annotators_on_each_stage(tmp_path, monkeypa
     )
     profiles = pd.read_csv(write_long_tables(pkg)["profiles"])
     for stage in ("initial", "regenerated", "reprofiled"):
-        assert set(profiles.loc[profiles["phase"] == stage, "run_name"]) == {"kraken2", "ext"}
+        assert set(profiles.loc[profiles["phase"] == stage, "run_name"]) == ({"kraken2", "ext", "SAMOVAR"} if stage == "reprofiled" else {"kraken2", "ext"})
     figures = pkg / "summary" / "figures"
     assert (figures / "annotators.png").is_file()
     assert (figures / "profilers.png").is_file()

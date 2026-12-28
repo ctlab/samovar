@@ -681,7 +681,9 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
     references = {}
     from samovar.genome_index import _file_sha256
     for requested, path in available_genomes.items():
-        actual = numeric_taxid_stem(resolve_reference_taxid(path))
+        actual = (config.get('_marker_truth') or {}).get(str(requested))
+        if not actual:
+            actual = numeric_taxid_stem(resolve_reference_taxid(path))
         if not actual:
             raise ValueError(f'Cannot establish actual taxonomy of selected reference {path}')
         stat = Path(path).stat()
@@ -697,8 +699,21 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
                               'seed': seed, 'mode': config.get('regeneration_mode', 'direct')}}
     if config.get('_selected_regeneration_modes'):
         plan['configuration']['selected_modes'] = config['_selected_regeneration_modes']
+    settings = config.get('regeneration') or {}
+    if 'silva_16s' in settings:
+        plan['mapping_sha256'] = _file_sha256(Path(settings['silva_16s']['mapping']))
+        plan['truth_basis'] = 'mapped_16s_marker'
     manifest = []
     with tempfile.TemporaryDirectory(prefix='regeneration_', dir=scratch) as folder:
+        if 'ani' in settings:
+            from samovar.regeneration_reference import simulate_reference
+            simulated = {}
+            for i, (taxid, path) in enumerate(available_genomes.items()):
+                dest = Path(folder) / f'reference_{i}.fa'
+                references[str(taxid)]['ani'] = simulate_reference(
+                    path, dest, str(taxid), settings['ani'], seed)
+                simulated[taxid] = str(dest)
+            available_genomes = simulated
         for sample, table in sample_tables.items():
             for source in annotator_cols:
                 column = 'N_' + source if 'N_' + source in table else None

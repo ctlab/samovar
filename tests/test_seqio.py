@@ -214,6 +214,30 @@ def test_link_reads_resumes_copied_files(tmp_path, monkeypatch):
         link_or_copy_reads(source, out)
 
 
+def test_redo_accepts_only_an_exact_sorted_working_copy(tmp_path, monkeypatch):
+    from samovar.seqio import link_or_copy_reads
+
+    src, dst = tmp_path / "input", tmp_path / "initial"
+    src.mkdir()
+    dst.mkdir()
+    a, b = "@a/1\nA\n+\nI\n", "@b/1\nT\n+\nI\n"
+    original = src / "sample_R1.fastq"
+    working = dst / original.name
+    original.write_text(b + a)
+    working.write_text(a + b)
+    monkeypatch.delenv("SAMOVAR_REDO", raising=False)
+    with pytest.raises(ValueError, match="Sample name collision"):
+        link_or_copy_reads(src, dst)
+    monkeypatch.setenv("SAMOVAR_REDO", "1")
+    assert link_or_copy_reads(src, dst) == 0
+    assert working.read_text() == a + b
+    for changed in (a, a + b + b, a + b.replace("I", "J"), a + b.replace("T", "G")):
+        working.write_text(changed)
+        with pytest.raises(ValueError, match="Sample name collision"):
+            link_or_copy_reads(src, dst)
+    assert original.read_text() == b + a
+
+
 def test_fastq_pair_paths():
     assert fastq_pair_paths("/tmp/s_k1") == ("/tmp/s_k1_R1.fastq", "/tmp/s_k1_R2.fastq")
     r1, r2 = fastq_pair_paths("/tmp/s_k1", gzip_reads=True)
@@ -450,3 +474,49 @@ def test_manifest_working_reads_resolve_generated_and_scoped_names(tmp_path):
     single.touch()
     row.update(sample_id='sample', path=str(tmp_path / 'single.fastq'))
     assert manifest_working_read(reads, row, 'R1') == single
+
+
+def test_sorted_single_end_can_be_prepared_again_and_restaged(tmp_path, monkeypatch):
+    from samovar.seqio import link_or_copy_reads, normalize_single_end_read_ids, stage_manifest_rows
+
+    src, dst = tmp_path / 'src', tmp_path / 'run/initial'
+    src.mkdir()
+    original = src / 'sample_R1.fastq'
+    original.write_text('@b/1\nT\n+\nI\n@a/1\nA\n+\nI\n')
+    link_or_copy_reads(src, dst)
+    working, = normalize_single_end_read_ids(dst)
+    assert link_or_copy_reads(src, dst, validate_only=True) == 0
+    assert link_or_copy_reads(src, dst) == 0
+    working.write_text('@a\nA\n+\nI\n@b\nT\n+\nI\n')
+    (dst.parent / '.log').mkdir()
+    (dst.parent / '.log/samovar.sh').touch()
+    assert link_or_copy_reads(src, dst, validate_only=True) == 0
+    monkeypatch.setenv('SAMOVAR_REDO', '1')
+    assert link_or_copy_reads(src, dst) == 0
+    rows = [dict(sample_id='s', library_id='lib', path=original, layout='se')]
+    manifest = tmp_path / 'manifest'
+    copy, = stage_manifest_rows(rows, manifest)
+    copy.unlink()
+    copy.write_text(working.read_text())
+    assert stage_manifest_rows(rows, manifest) == [copy]
+    assert original.read_text().startswith('@b/1')
+
+
+def test_sorted_manifest_pair_rechecks_both_mates(tmp_path, monkeypatch):
+    from samovar.seqio import stage_manifest_rows
+
+    monkeypatch.setenv('SAMOVAR_REDO', '1')
+    rows = []
+    for mate in ('1', '2'):
+        path = tmp_path / f'in{mate}.fastq'
+        path.write_text(f'@b/{mate}\nT\n+\nI\n@a/{mate}\nA\n+\nI\n')
+        rows.append(dict(sample_id='s', library_id='lib', path=path, layout='pe', mate='R' + mate))
+    dst = tmp_path / 'initial'
+    copies = stage_manifest_rows(rows, dst)
+    for mate, copy in enumerate(copies, 1):
+        copy.unlink()
+        copy.write_text(f'@a/{mate}\nA\n+\nI\n@b/{mate}\nT\n+\nI\n')
+    assert stage_manifest_rows(rows, dst) == copies
+    copies[1].write_text(copies[1].read_text().replace('/2', ''))
+    with pytest.raises(ValueError, match='refusing to replace'):
+        stage_manifest_rows(rows, dst)

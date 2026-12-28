@@ -31,7 +31,7 @@ samovar generate \
     --total_reads "${SAMOVAR_N_READS:-400}" \
     --output_dir "$output_dir"
 
-samovar prepare \
+samovar prepare --viz-style cnsplots \
     --output_dir "$output_dir" \
     "${samovar_example_prepare_limits[@]}" \
     --test-genomes \

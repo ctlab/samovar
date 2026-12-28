@@ -333,3 +333,151 @@ def test_distribution_score_rejects_targets_and_empty_input():
     empty = frame.iloc[0:0]
     with pytest.raises(ValueError, match="needs rows"):
         score_annotation_distributions(empty, frame, ["taxid_kraken2"])
+
+
+@pytest.mark.parametrize('config, formats', [
+    ({}, {'html'}),
+    ({'viz': {'style': ['opal', 'cnsplots']}}, {'html', 'png'}),
+    ({'scoring_tools': ['matplotlib']}, {'png'}),
+    ({'scoring_tools': ['matplotlib'], 'viz': {'style': ['altair', 'opal']}}, {'html'}),
+])
+def test_table_score_plots_select_formats(tmp_path, config, formats):
+    from samovar.table_scorers import write_table_score_plots
+
+    payload = {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                      'candidates': [{'mode': 'direct', 'ks_statistic': 0.5}]}}}
+    candidates = payload['by_annotator']['toy']['candidates']
+    candidates[0]['annotator'] = 'toy'
+    candidates.append({'mode': 'bootstrap', 'annotator': 'toy', 'ks_statistic': 0.0})
+    write_table_score_plots(payload, tmp_path, config)
+    assert (tmp_path / 'TableScore_toy_bars_mqc.json').is_file()
+    assert [row['annotator'] for row in candidates] == ['toy', 'toy']
+    assert {p.suffix[1:] for p in tmp_path.glob('TableScore_toy_bars.*')} == formats
+
+
+def test_table_score_fallback_and_unavailable_export(tmp_path, monkeypatch):
+    from samovar.table_scorers import write_table_score_plots
+
+    payload = {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                      'candidates': [{'mode': 'direct', 'ks_statistic': 0.5}]}}}
+    monkeypatch.setattr('samovar.scores.save_scores_altair', lambda *a, **k: None)
+    write_table_score_plots(payload, tmp_path)
+    assert (tmp_path / 'TableScore_toy_bars.png').is_file()
+    assert not list(tmp_path.glob('*.html'))
+    monkeypatch.setattr('samovar.scores.save_scores_barplot', lambda *a, **k: None)
+    with pytest.raises(RuntimeError, match='Incomplete TableScore'):
+        write_table_score_plots(payload, tmp_path / 'broken')
+    assert (tmp_path / 'broken/TableScore_toy_bars_mqc.json').is_file()
+
+
+def test_table_score_partial_format_keeps_png_and_report(tmp_path, monkeypatch):
+    from samovar.table_scorers import write_table_score_plots
+
+    payload = {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                      'candidates': [{'mode': 'direct', 'ks_statistic': 0.5}]}}}
+    monkeypatch.setattr('samovar.scores.save_scores_altair', lambda *a, **kw: None)
+    with pytest.raises(RuntimeError, match='Incomplete TableScore'):
+        write_table_score_plots(payload, tmp_path, {'viz': {'style': ['altair', 'cnsplots']}})
+    assert (tmp_path / 'TableScore_toy_bars.png').is_file()
+    assert (tmp_path / 'TableScore_quality_scores_mqc.json').is_file()
+    assert not list(tmp_path.glob('*.html'))
+
+
+def test_table_score_second_copy_failure_keeps_reports_and_rolls_back(tmp_path, monkeypatch, caplog):
+    from samovar import score_views
+    from samovar.table_scorers import publish_table_scores, table_score_plot_dirs
+
+    dest = tmp_path / 'regenerated/.regenerated_abundance'
+    folders = table_score_plot_dirs(dest)
+    payload = {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                      'candidates': [{'mode': 'direct', 'ks_statistic': 0.5}]}}}
+    publish_table_scores(payload, dest, {'viz': {'style': 'altair'}})
+    for folder in folders:
+        (folder / 'TableScore_toy_bars.html').write_text('previous')
+    publish = score_views._publish
+    attempts = []
+
+    def fail_second(page, staging, root):
+        if page.suffix == '.json':
+            return publish(page, staging, root)
+        attempts.append(page.name)
+        if len(attempts) == 2:
+            raise OSError('second copy unavailable')
+        return publish(page, staging, root)
+
+    monkeypatch.setattr(score_views, '_publish', fail_second)
+    publish_table_scores(payload, dest, {'viz': {'style': 'altair'}})
+    assert 'second copy unavailable' in caplog.text
+    assert len(attempts) == 2
+    for folder in folders:
+        assert (folder / 'TableScore_toy_bars.html').read_text() == 'previous'
+        assert (folder / 'TableScore_quality_scores_mqc.json').stat().st_size > 0
+    monkeypatch.setattr(score_views, '_publish', publish)
+    monkeypatch.setattr('samovar.scores.save_scores_altair', lambda *a, **k: None)
+    publish_table_scores(payload, dest, {'viz': {'style': ['altair', 'cnsplots']}})
+    png = [folder / 'TableScore_toy_bars.png' for folder in folders]
+    assert png[0].read_bytes() == png[1].read_bytes() != b''
+
+
+def test_table_score_json_mirror_failure_rolls_back_both_sets(tmp_path, monkeypatch):
+    from samovar import score_views
+    from samovar.table_scorers import publish_table_scores, table_score_plot_dirs
+
+    dest = tmp_path / 'regenerated/.regenerated_abundance'
+    folders = table_score_plot_dirs(dest)
+    payload = {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                      'candidates': [{'mode': 'direct', 'ks_statistic': 0.5}]}}}
+    for folder in folders:
+        folder.mkdir(parents=True)
+        (folder / 'TableScore_quality_scores_mqc.json').write_text('previous')
+        (folder / 'TableScore_old_mqc.json').write_text('retained')
+    before = {p: p.read_bytes() for folder in folders for p in folder.glob('*.json')}
+    publish = score_views._publish
+
+    def fail_mirror(page, staging, root):
+        if page.suffix == '.json' and (root / page.relative_to(staging)).parent == folders[1]:
+            raise PermissionError('mirror unavailable')
+        return publish(page, staging, root)
+
+    monkeypatch.setattr(score_views, '_publish', fail_mirror)
+    with pytest.raises(PermissionError, match='mirror unavailable'):
+        publish_table_scores(payload, dest, {})
+    assert before == {p: p.read_bytes() for folder in folders for p in folder.glob('*.json')}
+
+
+def test_reuse_matching_table_figures_and_repair_changed_mirror(tmp_path, monkeypatch):
+    from samovar import table_scorers as tables
+    from samovar.score_views import redraw_stage
+
+    dest = tmp_path / 'regenerated/.regenerated_abundance'
+    primary, mirror = tables.table_score_plot_dirs(dest)
+    payload = {'by_annotator': {'toy': {'metric_name': 'ks_statistic',
+                                      'candidates': [{'mode': 'direct', 'ks_statistic': 0.5}]}}}
+    selection = dest / 'table_selection.json'
+    tables.write_table_selection(selection, payload)
+    tables.publish_table_scores(payload, dest, {})
+    filename = 'TableScore_toy_bars.html'
+    original = tables.write_table_score_plots
+    calls = []
+
+    def observe(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tables, 'write_table_score_plots', observe)
+    redraw_stage(mirror, None)
+    assert not calls
+    (mirror / filename).write_text('incomplete')
+    redraw_stage(mirror, None)
+    assert len(calls) == 1
+    assert (mirror / filename).read_bytes() == (primary / filename).read_bytes() != b'incomplete'
+    payload['by_annotator']['toy']['candidates'][0]['ks_statistic'] = 0.9
+    tables.write_table_selection(selection, payload)
+    redraw_stage(mirror, None)
+    assert calls[-1] == payload and len(calls) == 2
+    monkeypatch.setattr('samovar.scores.save_scores_altair', lambda *a, **kw: None)
+    monkeypatch.setattr('samovar.scores.save_scores_barplot', lambda *a, **kw: None)
+    tables.publish_table_scores(payload, dest, {})
+    for folder in (primary, mirror):
+        assert not (folder / filename).exists()
+        assert (folder / 'TableScore_toy_bars_mqc.json').is_file()

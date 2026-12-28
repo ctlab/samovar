@@ -568,6 +568,7 @@ def write_spearman_correlation(
     stem: str = "spearman_correlation",
     section_name: str = "Spearman correlation",
     description: str = "",
+    style=None,
 ) -> Dict[str, Any]:
     """Write MultiQC heatmap JSON plus optional altair / cnsplots figures."""
     from samovar.stage_report import write_heatmap_mqc
@@ -593,8 +594,13 @@ def write_spearman_correlation(
         max_value=1,
         colstops=DIVERGING_COLSTOPS,
     )
-    _save_altair_heatmap(matrix, folder / f"{stem}.html", section_name)
-    _save_cns_heatmap(matrix, folder / f"{stem}.png", section_name)
+    from samovar.score_views import export_panel, selected_styles
+
+    styles = selected_styles(style) if style != [] else []
+    if 'altair' in styles or 'opal' in styles:
+        export_panel(folder / f"{stem}.html", lambda path: _save_altair_heatmap(matrix, path, section_name))
+    if 'cnsplots' in styles:
+        export_panel(folder / f"{stem}.png", lambda path: _save_cns_heatmap(matrix, path, section_name))
     return {"matrix": matrix, "path": str(folder / f"{stem}_mqc.json")}
 
 
@@ -603,6 +609,7 @@ def plot_spearman_annotation_correlation(
     output_dir: PathLike,
     *,
     read_type: Optional[str] = None,
+    style=None,
     max_feat: int = MAX_FEAT_COLUMNS,
     importance: Optional[pd.Series] = None,
     importance_dir: Optional[PathLike] = None,
@@ -639,7 +646,7 @@ def plot_spearman_annotation_correlation(
             "Columns are tax annotators, the top 20 feat_ columns, and true taxid when present."
         )
     write_spearman_correlation(
-        matrix, output_dir, stem=stem, section_name=title, description=description
+        matrix, output_dir, stem=stem, section_name=title, description=description, style=style
     )
     if len(per_sample) > 1:
         folder = Path(output_dir)
@@ -655,6 +662,10 @@ def refresh_spearman_heatmaps(run_dir: PathLike) -> None:
     from samovar.viz_annotation import _strip_annotator_prefixes
 
     root = Path(run_dir)
+    from samovar.scorers import load_scoring_config
+
+    config = load_scoring_config(root / '.log/configs/config_scoring.yaml')
+    style = (config.get('viz') or {}).get('style')
     scores = load_feature_importance_scores(root)
     for stage in ("regenerated", "reprofiled"):
         annotation_dir = root / f"{stage}_annotations"
@@ -672,4 +683,4 @@ def refresh_spearman_heatmaps(run_dir: PathLike) -> None:
         if data.empty:
             continue
         work = _strip_annotator_prefixes(data)
-        plot_spearman_annotation_correlation(work, dest, importance=scores)
+        plot_spearman_annotation_correlation(work, dest, importance=scores, style=style)

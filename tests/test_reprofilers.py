@@ -99,7 +99,8 @@ def test_prepare_cores_are_training_threads(tmp_path):
     assert cpu.model is None or "cuml" not in type(cpu.model).__module__
 
 
-def test_resampled_cat_is_the_saved_tbml_training_artifact(tmp_path):
+@pytest.mark.parametrize("combined_only", [False, True, "per-sample"])
+def test_resampled_cat_is_the_saved_tbml_training_artifact(tmp_path, monkeypatch, combined_only):
     import joblib
     import json
 
@@ -121,12 +122,43 @@ def test_resampled_cat_is_the_saved_tbml_training_artifact(tmp_path):
             }
         ),
     }
+    initial_dir = None
+    if combined_only:
+        initial_dir = tmp_path / "initial"
+        initial_dir.mkdir()
+        if combined_only == "per-sample":
+            for sample, frame in initial.items():
+                frame.assign(sample=sample).to_csv(initial_dir / f"{sample}.annotation.csv", index=False)
+        else:
+            pd.concat([frame.assign(sample=sample) for sample, frame in initial.items()]).to_csv(
+                initial_dir / "combined_annotation_table.csv", index=False,
+            )
+        input_files = sorted(p.name for p in initial_dir.iterdir())
+        initial = None
+
+        def refuse_materialization(*args, **kwargs):
+            pytest.fail("grouped reprofile materialized the initial CAT")
+
+        monkeypatch.setattr("samovar.reprofilers.load_initial_tables", refuse_materialization)
+        read_csv = pd.read_csv
+
+        def bounded_read(path, *args, **kwargs):
+            if Path(path).parent == initial_dir:
+                assert kwargs.get("nrows") == 0 or kwargs.get("chunksize")
+            return read_csv(path, *args, **kwargs)
+
+        monkeypatch.setattr(pd, "read_csv", bounded_read)
     output = tmp_path / "resampled"
+    output.mkdir()
+    stale = output / 'combined_annotation_table.csv'
+    pd.DataFrame({'seq': ['old'], 'sample': ['stale'], 'taxid_SAMOVAR': [999]}).to_csv(stale, index=False)
+    original_stale = stale.read_bytes()
     result = run_reprofiler(
         "rf",
         regenerated=regenerated,
         ground_truth=ground,
         initial=initial,
+        initial_dir=initial_dir,
         output_dir=output,
         config={
             "seed": 3,
@@ -153,6 +185,10 @@ def test_resampled_cat_is_the_saved_tbml_training_artifact(tmp_path):
             },
         },
     )
+    from samovar.annotation_io import read_annotation_dir
+    current = read_annotation_dir(output)
+    assert len(current) == 8 and set(current['sample']) == {'s1', 's2'}
+    assert stale.read_bytes() == original_stale
     table = pd.read_csv(output / "resampled_training_table.csv")
     assert len(table) == 16
     assert table["draw_id"].is_unique
@@ -167,12 +203,20 @@ def test_resampled_cat_is_the_saved_tbml_training_artifact(tmp_path):
     assert "true" not in distributions["case"] and "taxid_SAMOVAR" not in distributions["case"]
     assert (output / "trained_model_control.joblib").is_file()
     assert not (output / "trained_model.joblib").exists()
+    if combined_only:
+        assert sorted(p.name for p in initial_dir.iterdir()) == input_files
+        assert not list((output / ".tmp").iterdir())
+        for sample in ("s1", "s2"):
+            predicted = pd.read_csv(output / f"{sample}_reprofiled.csv")
+            assert len(predicted) == 4 and set(predicted["sample"]) == {sample}
+            assert "taxid_SAMOVAR" in predicted
     zero = tmp_path / "seed-zero"
     run_reprofiler(
         "linear",
         regenerated=regenerated,
         ground_truth=ground,
         initial=initial,
+        initial_dir=initial_dir,
         output_dir=zero,
         config={
             "seed": 0,

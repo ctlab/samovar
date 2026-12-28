@@ -119,7 +119,8 @@ STEP_ALIASES = {
 }
 
 CHECKPOINT_SUBDIR = Path(".log") / "checkpoints"
-PROTECTED_TOPLEVEL = {".log", ".generate"}
+ISS_DONE = Path("regenerated") / ".process_annotations.done"
+PROTECTED_TOPLEVEL = {".log", ".generate", ".hydra"}
 TMP_DIR_NAMES = {".tmp", ".iss_full", ".combine_tmp"}
 
 
@@ -293,8 +294,12 @@ def _missing_binner_outputs(root: Path) -> List[str]:
                 if missing_parts:
                     raise ValueError('Incomplete incremental annotation tables for samples: '
                                      + ', '.join(missing_parts) + '; restore the missing tables or start a fresh run')
+    table = root / "initial_annotations/combined_annotation_table.csv"
+    cleaned = _cleaned_paths(root, "initial") if table.is_file() and table.stat().st_size else set()
     missing = []
     for path in missing_paths:
+        if cleaned and os.path.relpath(path, root) in cleaned:
+            continue
         try:
             missing.append(str(path.resolve().relative_to(root.resolve())))
         except ValueError:
@@ -376,11 +381,17 @@ def should_skip(output_dir: PathLike, name: str, redo: Optional[bool] = None) ->
         if signature.is_file():
             saved = json.loads(signature.read_text())
             version = saved.get('version')
-            if version not in (1, 2):
+            if version not in (1, 2, 3):
                 raise ValueError('Unsupported model checkpoint schema; rerun reprofile with --redo')
             # Legacy hashes cannot reveal the old report settings. Keep v1
             # strict until a real fit writes the new dependency signature.
-            if saved != _model_signature(as_path(output_dir), version=version):
+            try:
+                current = _model_signature(as_path(output_dir), version=version)
+                _prediction_signature(as_path(output_dir))
+            except ValueError as exc:
+                print(f'Invalid reprofile checkpoint: {exc}', file=sys.stderr)
+                current = None
+            if saved != current:
                 clear_checkpoints(output_dir, 'reprofile')
                 clear_checkpoints(output_dir, 'viz_reprofiled')
                 return False
@@ -390,14 +401,35 @@ def should_skip(output_dir: PathLike, name: str, redo: Optional[bool] = None) ->
     )
 
 
-def _model_signature(root: Path, *, version: int = 2) -> dict:
+def _prediction_signature(root: Path) -> dict:
+    """Trust completed writer row counts only while CSV schema/stamps still match."""
+    import pandas as pd
+    from samovar.annotation_io import annotation_csv_paths, validate_prediction_artifact
+
+    folder = root / 'reprofiled_annotations'
+    paths = annotation_csv_paths(folder)
+    if not paths and any(folder.glob('*.joblib')) and any((root / 'initial_annotations').glob('*.csv')):
+        raise ValueError('Missing prediction CAT; rerun reprofile')
+    result = {}
+    for path in paths:
+        marker = path.with_suffix('.artifact.json')
+        if not marker.is_file():
+            raise ValueError(f'Prediction CAT lacks a completed row manifest: {path}; rerun reprofile')
+        info = json.loads(marker.read_text())
+        header = list(pd.read_csv(path, nrows=0).columns)
+        validate_prediction_artifact(path, info, header)
+        result[str(path.relative_to(root))] = info
+    return result
+
+
+def _model_signature(root: Path, *, version: int = 3) -> dict:
     """Fast model/config lineage check; never hash large CAT or model files."""
     configs = {}
     for filename in ('config_reprofiling.yaml', 'config_scoring.yaml'):
         path = root / '.log' / 'configs' / filename
         if path.is_file():
             body = path.read_bytes()
-            if version == 2 and filename == 'config_scoring.yaml':
+            if version >= 2 and filename == 'config_scoring.yaml':
                 import yaml
                 settings = yaml.safe_load(body) or {}
                 # These policies only read annotations to produce reports.
@@ -413,8 +445,11 @@ def _model_signature(root: Path, *, version: int = 2) -> dict:
         files += list((root / (stage + '_profiles')).glob('*.csv'))
     files += list((root / 'reprofiled_annotations').glob('*.joblib'))
     files += list((root / 'reprofiled_profiles').glob('*.json'))
-    return {'version': version, 'configs': configs,
-            'files': {str(path.relative_to(root)): [path.stat().st_size, path.stat().st_mtime_ns] for path in files}}
+    result = {'version': version, 'configs': configs,
+              'files': {str(path.relative_to(root)): [path.stat().st_size, path.stat().st_mtime_ns] for path in files}}
+    if version >= 3:
+        result['predictions'] = _prediction_signature(root)
+    return result
 
 
 def mark_done(output_dir: PathLike, name: str) -> Path:
@@ -467,11 +502,14 @@ def clear_checkpoints(output_dir: PathLike, name: Optional[str] = None) -> List[
             marker.unlink()
             removed.append(marker)
         return removed
-    if not dest.is_dir():
-        return removed
     for marker in dest.glob("*.done"):
         marker.unlink()
         removed.append(marker)
+    # Snakemake tracks this output, not the FASTQs removed by aggressive cleanup.
+    iss_done = as_path(output_dir) / ISS_DONE
+    if not iss_done.parent.is_symlink() and not iss_done.is_symlink() and iss_done.is_file():
+        iss_done.unlink()
+        removed.append(iss_done)
     return removed
 
 
@@ -588,8 +626,48 @@ def _abundance_requests_reads(directory: Path) -> bool:
     return False
 
 
+def _cleaned_paths(root: Path, stage: str, *, require_marker=True) -> set:
+    """Only trust receipts belonging to the current combine checkpoint."""
+    history = root / ".log/cleanup.jsonl"
+    marker = checkpoint_dir(root) / f"combine_{stage}.done"
+    if not history.is_file() or (require_marker and not marker.is_file()):
+        return set()
+    stamp = marker.stat().st_mtime_ns if marker.is_file() else None
+    paths = set()
+    with history.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # Ignore interrupted writes, never infer cleanup from them.
+            if not isinstance(record, dict) or not isinstance(record.get("removed"), list):
+                continue
+            stamps = record.get("checkpoints")
+            if isinstance(stamps, dict) and stage in stamps and (stamp is None or stamps[stage] == stamp):
+                paths.update(record["removed"])
+    return paths
+
+
+def _cleaned_regeneration_complete(root: Path) -> bool:
+    table = root / "regenerated_annotations/combined_annotation_table.csv"
+    checkpoints = checkpoint_dir(root)
+    combined = checkpoints / "combine_regenerated.done"
+    generated = checkpoints / "regenerate_reads.done"
+    if redo_requested() or not (table.is_file() and table.stat().st_size
+                                and combined.is_file() and generated.is_file()):
+        return False
+    for step in ("sort_reads", "qc_generated", "annotate_regenerated"):
+        if step_in_window(step) and not (checkpoints / f"{step}.done").is_file():
+            return False
+    return (generated.stat().st_mtime_ns <= combined.stat().st_mtime_ns and
+            any(p.startswith("regenerated/") and p.endswith(".fastq")
+                for p in _cleaned_paths(root, "regenerated")))
+
+
 def regen_reads_status(output_dir: PathLike) -> int:
-    """0 when regenerated FASTQ exists.
+    """0 when regenerated FASTQ exists or its completed result survived cleanup.
 
     3 when it does not and the abundance table is empty or all zero (later
     stages may be skipped). 1 when the table requests reads and the FASTQ is
@@ -604,7 +682,7 @@ def regen_reads_status(output_dir: PathLike) -> int:
     else:
         reads_dir = root
         abund_dir = root / ".regenerated_abundance"
-    if has_r1_reads(reads_dir):
+    if has_r1_reads(reads_dir) or _cleaned_regeneration_complete(root):
         return 0
     if _abundance_requests_reads(abund_dir) or (
         reads_dir != abund_dir and _abundance_requests_reads(reads_dir)
@@ -668,6 +746,23 @@ def generate_pending(output_dir: PathLike) -> bool:
     )
 
 
+def _read_source(root: Path, input_dir=None):
+    src = input_dir if input_dir not in (None, "") else os.environ.get("SAMOVAR_INPUT_DIR")
+    if not src:
+        prepared = _load_yaml(root / ".hydra" / "config.yaml").get("prepare") or {}
+        src = (prepared.get("args") or prepared).get("input_dir")
+        script = root / ".log" / "samovar.sh"
+        if (not src or not Path(src).is_absolute()) and script.is_file():
+            import shlex
+
+            for line in script.read_text(encoding="utf-8").splitlines():
+                if line.strip().startswith("SAMOVAR_INPUT_DIR="):
+                    values = shlex.split(line.partition("=")[2])
+                    src = values[0] if values else src
+                    break
+    return src
+
+
 def startpoint_gaps(
     output_dir: PathLike,
     start: Optional[str] = None,
@@ -678,7 +773,7 @@ def startpoint_gaps(
     root = as_path(output_dir)
     from samovar.seqio import has_r1_reads
 
-    src = input_dir if input_dir not in (None, "") else os.environ.get("SAMOVAR_INPUT_DIR")
+    src = _read_source(root, input_dir)
     gaps: List[str] = []
     initial_config = root / ".log" / "configs" / "config_init.yaml"
     if start_s in {"setup_reads", "qc_initial", "annotate_initial", "combine_initial"} and initial_config.is_file():
@@ -852,6 +947,9 @@ def startpoint_gaps(
                 gaps.append("typed profiles under outdir/regenerated_profiles")
         return gaps
     if start_s == "viz_reprofiled":
+        if (checkpoint_dir(root) / 'reprofile.done').is_file() and not should_skip(root, 'reprofile'):
+            gaps.append('valid reprofile outputs (rerun reprofile)')
+            return gaps
         if not _has_csv_tables(root / "reprofiled_annotations"):
             gaps.append("annotation CSVs under outdir/reprofiled_annotations")
         return gaps
@@ -871,6 +969,13 @@ def check_startpoint(
         return [str(exc)]
     gaps = startpoint_gaps(output_dir, start_s, input_dir=input_dir)
     root = as_path(output_dir)
+    # --redo clears markers before require. Never combine a partial set of raw dumps.
+    if start_s in ("combine_initial", "combine_regenerated"):
+        stage = start_s.removeprefix("combine_")
+        if any(path.startswith(f"{stage}_reports/") and path.endswith(".out")
+               and not (root / path).is_file()
+               for path in _cleaned_paths(root, stage, require_marker=False)):
+            gaps.append(f"raw {stage} reports removed by cleanup; rerun annotation first")
     if (checkpoint_dir(root) / "annotate_initial.done").is_file():
         settings = _init_config(root)
         for run in settings.get("run_config") or []:
@@ -908,8 +1013,36 @@ def run_checkup(
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    gaps = check_startpoint(output_dir, start_s, end_s, input_dir=input_dir)
     root = as_path(output_dir)
+    from samovar.repeats import load_manifest
+
+    try:
+        manifest = load_manifest(root)
+        if manifest is not None:
+            rows = manifest.get("repeats")
+            if not isinstance(rows, list) or not rows:
+                raise ValueError(f"invalid repeat rows: {root}")
+            children = []
+            for row in rows:
+                child = root / row["out_dir"]
+                if child.resolve().parent != root.resolve():
+                    raise ValueError(f"invalid repeat directory: {child}")
+                children.append(child)
+            return max(run_checkup(child, start_s, end_s, input_dir) for child in children)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    gaps = check_startpoint(output_dir, start_s, end_s, input_dir=input_dir)
+    history = root / ".log/cleanup.jsonl"
+    if history.is_file():
+        print(f"Intentional cleanup recorded in {history}. Rerun from source if inputs are missing.")
+        for stage in ("initial", "regenerated"):
+            cleaned = _cleaned_paths(root, stage)
+            if not cleaned:
+                continue
+            table = root / f"{stage}_annotations/combined_annotation_table.csv"
+            if not table.is_file() or not table.stat().st_size:
+                gaps.append(f"missing retained table {table}")
     print(f"outdir: {root}")
     print(f"window: {start_s} .. {end_s}")
     if gaps:
@@ -929,60 +1062,120 @@ def _is_tmp_file(name: str) -> bool:
     return "iss.tmp" in name
 
 
-def cleanup_tmp(output_dir: PathLike) -> List[str]:
-    """Remove scratch directories and ISS temp files under ``output_dir``.
-
-    Never deletes ``.log`` or ``.generate``. Paths outside the run root are ignored.
-    """
+def cleanup_tmp(output_dir: PathLike, level: str = "tmp") -> List[str]:
+    """Clean scratch and, only on explicit request, disposable stage outputs."""
     root = as_path(output_dir).resolve()
-    removed: List[str] = []
+    if level not in {"tmp", "intermediates", "aggressive"}:
+        raise ValueError(f"Unknown cleanup level: {level}")
     if not root.is_dir():
-        return removed
+        return []
+    log = root / ".log"
+    if log.is_symlink() or (log / "cleanup.jsonl").is_symlink():
+        raise ValueError("Cleanup requires a local log")
+    # Collect link targets before deleting anything, including links in metadata.
+    protected = {root / name for name in PROTECTED_TOPLEVEL}
+    source = _read_source(root)
+    if source and Path(source).is_absolute():
+        protected.add(Path(source).resolve())
+    else:
+        source = None
+    scratch = []
 
-    candidates: List[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True):
-        current = Path(dirpath)
-        rel = current.relative_to(root)
-        if rel.parts and rel.parts[0] in PROTECTED_TOPLEVEL:
-            dirnames[:] = []
-            continue
-        dirnames[:] = [d for d in dirnames if d not in PROTECTED_TOPLEVEL]
-        for dirname in list(dirnames):
-            child = current / dirname
-            if _is_tmp_dir(child):
-                candidates.append(child)
-                dirnames.remove(dirname)
-        for filename in filenames:
-            if _is_tmp_file(filename):
-                candidates.append(current / filename)
+    def scan_error(exc):
+        raise exc
 
-    for name in TMP_DIR_NAMES:
-        hit = root / name
-        if hit.exists():
-            candidates.append(hit)
+    for dirname, dirs, files in os.walk(root, onerror=scan_error):
+        folder = Path(dirname)
+        for name in dirs + files:
+            path = folder / name
+            if path.is_symlink():
+                target = path.resolve()
+                if target.is_relative_to(root):
+                    protected.add(target)
+            elif name.lower().endswith((".fastq.gz", ".fq.gz")) or (
+                _is_tmp_file(name) and name.endswith((".csv", ".tsv", ".json", ".joblib", ".html", ".fastq", ".fq"))
+            ):
+                protected.add(path)
+            elif (_is_tmp_dir(path) and path.is_dir()) or (_is_tmp_file(name) and path.is_file()):
+                scratch.append(path)
 
-    seen = set()
-    for path in sorted(candidates, key=lambda p: len(p.parts), reverse=True):
-        try:
-            resolved = path.resolve()
-        except OSError:
-            continue
-        if resolved == root or resolved in seen:
-            continue
-        try:
-            resolved.relative_to(root)
-        except ValueError:
-            continue
-        seen.add(resolved)
-        if resolved.is_dir():
-            shutil.rmtree(resolved, ignore_errors=True)
-            removed.append(str(resolved))
-        elif resolved.is_file():
-            try:
-                resolved.unlink()
-                removed.append(str(resolved))
-            except OSError:
-                pass
+    ancestors = {parent for p in protected for parent in p.parents}
+    removed = []
+
+    def discard(path, checkpoints=None):
+        if path.resolve() != path or not path.exists():
+            return
+        if path in protected or path in ancestors or any(p in protected for p in path.parents):
+            return
+        # Journal intent before unlink. Readers only excuse paths that are actually missing.
+        if log.is_dir():
+            with (log / "cleanup.jsonl").open("a+b") as stream:
+                if stream.tell():
+                    stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) != b"\n":
+                        stream.write(b"\n")
+                record = {"time": datetime.now(timezone.utc).isoformat(), "level": level,
+                          "checkpoints": checkpoints or {}, "removed": [str(path.relative_to(root))]}
+                stream.write(json.dumps(record).encode() + b"\n")
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+        removed.append(str(path))
+
+    for path in scratch:
+        discard(path)
+    if level != "tmp":
+        for stage in ("initial", "regenerated"):
+            annotations = root / f"{stage}_annotations"
+            cat = annotations / "combined_annotation_table.csv"
+            marker = checkpoint_dir(root) / f"combine_{stage}.done"
+            if (not marker.is_file() or marker.resolve() != marker or cat.resolve() != cat
+                    or not cat.is_file() or not cat.stat().st_size):
+                continue
+            reports = root / f"{stage}_reports"
+            if reports.is_symlink() or annotations.is_symlink():
+                continue
+            completed = marker.stat().st_mtime_ns
+
+            def discard_output(path):
+                if path.is_file() and path.stat().st_mtime_ns <= completed:
+                    discard(path, {stage: completed})
+
+            for pattern in ("*.kraken2.out", "*.kaiju.out", "*.custom_*.out", "*.assembly.out",
+                            "*.metaphlan4.out", "*.kmer2.out", "*.gc.out", "*.kmer_cluster.out",
+                            "*.bowtie2.bz2", "*.metaphlan4.raw", "pools/*/*/pool_*.out",
+                            "*.assembly/reads_to_mag.bam", "*.assembly/mapping/*/reads_to_mag.bam",
+                            "*.assembly/*/.anvio/contigs.bam"):
+                for path in reports.glob(pattern):
+                    discard_output(path)
+            for path in annotations.glob("*.annotation.csv"):
+                discard_output(path)
+            if level == "aggressive":
+                if stage == "initial" and source and not (root / "initial").is_symlink():
+                    import filecmp
+
+                    for path in (root / "initial").glob("*_R[12].fastq"):
+                        original = Path(source) / path.name
+                        if (not path.is_symlink() and path.is_file() and original.is_file()
+                                and not original.resolve().is_relative_to(root)
+                                and filecmp.cmp(original, path, shallow=False)):
+                            discard_output(path)
+                folders = [reports / "pools"]
+                # A fitted local cluster model fingerprints the QC inputs even at later startpoints.
+                if stage != "initial" or not any(
+                    str(run.get("type")).replace("-", "_") == "kmer_cluster"
+                    and run.get("db_path") in (None, "", ".") for run in _read_runs(root)
+                ):
+                    folders.append(root / f"{stage}_trimmed")
+                if stage == "regenerated":
+                    folders.append(root / stage)
+                for folder in folders:
+                    if folder.resolve() != folder:
+                        continue
+                    for pattern in ("*_R[12].fastq", "*.fastq.sorted"):
+                        for path in folder.rglob(pattern):
+                            discard_output(path)
     return removed
 
 
@@ -1003,6 +1196,7 @@ def _parser() -> argparse.ArgumentParser:
     clear.add_argument("name", nargs="?")
     cleanup = sub.add_parser("cleanup", help="Remove .tmp / ISS scratch under output_dir")
     cleanup.add_argument("output_dir")
+    cleanup.add_argument("--level", choices=("tmp", "intermediates", "aggressive"), default="tmp")
     listing = sub.add_parser("list", help="Print completed checkpoint names")
     listing.add_argument("output_dir")
     pipe = sub.add_parser("pipeline", help="Print the exec script path (samovar.sh or samovar_vN.sh)")
@@ -1081,7 +1275,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         clear_checkpoints(args.output_dir, args.name)
         return 0
     if args.command == "cleanup":
-        removed = cleanup_tmp(args.output_dir)
+        removed = cleanup_tmp(args.output_dir, args.level)
         for path in removed:
             print(path)
         return 0
