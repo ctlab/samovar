@@ -79,3 +79,33 @@ Run policy.py ROOT with the concatenated summary rows in ROOT/all.csv. It exclud
 On Slurm, run bash stress/defaults/recall.sh NEW_OUTPUT RUN... with verified ISS run paths, absolute paths and the same environment as iss_grid.sh. It stages symlinks in a fresh directory, then uses the initial annotation route on regenerated pairs so that the original files and checkpoints stay untouched. Each ISS parent name must be unique after removing hyphens. Use toy databases registered under kraken2 and kaiju. Run python stress/defaults/refit.py NEW_OUTPUT/out/initial_annotations/combined_annotation_table.csv SCORES.csv --audit VERIFIED.jsonl ... --panel A.csv B.csv with JSON lines from verify_iss.py and the two archived initial CATs from the three-label control. This is a fixture-specific regression test. It checks vote and priority totals on that pair of panels. The training input is limited to the two calls, the target and a constant group. Each fit is timed once. The repeated fit time in the result rows must never be summed.
 
 Run size_gate.py on an isolated worker with loopback access. The disposable HTTP server serves only synthetic gzip bytes, with no external data request. It exercises the raw fetcher with stubbed assembly lookup and isolated storage. Run orders.py HISTORY with the archived four-calls.csv and four-map.tsv for the exploratory historical comparison. Selection of priorities on all samples is optimistic. Do not mix the historical tie policy with the current consensus API.
+
+## Paired defaults study 06
+
+The prespecified settings and endpoints are in [panel06.md](panel06.md).
+Use a fresh scratch directory ROOT and the configured Kraken 2 installation
+including kraken2-build. Use the repository root as the working directory,
+export PYTHONPATH=$PWD/src, select its installation through SAMOVAR_CONFIG,
+and set BLAS and OpenMP thread counts to one. Run these steps through Slurm.
+Use one CPU and 10 GiB per array element. Leave submission concurrency subject
+to the scheduler quota.
+
+1. Run python stress/defaults/panel06.py ROOT build for array indexes 0-5.
+2. Run python stress/defaults/panel06.py ROOT run for indexes 0-15.
+   Run python stress/defaults/compare06.py ROOT ROOT/dev --development.
+3. After successful verification run the same trial command for indexes
+   16-95 and python stress/defaults/compare06.py ROOT ROOT/summary.
+   To change tolerances use a new output directory and --limits 0.01 0.02 0.05
+   in accuracy, L1 and rare representation order. Keep the locked results.
+4. For historical replay extract src and pyproject.toml from dc68418 into
+   ROOT, then run PYTHONPATH=ROOT/src python stress/defaults/bridge06.py ROOT.
+   Use absolute paths. Run size_gate.py for the isolated file size checks.
+5. Run check06.py for decision checks and check.py for the existing defaults
+   tests. Preserve failed job IDs, Slurm accounting, version pins and manifests.
+
+The original block-0 build probed 700 pairs per index after construction.
+All remaining builds used the same build function. All-zero and root calls
+count as abstentions. Training rows across arms reuse the same per-label
+prefixes. Do not sum those budgets as independent observations. Per-arm CPU
+and elapsed time include assembling a subset, training, prediction and scoring.
+Per-row peak RSS is cumulative within a job. Compare full job RSS separately.

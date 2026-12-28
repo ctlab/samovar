@@ -4,6 +4,9 @@ import gzip
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import sys
+import time
+import resource
+import hashlib
 import tempfile
 from threading import Thread
 from unittest.mock import patch
@@ -27,7 +30,7 @@ class Fixture(BaseHTTPRequestHandler):
 def run(root, server, out):
     url = f"http://127.0.0.1:{server.server_port}/fixture"
     writer = csv.writer(out)
-    writer.writerow(["source", "bytes", "known", "cap_mib", "gets", "available"])
+    writer.writerow(["source", "bytes", "known", "cap_mib", "gets", "available", "requested", "actual", "reason", "sha256", "elapsed", "peak_kib"])
     for known, offset in [(True, -1), (True, 0), (True, 1), (False, 1)]:
         server.known = known
         n = 2**20 + offset
@@ -37,6 +40,7 @@ def run(root, server, out):
             dest = root / str(known) / str(offset) / mode
             raw = dest / "raw"
             raw.mkdir(parents=True)
+            start = time.perf_counter()
             server.requests = 0
             if mode != "new":
                 ((raw if mode == "cache" else dest) / "562.fna.gz").write_bytes(server.payload)
@@ -47,7 +51,11 @@ def run(root, server, out):
                     patch.object(gf, "register_genome_dir"), patch.object(gf, "allow_test_genomes", return_value=False):
                 found = gf.fetch_genome_raw("562", str(dest), "test@example.invalid", reuse=False,
                                             max_genome_mb=1, genome_skip_list=[], silent=True)
-            writer.writerow([mode, n, known, 1, server.requests, bool(found)])
+            reason = ("local" if mode == "local" else "raw_cache" if mode == "cache" else
+                      "over_limit" if not found else "within_limit" if known else "unknown_size")
+            writer.writerow([mode, n, known, 1, server.requests, bool(found), "562",
+                             "562" if found else "", reason, hashlib.sha256(server.payload).hexdigest(),
+                             time.perf_counter()-start, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss])
             assert bool(found) == (mode != "new" or not known or offset <= 0)
             assert server.requests == int(mode == "new" and bool(found))
             if found:
