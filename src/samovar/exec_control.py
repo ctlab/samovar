@@ -119,6 +119,7 @@ STEP_ALIASES = {
 }
 
 CHECKPOINT_SUBDIR = Path(".log") / "checkpoints"
+ISS_DONE = Path("regenerated") / ".process_annotations.done"
 PROTECTED_TOPLEVEL = {".log", ".generate", ".hydra"}
 TMP_DIR_NAMES = {".tmp", ".iss_full", ".combine_tmp"}
 
@@ -501,11 +502,14 @@ def clear_checkpoints(output_dir: PathLike, name: Optional[str] = None) -> List[
             marker.unlink()
             removed.append(marker)
         return removed
-    if not dest.is_dir():
-        return removed
     for marker in dest.glob("*.done"):
         marker.unlink()
         removed.append(marker)
+    # Snakemake tracks this output, not the FASTQs removed by aggressive cleanup.
+    iss_done = as_path(output_dir) / ISS_DONE
+    if not iss_done.parent.is_symlink() and not iss_done.is_symlink() and iss_done.is_file():
+        iss_done.unlink()
+        removed.append(iss_done)
     return removed
 
 

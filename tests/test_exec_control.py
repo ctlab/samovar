@@ -426,6 +426,9 @@ def test_exec_redo_clears_checkpoints(tmp_path):
     ckpt = log / "checkpoints"
     ckpt.mkdir(parents=True)
     (ckpt / "setup_reads.done").write_text("old\n")
+    iss = tmp_path / "regenerated" / ".process_annotations.done"
+    iss.parent.mkdir()
+    iss.touch()
     script = log / "samovar.sh"
     script.write_text("#!/bin/bash\necho ran\n")
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
@@ -445,7 +448,31 @@ def test_exec_redo_clears_checkpoints(tmp_path):
     )
     assert "Clearing pipeline checkpoints" in result.stdout
     assert not (ckpt / "setup_reads.done").exists()
+    assert not iss.exists()
     assert "Pipeline execution completed" in result.stdout
+
+
+def test_clear_orphaned_iss_marker_preserves_external_files(tmp_path):
+    run = tmp_path / "run"
+    marker = run / "regenerated" / ".process_annotations.done"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    assert clear_checkpoints(run, "qc_generated") == []
+    assert clear_checkpoints(run) == [marker]
+    assert not marker.exists()
+    assert clear_checkpoints(run) == []
+
+    external = tmp_path / "external" / marker.name
+    external.parent.mkdir()
+    external.touch()
+    marker.symlink_to(external)
+    assert clear_checkpoints(run) == []
+    assert external.is_file() and marker.is_symlink()
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "regenerated").symlink_to(external.parent)
+    assert clear_checkpoints(other) == []
+    assert external.is_file()
 
 
 def test_exec_requires_prepare_after_generate(tmp_path):

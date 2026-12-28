@@ -525,6 +525,31 @@ def iter_fastq_records(path: PathLike) -> Iterator[Tuple[str, str, str, str]]:
             yield header, seq, plus, qual
 
 
+def sorted_fastq_records(path: PathLike):
+    """Stable fragment order used by sort_reads and validation of its working copies."""
+    return sorted(((fastq_record_id(row[0]), *row) for row in iter_fastq_records(path)),
+                  key=lambda row: row[0])
+
+
+def _matches_working_copy(source: Path, existing: Path, single: bool) -> bool:
+    from itertools import zip_longest
+    from samovar.exec_control import redo_requested
+
+    def matches(records):
+        return all(a == b for a, b in zip_longest(records, iter_fastq_records(existing)))
+
+    normalize = single and _has_uniform_mate_suffix(source)
+    if normalize and matches((_header_without_mate_suffix(h), *rest)
+                             for h, *rest in iter_fastq_records(source)):
+        return True
+    if not redo_requested() and not (existing.parent.parent / ".log/samovar.sh").is_file():
+        return False
+    rows = sorted_fastq_records(source)
+    if matches(row[1:] for row in rows):
+        return True
+    return normalize and matches((_header_without_mate_suffix(h), *rest) for _, h, *rest in rows)
+
+
 INTERLEAVED_GROUPS = ("illumina", "bgi", "mgi", "ont", "wgsim", "nanosim3", "art")
 
 
@@ -787,15 +812,9 @@ def stage_manifest_rows(rows: Sequence[Mapping[str, str]], dest_dir: PathLike) -
         else:
             name = f"{stem}{ext}"
         target = dest / name
-        if layout == 'se' and target.is_file() and not target.is_symlink():
-            # Normalization replaces the symlink. Only reuse the exact normalized FASTQ.
-            if _has_uniform_mate_suffix(src):
-                from itertools import zip_longest
-
-                expected = ((_header_without_mate_suffix(h), *rest) for h, *rest in iter_fastq_records(src))
-                if all(a == b for a, b in zip_longest(expected, iter_fastq_records(target))):
-                    written.append(target)
-                    continue
+        if target.is_file() and not target.is_symlink() and _matches_working_copy(src, target, layout == 'se'):
+            written.append(target)
+            continue
         written.append(_link_staged_read(src, target))
     return written
 
@@ -1128,7 +1147,12 @@ def link_or_copy_reads(src_dir: PathLike, dst_dir: PathLike, *, validate_only: b
             if src_file is not None and existing is not None:
                 same = existing.name == src_file.name and (
                     existing.samefile(src_file) or (
-                        not existing.is_symlink() and filecmp.cmp(existing, src_file, shallow=False)
+                        not existing.is_symlink() and (
+                            filecmp.cmp(existing, src_file, shallow=False)
+                            or _matches_working_copy(
+                                src_file, existing, mate == "R1" and find_fastq_mate(src, sample, "R2") is None
+                            )
+                        )
                     )
                 )
                 if not same:

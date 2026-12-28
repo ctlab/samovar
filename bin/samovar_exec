@@ -140,8 +140,7 @@ PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
 if [ "${SAMOVAR_REDO:-0}" != "0" ]; then
     echo "Clearing pipeline checkpoints (--redo)"
     PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
-        "$PYTHON" -m samovar.exec_control clear "$OUTPUT_DIR" || \
-        rm -f "$OUTPUT_DIR/.log/checkpoints/"*.done 2>/dev/null || true
+        "$PYTHON" -m samovar.exec_control clear "$OUTPUT_DIR"
 fi
 
 if [ -f "$OUTPUT_DIR/.log/repeats.json" ]; then
