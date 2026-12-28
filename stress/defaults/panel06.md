@@ -68,3 +68,60 @@ Development instrumentation note (before transfer): the first parser in
 24166 rejected calls outside the source set. Accept any catalog label,
 including off-source calls. Map the uninformative root to zero for both
 stages. Keep the stipulated reference at K=200 and report whether it binds.
+
+## Results and recommendations • 2026-12-28
+
+The development check covered 16 settings at two input depths, with six
+budgets each. Transfer covered 80 matched conditions in five additional
+catalogs and 480 fits. All 672 fits completed. The two indexes used Kraken
+2.0.7-beta on generated strings. Identity means the fraction of identical
+bases at known homologous coordinates. Mean realized identities were 93.984%
+and 98.998%. Shared index membership, reference omissions and clustered
+labels make this a test of budget choices within the simulator.
+
+| Cap | Pairs | Correct (%) | L1 | Rare allocated (%) | Fit cycle (s) | Pass |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 200 | 1,000,000 | 71.950 | 0.5512 | 82.32 | 52.26 | Reference |
+| 200 | 100,000 | 71.681 | 0.5554 | 82.32 | 4.13 | Yes |
+| 200 | 10,000 | 70.922 | 0.5699 | 82.32 | 1.45 | No |
+| 100 | 1,000,000 | 67.926 | 0.6282 | 70.94 | 51.22 | No |
+| 100 | 100,000 | 67.724 | 0.6324 | 70.94 | 3.79 | No |
+| 50 | 1,000,000 | 59.168 | 0.8004 | 54.02 | 44.31 | No |
+
+**Depth.** For these catalogs, prefer a pilot with 100,000 pairs when the
+cap retains all candidates. Mean accuracy loss was 0.2694 percentage points
+(range over five catalog means 0.185 to 0.323). Mean L1 rose 0.00422,
+with no decline in rare-label allocation. At 10,000 pairs the loss reached
+1.0286 points. No reduced arm met a post hoc stricter margin set of
+0.002, 0.01 and 0.02. Retain the one-million software setting pending
+external transfer. For 140 equally abundant labels at 94% identity and full
+coverage, 100,000 lost 1.325 points and increased L1 by 0.02132.
+Raising depth deserves testing in this stratum.
+
+**Cap.** At one million pairs a limit of 100 lost zero points at 40 sources
+and 8.049 points at 140. The largest mean stratum loss was 27.885 points
+for 140 uniform sources at 99% identity and full coverage. At 65% coverage
+the cap did not bind in the same design. No input had more than 141
+distinct calls. Use 200 as a nonbinding comparison here, not a universal
+optimum. Report truncation and test a higher cap if the first profile
+contains many credible labels. The earlier spurious-label pilot shows why
+raising it without checking false positives is unsafe. Keep the existing
+100 as a resource setting pending a validated adaptive policy. Keep the
+100 MiB compressed file limit as a guard for new downloads only.
+
+**Resources and failures.** The 80 transfer conditions shared 91,079,539
+new pairs across arms. Mean simulation and reannotation took 64.39 s per
+condition. Fit cycle times include subset selection, training, prediction and
+scoring. Whole jobs peaked at 1,002 MiB in Slurm. Their elapsed times sum
+to 5 h 3 min 33 s across parallel workers. Exclude the rejected parser
+attempt 24166. In the first attempt to package results, 24340 assumed all
+RSS values were in KiB. Job 24341 normalized the units. No model or
+statistical contrast changed. In a separate allocation replay at dc68418
+the requested depth was not enforced in weighted tables. All ten current
+table comparisons preserved the requested sum.
+
+**Reproduction.** The protocol was committed at 5f05e72 and the study
+code is at d03d8e2. See the [run instructions](README.md). The measured
+decision uses the locked limits. The script accepts alternate limits
+without refitting. Natural genomes, other algorithms and CAMI remain outside
+this controlled comparison.
