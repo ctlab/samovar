@@ -6,6 +6,7 @@ functions only load/materialize the independent sample-level representation.
 from __future__ import annotations
 
 import json
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pandas as pd
@@ -137,22 +138,75 @@ def _fill_empty_read_samples(table, samples):
     return table
 
 
+@contextmanager
+def _fragment_check(root, stage, libraries):
+    """Match post-QC fragments once, without retaining a large CAT in RAM."""
+    import csv
+    import re
+    import sqlite3
+    from samovar.annotation_io import annotation_csv_paths
+    from samovar.seqio import fastq_record_id
+
+    paths = (annotation_csv_paths(root / "regenerated_annotations", prefer_combined=True)
+             if stage == "regenerated" and libraries else [])
+    if not paths:
+        yield None
+        return
+
+    # A caller may omit the terminal truth tag. A CAT that retained it must
+    # match the full token. Never collapse arbitrary prefixes or libraries.
+    tag = re.compile(r"\|taxid[:|][0-9]+\|?$", re.IGNORECASE)
+    with closing(sqlite3.connect("")) as db:
+        db.execute("CREATE TABLE expected(sample, library, token, seen INTEGER DEFAULT 0 CHECK(seen <= 1), "
+                   "PRIMARY KEY(sample, library, token)) WITHOUT ROWID")
+        for path in paths:
+            with path.open(newline="", encoding="utf-8") as handle:
+                for row in csv.DictReader(handle):
+                    sample = row.get("sample", path.name.split(".")[0])
+                    token = fastq_record_id(row.get("read_id") or row.get("seq"))
+                    try:
+                        db.execute("INSERT INTO expected(sample, library, token) VALUES (?,?,?)",
+                                   (sample, row.get("library_id", ""), token))
+                    except sqlite3.IntegrityError:
+                        raise ValueError(f"Duplicate regenerated CAT fragment in {sample}: {token}") from None
+
+        def consume(sample, library, header):
+            token = fastq_record_id(header)
+            try:
+                matched = db.execute(
+                    "UPDATE expected SET seen=seen+1 WHERE sample=? AND library=? AND token IN (?,?)",
+                    (sample, library, token, tag.sub("", token)),
+                )
+            except sqlite3.IntegrityError:
+                raise ValueError(f"Duplicate regenerated FASTQ fragment in {sample}: {token}") from None
+            if matched.rowcount != 1:
+                raise ValueError(f"Unexpected or ambiguous regenerated FASTQ fragment in {sample}: {token}")
+
+        yield consume
+        if db.execute("SELECT 1 FROM expected WHERE seen=0 LIMIT 1").fetchone():
+            raise ValueError("Regenerated FASTQ is missing CAT fragments")
+
+
 def truth_from_reads(root, stage):
     """Aggregate actual simulator truth, not the requested pre-simulation mass."""
     from collections import Counter
     from samovar.parse_annotators import extract_true_taxid
     from samovar.seqio import iter_fastq_records
-    root = Path(root)
+
     columns = {}
-    for sample, path in _sample_reads(root, stage):
-        counts = columns.setdefault("N_" + sample, Counter())
-        for rec in iter_fastq_records(path):
-            tax = extract_true_taxid(rec[0])
-            if not tax or tax == "0":
-                if stage == "initial":
-                    return None  # real reads do not imply an empty gold standard
-                raise ValueError(f"Regenerated read has missing taxid truth: {rec[0].strip()}")
-            counts[tax] += 1
+    libraries = _read_libraries(root, stage)
+    with _fragment_check(Path(root), stage, libraries) as check:
+        for sample, library, path in libraries:
+            counts = columns.setdefault("N_" + sample, Counter())
+            for header, *_ in iter_fastq_records(path):
+                if check:
+                    check(sample, library, header)
+                tax = extract_true_taxid(header)
+                if not tax or not tax.strip("0"):
+                    if stage == "initial":
+                        return None  # real reads do not imply an empty gold standard
+                    raise ValueError(f"Regenerated read has missing taxid truth: {header.strip()}")
+                counts[tax] += 1
     if not columns:
         return None
     table = _counts_table(columns)
@@ -173,6 +227,10 @@ def _truth_from_true_column(root, stage):
     table = ann.to_abundance().get('truth')
     if table is None:
         return None
+    # Zero is missing regenerated truth, not a reference taxon. As with blank
+    # labels, try the complete read source instead of combining partial sources.
+    if stage == "regenerated" and table["taxid"].astype(str).str.fullmatch("0+").any():
+        return None
     return table, metadata({
         "rank": "taxid",
         "normalization": "all",
@@ -190,6 +248,10 @@ def _read_folder(root, stage):
 
 
 def _sample_reads(root, stage):
+    return [(sample, path) for sample, _, path in _read_libraries(root, stage)]
+
+
+def _read_libraries(root, stage):
     """Biological samples and their working R1/SE libraries, counted once."""
     from samovar.seqio import annotation_pool_rows, list_fastq_samples, find_fastq_mate
 
@@ -205,8 +267,8 @@ def _sample_reads(root, stage):
                 run = {'run_name': 'read_truth', 'type': 'read_truth'}
             if run:
                 groups = annotation_pool_rows(config, run)
-                return [(row["sample_id"], Path(row["path"])) for group in groups for row in group if row["mate"] == "R1"]
-    return [(sample, find_fastq_mate(folder, sample)) for sample in list_fastq_samples(folder)]
+                return [(row["sample_id"], row["library_id"], Path(row["path"])) for group in groups for row in group if row["mate"] == "R1"]
+    return [(sample, "", find_fastq_mate(folder, sample)) for sample in list_fastq_samples(folder)]
 
 
 def profile_from_truth_table(root, table_path, stage="initial"):

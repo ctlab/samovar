@@ -785,7 +785,8 @@ def _load_export_abundance(source: Any, *, truth=False) -> Optional[Annotation]:
         if not annotation_csv_paths(path):
             return None
         keep = lambda c: c in {'sample', 'true'} if truth else c == 'sample' or is_tax_column(c)
-        chunks = iter_annotation_chunks(path, usecols=keep)
+        # A partial cleanup can leave an arbitrary subset of sample files.
+        chunks = iter_annotation_chunks(path, usecols=keep, prefer_combined=path.name == "regenerated_annotations")
     elif path.is_file():
         header = pd.read_csv(path, nrows=0)
         columns = ['true'] if truth and 'true' in header else taxid_annotation_columns(header)
