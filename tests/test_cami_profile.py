@@ -133,6 +133,22 @@ def test_cami_rfc_taxpath_and_percentages(tmp_path, monkeypatch):
     assert leaf["TAXPATH"].endswith("|83333")
 
 
+def test_fractional_export_preserves_direct_and_unclassified_mass(tmp_path):
+    from samovar.kreport import direct_counts_from_series
+
+    dump = write_mini_taxdump(tmp_path / "taxdump")
+    weights = {562: 0.25, 83333: 0.5, 0: 0.25}
+    single = write_cami_profile(weights, tmp_path / "single.profile", taxdump=dump)
+    table = pd.DataFrame({"taxid": list(weights), "N_1": list(weights.values())})
+    multi = dump_cami({"tool": table}, tmp_path / "profiles", taxdump=dump)
+    for path in (single, multi / "tool.profile"):
+        _, _, rows = assert_rfc(path.read_text())[0]
+        percentages = {row["TAXID"]: float(row["PERCENTAGE"]) for row in rows}
+        assert percentages == {"2": 75, "561": 75, "562": 75, "83333": 50}
+    # Kraken report counts retain their original integer semantics.
+    assert direct_counts_from_series([562, 83333], [1.75, 0.25]) == {562: 2}
+
+
 def test_annotation_to_cami_and_dump(tmp_path, monkeypatch):
     monkeypatch.setenv("SAMOVAR_CACHE_DIR", str(tmp_path / "cache"))
     dump = write_mini_taxdump(tmp_path / "taxdump")

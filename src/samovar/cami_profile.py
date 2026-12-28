@@ -128,14 +128,14 @@ def _header(
 
 
 def counts_to_cami_profile(
-    direct: Mapping[int, int],
+    direct: Mapping[int, float],
     taxonomy: KReportTaxonomy,
     sample_id: str = "1",
     *,
     total: Optional[float] = None,
 ) -> str:
     """One sample as a CAMI ``.profile`` (taxonomy-expanded TAXPATH)."""
-    unclassified = int(direct.get(0, 0))
+    unclassified = direct.get(0, 0)
     classified = sum(n for tid, n in direct.items() if tid != 0 and n > 0)
     denom = (
         float(total)
@@ -153,7 +153,7 @@ def counts_to_cami_profile(
             continue
         mapped = cami_rank_name(taxonomy.rank_of(taxid), taxonomy.system)
         extra = mapped is None
-        if mapped is None and int(direct.get(taxid, 0)) <= 0:
+        if mapped is None and direct.get(taxid, 0) <= 0:
             continue
         if taxid in seen:
             continue
@@ -249,7 +249,7 @@ def write_cami_profile(
         tax = None
     if tax is not None:
         direct = direct_counts_from_series(
-            list(counts.keys()), counts.values(), tax
+            counts.keys(), counts.values(), tax, round_counts=False
         )
         text = counts_to_cami_profile(direct, tax, sample_id, total=total)
     else:
@@ -279,7 +279,7 @@ def abundance_tables_to_cami(
             if taxonomy is not None:
                 sample_map[sid] = counts_to_cami_profile(
                     direct_counts_from_series(
-                        table["taxid"], table[col], taxonomy
+                        table["taxid"], table[col], taxonomy, round_counts=False
                     ),
                     taxonomy,
                     sid,
