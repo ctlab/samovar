@@ -1093,6 +1093,13 @@ class PipelineConfig:
                 config.routing = input_config.get('routing') or {}
                 config.pool_groups = input_config.get('pool_groups')
                 config.regeneration = input_config.get('regeneration')
+                if isinstance(config.regeneration, dict) and 'silva_16s' in config.regeneration:
+                    from samovar.regeneration_reference import validate_settings
+                    validate_settings(config.regeneration)
+                    source = config.regeneration['silva_16s']
+                    source['mapping'] = str((Path(args.input_config).parent / source['mapping']).resolve())
+                    if not Path(source['mapping']).is_file():
+                        raise ValueError(f"Missing 16S mapping: {source['mapping']}")
                 raw_manifest = str(input_config.get("reads_manifest") or "").strip()
                 if raw_manifest:
                     manifest_path = Path(raw_manifest)
@@ -2244,8 +2251,8 @@ class PipelineConfig:
         config._reject_unused_initial_ground_truth()
         from samovar.regenerate import validate_regeneration_resume
         validate_regeneration_resume(config)
-        if config.regeneration and (not isinstance(config.regeneration, dict) or set(config.regeneration) - {'template', 'library_weights'}):
-            raise ValueError('regeneration accepts template and library_weights')
+        from samovar.regeneration_reference import validate_settings
+        validate_settings(config.regeneration if config.regeneration is not None else {})
         from samovar.exec_control import step_in_window
         if step_in_window('regenerate_reads', config.startpoint, config.endpoint):
             from samovar.regenerate import validate_legacy_hybrid_template

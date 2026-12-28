@@ -519,7 +519,7 @@ def _header_taxid(path: Path) -> str:
     return ""
 
 
-def resolve_reference_taxid(path: PathLike, accession_lookup=None) -> str:
+def resolve_reference_taxid(path: PathLike, accession_lookup=None, *, mapped_taxid=None) -> str:
     """Positive NCBI taxid for one reference FASTA.
 
     Digits at the start of a longer filename are not evidence. A header
@@ -531,6 +531,10 @@ def resolve_reference_taxid(path: PathLike, accession_lookup=None) -> str:
     if stem.endswith("-processed"):
         stem = stem[: -len("-processed")]
     found: Dict[str, str] = {}
+    if mapped_taxid is not None:
+        if not str(mapped_taxid).isdigit() or int(mapped_taxid) <= 0:
+            raise ValueError(f"Invalid mapped taxid: {mapped_taxid}")
+        found["mapping"] = str(int(mapped_taxid))
     header = _header_taxid(src)
     if header:
         found["header"] = header

@@ -1048,6 +1048,11 @@ def validate_regeneration_resume(config):
         requested['selected_modes'] = selected
     if plan.get('configuration') != requested:
         raise ValueError('Regeneration library configuration changed after simulation; use a fresh run or branch before regeneration')
+    if 'silva_16s' in requested['regeneration']:
+        from samovar.genome_index import _file_sha256
+        mapping = Path(requested['regeneration']['silva_16s']['mapping'])
+        if _file_sha256(mapping) != plan.get('mapping_sha256'):
+            raise ValueError('16S reference mapping changed after simulation')
     for reference in plan.get('references', {}).values():
         path = Path(reference['path'])
         if not path.is_file() and reference.get('fasta_sha256'):
@@ -1089,8 +1094,8 @@ def library_templates(config):
 
     path = str(config.get('initial_reads_manifest') or '')
     settings = config.get('regeneration') or {}
-    if not isinstance(settings, dict) or set(settings) - {'template', 'library_weights'}:
-        raise ValueError('regeneration accepts template and library_weights')
+    from samovar.regeneration_reference import validate_settings
+    validate_settings(settings)
     samples = {}
     profile_samples = set()
     observed = config.get('observed_abundance_dir')
@@ -1169,6 +1174,8 @@ def library_templates(config):
             raise ValueError('Duplicate regeneration library_id')
         samples['__explicit__'] = libraries
     elif not samples:
+        if 'ani' in settings or 'silva_16s' in settings:
+            raise ValueError('Reference overrides require a reads manifest or explicit regeneration.template.libraries')
         return {}
     weights = settings.get('library_weights')
     for sample, libraries in samples.items():
@@ -1214,6 +1221,13 @@ def community_libraries(config, samples, community, source=None):
     if not choices or any(schema(item) != schema(choices[0]) for item in choices[1:]):
         raise ValueError(f'{mode} combines incompatible initial library templates; set regeneration.template explicitly')
     libraries = [dict(item) for item in choices[0]]
+    settings = config.get('regeneration') or {}
+    if 'ani' in settings or 'silva_16s' in settings:
+        from samovar.reads_generators import resolve_reads_generator
+        if any(resolve_reads_generator(lib['reads_generator']) != ('builtin', 'iss') for lib in libraries):
+            raise ValueError('Reference overrides require ISS libraries')
+        if 'silva_16s' in settings and (len(libraries) != 1 or libraries[0].get('hybrid')):
+            raise ValueError('16S regeneration requires one non-hybrid ISS library')
     for index, item in enumerate(libraries):
         item['weight'] = sum(choice[index]['weight'] for choice in choices)
         if not direct:
