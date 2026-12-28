@@ -1,15 +1,15 @@
-"""Print a proposed prerequisite graph. Read-only, no tracker credentials."""
+"""Print the study prerequisite graph. Read-only, no tracker credentials."""
 from graphlib import TopologicalSorter
 from pathlib import Path
 import csv
 import sys
 
-# Numeric IDs refer to existing cards. Text keys are proposed milestones.
+# Numeric IDs refer to existing cards. Text keys map to milestones in IDS.
 # The list specifies prerequisites for starting work, not parent membership.
 PRE = {
     'design': '1318',
-    'rounding': 'design',
-    'panel': 'design 1319',
+    'rounding': '',
+    'panel': 'design',
     '1319': '', '1320': '1319', '1321': '1319',
     '1322': '1318 1320', '1323': '1322 1321',
     '648': 'panel', '650': 'panel', '649': 'panel', '651': 'panel rounding',
@@ -31,14 +31,18 @@ PRE = {
     '1299': '1343 1334', 'paper': '1299',
     '602': '74', '606': '602', '605': '604 179',
     '161': '606 605', '181': '691 694 695', '182': '121',
-    '179': '181 182', 'promotion': '179 741',
+    '179': '181 182', 'promotion': '179 181 182 121 694',
     '91': '',
 }
 # Closed design contract, open external inputs, standalone summary card.
-EXTERNAL = {'1318', '74', '604', '691', '694', '695', '121', '741'}
+EXTERNAL = {'1318', '74', '604', '691', '694', '695', '121'}
 RELATED = [('650','649'),('648','651'),('653','660'),('655','656'),
            ('655','1329'),('655','1330'),('656','1327'),('656','1328'),
-           ('660','1331'),('91','1322'),('91','1335'),('91','1336'),('606','1326')]
+           ('660','1331'),('91','1322'),('91','1335'),('91','1336'),('606','1326'),
+           ('1319','panel'), ('649','1090'), ('650','1091'), ('650','1101'), ('rounding','design')]
+IDS = {'rounding':'1508', 'design':'1509', 'panel':'1510', 'profiles':'1511',
+       'adaptive':'1512', 'policy':'1513', 'freeze':'1514', 'paper':'1515',
+       'promotion':'741'}
 
 
 def layers():
@@ -60,8 +64,10 @@ def layers():
 if __name__ == "__main__":
     with Path(sys.argv[1]).open('x', newline='', encoding='utf-8-sig') as f:
         writer = csv.writer(f)
-        writer.writerow(['structural_layer', 'card_or_milestone', 'requires', 'related', 'scope'])
+        writer.writerow(['structural_layer', 'id', 'key', 'requires', 'related', 'scope'])
         for level, task in layers():
             related = [b if task == a else a for a,b in RELATED if task in (a,b)]
-            scope = 'prerequisite' if task in EXTERNAL else ('card' if task.isnumeric() else 'proposal')
-            writer.writerow([level, task, PRE.get(task,''), ' '.join(related), scope])
+            scope = 'prerequisite' if task in EXTERNAL else ('card' if task.isnumeric() else 'milestone')
+            req = [IDS.get(k, k) for k in PRE.get(task, '').split()]
+            links = [IDS.get(k, k) for k in related]
+            writer.writerow([level, IDS.get(task, task), task, ' '.join(req), ' '.join(links), scope])
