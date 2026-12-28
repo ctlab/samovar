@@ -1143,3 +1143,51 @@ def test_streamed_sampling_keeps_full_sample_consensus_confidence(tmp_path, monk
     context = pd.read_csv(plots / 'consensus_confidence.csv').set_index('output')
     assert set(context['n_context']) == {5} and set(context['n_observed']) == {5}
     assert context.loc['taxID_one', 'mean_confidence'] == pytest.approx(.74)
+
+
+@pytest.mark.parametrize('strategy, expected', [
+    ('abstain', [562, 0, 0, 0, 0, 0, 0]),
+    ('mean', [562, 562, 562, 0, 562, 562, 562]),
+    ('local', [562, 562, 9606, 0, 0, 562, 562]),
+])
+def test_consensus_scoring_and_reports_agree(tmp_path, strategy, expected):
+    from samovar.scores import resolve_consensus, score_annotators
+
+    # Majority, 2:2:1, disagreement, no votes, equal maxima across/within
+    # taxa, then missing local evidence. The minority has the highest score.
+    calls = [
+        [562, 562, 562, 0, 562], [562, 562, 9606, 0, 562],
+        [9606, 9606, 4932, 0, 9606], [0, 9606, 0, 0, 9606], [0, 4932, 0, 0, 0],
+    ]
+    outputs = ['taxID_a_0', 'taxID_a_1', 'taxID_b', 'taxID_c', 'taxID_d']
+    frame = pd.DataFrame({'seq': list('abcdefg'), 'sample': 's',
+                          'true': [562, 562, 9606, 562, 9606, 562, 562]})
+    policy = {'strategy': strategy, 'confidence': {}}
+    for i, (name, values) in enumerate(zip(outputs, calls)):
+        frame[name] = values + [values[1], values[1]]
+        frame[name + '_confidence'] = [
+            [.9, .9, .1, None, .5, .9, float('inf')],
+            [30, 30, 80, None, 50, 90, 30],
+            [.2, .2, .2, None, .5, .1, .2],
+            [.1] * 7, [1.] * 7,
+        ][i]
+        policy['confidence'][name] = dict(scale='percent' if i == 1 else 'probability',
+                                          calibration='fixture')
+    # Evaluate labels only after determining the expected decisions.
+    accuracy = sum(a == b for a, b in zip(expected, frame.true)) / len(frame)
+    reverse = frame.assign(true=4932).iloc[:, ::-1]
+    assert resolve_consensus(reverse, outputs[::-1], policy).taxID_consensus.astype(int).tolist() == expected
+    scores = score_annotators(frame, outputs, consensus=policy)
+    report = viz_annotation(frame, type=['scores'], output_dir=str(tmp_path), use_names=False,
+                            rank='taxid', metrics=['accuracy'], consensus=policy)
+    for result in (scores, report['scores']):
+        assert result.set_index('annotator').loc['SAMOVAR', 'accuracy'] == pytest.approx(accuracy)
+    decisions = pd.read_csv(tmp_path / 'consensus_assignments.csv')
+    assert decisions.taxID_consensus.tolist() == expected
+    assert decisions.strategy.eq(strategy).all()
+    assert decisions.reason.iloc[3] == 'no_votes'
+    if strategy == 'local':
+        assert decisions.fallback.iloc[-1] == 'missing_local_confidence'
+    summary = pd.read_csv(tmp_path / 'consensus_summary.csv')
+    assert summary.n_abstained.sum() == expected.count(0)
+    assert summary.n_reads.sum() == len(expected)
