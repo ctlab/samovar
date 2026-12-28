@@ -172,6 +172,7 @@ def assembly_slot_extra(
     aligner: str = "",
     mag_quantifier: str = "",
     mag_mode: str = "",
+    mag_homology="tetra", mag_min_ani=None, mag_min_af=None,
 ) -> str:
     parts: List[str] = []
     if assembler:
@@ -193,6 +194,11 @@ def assembly_slot_extra(
         parts.extend(["--mag-quantifier", str(mag_quantifier)])
     if mag_mode:
         parts.extend(["--mag-mode", str(mag_mode)])
+    from samovar.MAG.ani import validate_backend
+    validate_backend(mag_homology, mag_min_ani, mag_min_af, mag_mode or "homology")
+    if mag_homology == "skani":
+        parts.extend(["--mag-homology", "skani", "--mag-min-ani", str(float(mag_min_ani)),
+                      "--mag-min-af", str(float(mag_min_af))])
     return " ".join(parts)
 
 
@@ -241,6 +247,10 @@ def parse_slot_extra(extra: str) -> Dict[str, Any]:
             continue
         if tok in {"--read-assigner", "--read_assigner"} and nxt:
             out["read_assigner"] = nxt
+            i += 2
+            continue
+        if tok in {"--mag-homology", "--mag-min-ani", "--mag-min-af"} and nxt:
+            out[tok[2:].replace("-", "_")] = nxt if tok == "--mag-homology" else float(nxt)
             i += 2
             continue
         if tok in {"--mag-mode", "--mag_mode"} and nxt:
@@ -1857,6 +1867,7 @@ def run_assembly_annotator(
     mag_quantifier: str = "coverm",
     work_dir: str = "",
     mag_mode: str = "",
+    mag_homology="tetra", mag_min_ani=None, mag_min_af=None,
     keep_candidate_vector: bool = False,
     mapping_manifest: str = "",
 ) -> Path:
@@ -1890,6 +1901,11 @@ def run_assembly_annotator(
     mode_early = str(
         slots.get("mag_mode") or mag_mode or os.environ.get("SAMOVAR_MAG_MODE") or "homology"
     ).lower().replace("_", "-")
+    from samovar.MAG.ani import validate_backend, write_evidence
+    mag_homology = slots.get("mag_homology", mag_homology)
+    mag_min_ani = slots.get("mag_min_ani", mag_min_ani)
+    mag_min_af = slots.get("mag_min_af", mag_min_af)
+    validate_backend(mag_homology, mag_min_ani, mag_min_af, mode_early)
     catalog_early = Path(os.environ.get("SAMOVAR_MAG_CATALOG") or (work / "mag_catalog.tsv"))
     phase = os.environ.get("SAMOVAR_MAG_PHASE", "map")
     if mode_early == "map-initial" and phase != "build":
@@ -1968,7 +1984,12 @@ def run_assembly_annotator(
     catalog = Path(os.environ.get("SAMOVAR_MAG_CATALOG") or (work / "mag_catalog.tsv"))
     feature = "MAG_ID"
     stable = work / "bins_stable"
-    stabilize_mags(selected, catalog, stable)
+    assignments = stabilize_mags(selected, catalog, stable, backend=mag_homology, min_ani=mag_min_ani,
+                                 min_af=mag_min_af, threads=threads)
+    if mag_homology == "skani":
+        from samovar.MAG.homology import write_assignment_table
+        write_assignment_table(assignments, work / "assignments.tsv")
+        write_evidence(assignments, work / "assignments.tsv.ani.tsv")
     reference_mags = stable
     if not any(_fasta_has_records(p) for p in _iter_mag_fastas(reference_mags)):
         dest_path.write_text(f"seq\ttaxID\t{feature}\n", encoding="utf-8")
@@ -2017,6 +2038,8 @@ def _stage_parser() -> argparse.ArgumentParser:
     parser.add_argument("--aligner", default="minimap2")
     parser.add_argument("--mag-quantifier", dest="mag_quantifier", default="coverm")
     parser.add_argument("--mag-mode", dest="mag_mode", default="")
+    from samovar.MAG.ani import add_options
+    add_options(parser)
     parser.add_argument("--keep-candidate-vector", dest="keep_candidate_vector", action="store_true")
     parser.add_argument("--work-dir", dest="work_dir", default="")
     parser.add_argument("--mapping-manifest", default="")
@@ -2071,6 +2094,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             mag_quantifier=args.mag_quantifier,
             work_dir=args.work_dir,
             mag_mode=args.mag_mode,
+            mag_homology=args.mag_homology, mag_min_ani=args.mag_min_ani, mag_min_af=args.mag_min_af,
             keep_candidate_vector=args.keep_candidate_vector,
             mapping_manifest=args.mapping_manifest,
         )

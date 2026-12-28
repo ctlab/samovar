@@ -759,6 +759,21 @@ def test_read_assigner_contract(request, tmp_path):
 def test_mag_homology_contract(request, tmp_path):
     _skip_if_other_type(request, "mag_homology")
     path = _tool_path(request, "mag_homology")
+    if os.environ.get("SAMOVAR_CONTRACT_NAME") == "skani":
+        # The imported dependency serves the built-in adapter, not its -c/-o CLI.
+        import random
+        from samovar.paths import resolve_executable
+        from samovar.MAG import homology
+        assert Path(resolve_executable("skani", tool_key="skani")).resolve() == path
+        query = tmp_path / "query.fa"
+        query.write_text(">bin\n" + "".join(random.Random(7).choices("ACGT", k=200000)) + "\n")
+        dest = tmp_path / "assignment.tsv"
+        homology.main(["-c", str(query), "-r", str(tmp_path), "-o", str(dest),
+                       "--mag-homology", "skani", "--mag-min-ani", "97", "--mag-min-af", "70"])
+        row, = pd.read_csv(dest, sep="\t").to_dict("records")
+        assert row["reference"] == "query" and row["match"] == 1
+        assert pd.isna(row["rms_z"])
+        return
     mag_dir = tmp_path / "mags"
     mag_dir.mkdir()
     same = "ACGT" * 400

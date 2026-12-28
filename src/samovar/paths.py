@@ -74,6 +74,7 @@ KNOWN_TOOLS = (
     "flye",
     "minimap2",
     "coverm",
+    "skani",
     "R",
     "Rscript",
     "snakemake",

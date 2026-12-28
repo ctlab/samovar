@@ -262,6 +262,7 @@ TOOL_GROUP_BY_NAME: Dict[str, str] = {
     "gtdbtk": "mag_taxonomy",
     "minimap2": "aligner",
     "coverm": "mag_quantifier",
+    "skani": "mag_homology",
     "assembly": "annotator",
     "assembly_profiling": "annotator",
     "assembly_hybrid": "annotator",

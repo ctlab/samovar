@@ -74,6 +74,7 @@ DOI_RECORDS: Dict[str, str] = {
     "gtdbtk2_chaumeil2022.bib": "10.1038/s41587-022-01347-6",
     "minimap2_li2018.bib": "10.1093/bioinformatics/bty191",
     "coverm_aroney2025.bib": "10.1093/bioinformatics/btaf147",
+    "skani_shaw2023.bib": "10.1038/s41592-023-02018-3",
     "snakemake_koster2012.bib": "10.1093/bioinformatics/bts480",
     "snakemake_molder2021.bib": "10.12688/f1000research.29032.2",
     "nextflow_ditommaso2017.bib": "10.1038/nbt.3820",
@@ -184,6 +185,7 @@ TOOL_FILES: Dict[str, List[str]] = {
     "gtdbtk": ["gtdbtk_chaumeil2020.bib", "gtdbtk2_chaumeil2022.bib"],
     "minimap2": ["minimap2_li2018.bib"],
     "coverm": ["coverm_aroney2025.bib"],
+    "skani": ["skani_shaw2023.bib"],
     "random_forest": ["sklearn_pedregosa2011.bib"],
     "rfc2": ["sklearn_pedregosa2011.bib"],
     "adaboost": ["sklearn_pedregosa2011.bib"],
@@ -751,6 +753,7 @@ def _annotator_tool_names(ann: Any) -> List[str]:
         names.append(str(slots.get("binner_qc") or ""))
         names.append(str(slots.get("binner_combine") or ""))
         names.append(str(slots.get("mag_taxonomy") or ""))
+        names.append(str(slots.get("mag_homology") or ""))
         names.append(str(slots.get("aligner") or ""))
         names.append(str(slots.get("mag_quantifier") or ""))
     return names

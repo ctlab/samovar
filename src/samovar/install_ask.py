@@ -125,6 +125,7 @@ ASK_TOOLS: Tuple[AskTool, ...] = (
     AskTool("minimap2", ("minimap2",), "aligner", "optional:minimap2"),
     AskTool("samtools", ("samtools",), "aligner", "conda:samtools"),
     AskTool("coverm", ("coverm",), "mag_quantifier", "optional:coverm"),
+    AskTool("skani", ("skani",), "mag_homology", "conda:skani=0.4.0"),
     AskTool("dastool", ("DAS_Tool",), "binner_combine", "optional:dastool"),
     AskTool("metabat2", ("metabat2",), "binner", "conda:metabat2"),
     AskTool(

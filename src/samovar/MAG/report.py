@@ -287,6 +287,24 @@ def write_mag_mapping_plots(root: Path) -> List[Path]:
         ("reprofiled", "", "reprofiled_annotations", "reprofiled_annotations_plots", "Reprofiled"),
     )
     written: List[Path] = []
+    from samovar.stage_report import run_config_near, write_table_mqc
+    from samovar.assembly_profiling import parse_slot_extra
+    from samovar.MAG.ani import VERSION
+
+    settings = []
+    for ann in run_config_near(root):
+        if not isinstance(ann, dict) or ann.get("type") not in {"assembly", "assembly_profiling"}:
+            continue
+        slots = parse_slot_extra(ann.get("extra") or "")
+        if slots.get("mag_homology") == "skani":
+            settings.append({"mode": f"{ann.get('run_name') or 'assembly'} ({VERSION})",
+                             "min_ani": slots["mag_min_ani"], "min_af": slots["mag_min_af"]})
+    if settings:
+        written.append(write_table_mqc(
+            settings, root / "initial_annotations_plots/mag_homology_mqc.json",
+            section_name="MAG catalog matching", col1_header="Assembly (method)",
+            description="Minimum ANI and minimum aligned fraction on each side, in percent.",
+        ))
     for phase, reports_name, annotations_name, plots_name, title in phases:
         reports = root / reports_name if reports_name else None
         annotations = root / annotations_name

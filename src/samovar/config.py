@@ -2182,6 +2182,9 @@ class PipelineConfig:
             aligner=getattr(args, "assembly_aligner", None) or "",
             mag_quantifier=getattr(args, "assembly_mag_quantifier", None) or "",
             mag_mode=getattr(args, "assembly_mag_mode", None) or "",
+            mag_homology=getattr(args, "mag_homology", "tetra"),
+            mag_min_ani=getattr(args, "mag_min_ani", None),
+            mag_min_af=getattr(args, "mag_min_af", None),
         )
         if slot:
             for ann in config.annotators or []:

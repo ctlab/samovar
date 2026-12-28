@@ -422,7 +422,9 @@ def catalog_dependency(wildcards):
 def mapping_environment(wildcards):
     if type(ANNOTATORS[wildcards.run_name]).__name__ != "AssemblyAnnotator":
         return ""
-    if wildcards.run_name not in MAP_RUNS and wildcards.run_name not in POOL_GROUPS:
+    slots = parse_slot_extra(ANNOTATORS[wildcards.run_name].extra or "")
+    if (wildcards.run_name not in MAP_RUNS and wildcards.run_name not in POOL_GROUPS
+            and slots.get("mag_homology") != "skani"):
         return ""
     catalog = str(Path(MAG_ROOT) / wildcards.run_name / "catalog.tsv")
     phase = " SAMOVAR_MAG_PHASE=map" if wildcards.run_name in MAP_RUNS else ""

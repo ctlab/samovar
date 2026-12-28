@@ -178,9 +178,11 @@ CONTRACTS: Dict[str, Dict[str, str]] = {
     },
     "mag_homology": {
         "in": "Query MAG directory -c, optional reference catalog or MAG directory -r, "
-        "assignment table -o. Optional --fasta-out and --catalog.",
+        "assignment table -o. Optional --fasta-out and --catalog. The built-in skani backend "
+        "requires --mag-min-ani and --mag-min-af percentages.",
         "out": "TSV query, mag_id, reference, rms_z, match. mag_id is stable across "
-        "assemblies when the tetranucleotide profiles agree within the normal-model error.",
+        "assemblies for a catalog hit. skani leaves rms_z blank and writes .ani.tsv "
+        "with directional coverage, ANI and decision. Unresolved IDs are blank.",
     },
     "mag_mapping": {
         "in": "FASTQ -i/-I, initial MAG directory -r, frozen MAG taxonomy -x, TSV -o, -t threads. Optional --markers TSV (zero-based half-open GTDB marker coordinates).",
