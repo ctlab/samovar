@@ -20,6 +20,7 @@ Standard report columns (tab-separated):
 from __future__ import annotations
 
 from collections import defaultdict
+from math import isfinite
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
@@ -306,14 +307,20 @@ def direct_counts_from_series(
     taxids: Iterable[Any],
     values: Iterable[Any],
     taxonomy: Optional["KReportTaxonomy"] = None,
-) -> Dict[int, int]:
-    """Aggregate a taxa×count column into integer direct assignments."""
-    counts: Dict[int, int] = defaultdict(int)
+    *,
+    round_counts: bool = True,
+) -> Dict[int, float]:
+    """Kraken reports use integer counts; CAMI proportions need the original weights."""
+    counts: Dict[int, float] = defaultdict(int)
     resolve = taxonomy.resolve if taxonomy is not None else _as_taxid
     for taxid, raw in zip(taxids, values):
         try:
-            n = int(round(float(raw)))
+            n = float(raw)
+            if round_counts:
+                n = round(n)
         except (TypeError, ValueError):
+            continue
+        if not isfinite(n):
             continue
         if n == 0:
             continue
@@ -322,11 +329,11 @@ def direct_counts_from_series(
 
 
 def rollup_clade_counts(
-    direct: Mapping[int, int],
+    direct: Mapping[int, float],
     taxonomy: KReportTaxonomy,
-) -> Dict[int, int]:
+) -> Dict[int, float]:
     """Clade size = direct + all descendants (walk each assigned taxid to root)."""
-    clade: Dict[int, int] = defaultdict(int)
+    clade: Dict[int, float] = defaultdict(int)
     for taxid, n in direct.items():
         if taxid == 0 or n <= 0:
             continue
