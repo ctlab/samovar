@@ -109,3 +109,11 @@ count as abstentions. Training rows across arms reuse the same per-label
 prefixes. Do not sum those budgets as independent observations. Per-arm CPU
 and elapsed time include assembling a subset, training, prediction and scoring.
 Per-row peak RSS is cumulative within a job. Compare full job RSS separately.
+
+After each comparison export the Slurm batch accounting as resources.psv
+next to decisions.csv using sacct -P and the fields JobID, State, Elapsed,
+ExitCode, MaxRSS, TotalCPU, AllocCPUS. Run audit06.py ROOT with the same
+development switch for provenance, cost and stratum tables. Its Slurm job
+ID mapping documents this specific execution. Remap the job IDs for a fresh
+submission. The first parser trial 24166 was rejected, since it did not
+distinguish root and background labels. It contributes no data.
