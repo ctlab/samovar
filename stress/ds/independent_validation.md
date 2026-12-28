@@ -1,4 +1,4 @@
-# Independent comparison protocol v1 — 2026-12-28
+# Independent comparison protocol v2 — 2026-12-28
 
 **Question (Vikunja #1318, manuscript plan 03):** on an unseen community,
 does the combined prediction improve species sensitivity over **both** a
@@ -8,6 +8,12 @@ The archived `realistic` comparison used different indexes and an older
 ensemble with Metax among its inputs. It motivates the question but supplies
 neither a test observation nor a baseline estimate. CAMI III and the defaults
 audit are separate studies.
+
+Revision 2 changes the decision rule before confirmation. With two blocks,
+percentile intervals can exclude the margin far too often. Retain them for
+description and use the finite-sample lower bound below for decisions. Record
+this revision in the design lock. If confirmation labels have already been
+seen, use fresh independent data.
 
 ## Candidates and versions
 
@@ -108,27 +114,85 @@ budget](cat_budget.md) for a correct-fragment fraction, used here as a
 prospective decision threshold for gain rather than tolerable loss. It is
 not an observed effect, a biological cutoff or a margin for profile metrics.
 
-There are four planned contrasts: RFC2 minus the development-selected single
-and RFC2 minus vote, in each of two panels. For each panel resample its
-independent blocks with replacement, drawing the original number of blocks
-10,000 times. Keep all nested observations and both contrasts together; use
-identical draws for identical block sets across panels. Sort block IDs
-bytewise; use NumPy `Generator(PCG64(42))` reset per panel, recording NumPy
-version and draw indices. Compute the paired mean for each draw. Report
-ordinary percentile 95% intervals and Bonferroni **98.75%** intervals
-(linear quantiles 0.00625 and 0.99375) for the four-contrast family. Do not
-recycle alpha from unavailable contrasts. These bootstrap intervals are
-approximate. With fewer than two independent blocks or no between-block
-variation show the effect only, with uncertainty unavailable. Flag sparse
-panels; do not infer precision from large fragment counts.
+There are four planned contrasts, RFC2 minus the development-selected single
+and RFC2 minus vote in each of two panels. Fix the number of independent
+confirmation blocks in each panel before disclosure. Do not stop early or add
+blocks after inspecting results. Record the sampling frame and justify block
+independence conditional on the frozen development choices. Shared fitting,
+linked communities or repeated sources must not create dependent blocks.
+Merge linked units before locking the split. If independence cannot be
+defended, report descriptive results only.
 
-A panel supports a win only when **both** adjusted lower bounds strictly
-exceed 0.01. Equality does not pass. A zero estimate is a tie, a negative
-estimate a loss in point terms. Report every contrast, including null and
-negative results. An inconclusive interval does not establish equivalence.
-Do not generalize a win across panels or use secondary metrics to rescue a
-failed primary comparison. The claim concerns a development-selected single,
+### Confirmatory rule
+
+Let `D_i` be the paired difference for block i after the nested averaging
+above. Each lies in [−1, 1]. The estimand is the equal-weight mean of the
+block expectations, conditional on development. The four one-sided tests
+each use `alpha = 0.05 / 4 = 1/80`. Never recycle unused alpha. Contrasts
+and panels may be dependent on one another.
+
+For each contrast with n planned blocks, compute the one-sided 98.75% lower
+confidence bound
+
+    L = (product_i (1 + D_i) / 80) ** (1/n) - 1.
+
+A difference of −1 gives L = −1. Report the ordinary arithmetic mean as the
+point estimate. For the decision, compare the **unrounded** product strictly
+against `80 * 1.01**n` using exact fractions from the fragment counts and
+nested weights. Equality fails. The [arithmetic check](independent_validation_check.py)
+implements this comparison without floating-point overflow.
+
+**Why this controls false wins.** Under the null that the mean expected
+difference is at most m, independence and the arithmetic–geometric mean
+inequality give
+
+    E[product_i (1 + D_i)] = product_i (1 + E[D_i]) <= (1 + m)**n.
+
+The product is nonnegative. By Markov's inequality, the probability of
+exceeding `80 * (1 + m)**n` is at most 1/80. This also covers m = −1,
+where the product is zero almost surely. Inverting the test gives L above.
+The union bound limits the chance of any false rejection across the four
+planned tests to 5%, without a normality or equal-variance assumption.
+
+**Minimum and power.** Since each factor is at most 2, even the most favorable
+six blocks cannot pass (`(2/1.01)**6 < 80`). Seven is the first mathematically
+possible count. Below seven, report descriptions only. Seven does not ensure
+useful power. The bound is conservative and sensitive to large negative
+differences. Even if every block gained two points, 445 blocks would be
+needed to cross the product threshold. Before the design lock, document
+feasibility and anticipated power for both contrasts together using only
+development data or prespecified scenarios. Preserve assumptions, sample
+sizes, random seeds and code. If infeasible, designate the panel descriptive
+before disclosure. Do not lower the threshold after seeing results.
+
+A panel supports a win only when **both** L values strictly exceed 0.01,
+both contrasts have between-block variation and all eligibility, lock and
+completeness conditions hold. A zero estimate is a tie, a negative estimate
+a loss in point terms. Report every contrast, including null and negative
+results. An inconclusive bound does not establish equivalence. Do not
+generalize a win across panels or use secondary metrics to rescue a failed
+primary comparison. The claim concerns a development-selected single,
 not an oracle over all possible tools.
+
+### Descriptive paired intervals and calibration
+
+Within a panel resample independent blocks with replacement, drawing the
+original number of blocks 10,000 times. Keep all nested observations and both
+contrasts together. Use identical draws for identical block sets across
+panels. Sort block IDs bytewise and reset NumPy `Generator(PCG64(42))` per
+panel. Record NumPy version and draw indices. Report approximate percentile
+95% intervals of the paired arithmetic mean (linear quantiles 0.025 and
+0.975). With fewer than two blocks or no between-block variation, omit the
+bootstrap interval. Never use a bootstrap interval to declare a win.
+
+Run `python stress/ds/independent_validation_check.py` from the checkout.
+The script enumerates the original two-block counterexample with identical
+contrasts. Independent equally likely gains of −4, −2, 2 and 4 percentage
+points have mean zero. The old rule accepted both orderings of (2, 4)
+among 16 ordered pairs, a 12.5% false-win probability. The new rule admits
+none. The script also enumerates boundary-null binomial scenarios with
+enough blocks to permit rejection. These are calibration checks on the
+arithmetic. The general guarantee follows from the inequality above.
 
 ## Failures and reporting
 
