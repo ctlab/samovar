@@ -1,0 +1,55 @@
+# Defaults before independent comparisons
+
+These scripts analyze archived calls or count tables and produce a proposed work plan. No production settings, databases or run directories are changed. They require Python 3.11+, NumPy, pandas and SciPy. Tested with Python 3.13, NumPy 2.5.3, pandas 3.0.5 and SciPy 1.18.1. Run from the checkout rooted at the SAMOVAR 0.18 release, with a new output directory for each analysis.
+
+```bash
+python stress/defaults/check.py
+python stress/defaults/plan.py prerequisites.csv
+python stress/defaults/design.py contrasts.csv
+# ARCHIVE is the revision 03 supplementary/data directory, outside Git.
+python stress/defaults/pilot.py "$ARCHIVE" pilot
+python stress/defaults/diagnostics.py "$ARCHIVE" checks
+```
+
+The dependency graph is a proposal. It never writes to the tracker. Use the requires column as prerequisites, not the layer number as a global barrier. Related pairs share data or controls. Parent cards 136 and 1299 are completion checkpoints. External nodes still need their own status checked. Card 91 is a research context. Unsolved items are outside this graph.
+
+## Order and experimental units
+
+1. **design** — keep the estimands and split safeguards in [the independent protocol](../ds/independent_validation.md). Lock a separate defaults study before seeing confirmation labels. Pin the version, labels, ranks, unknown mass, database manifests and settings. The protocol was written for 0.17.34. Log the change to 0.18 and revisit eligibility before reusing any code. Prior examples are exploratory.
+2. **rounding** — verify rescaling on sparse tables. For a positive total and nonempty input, all counts must be nonnegative and total the requested mass after publication. Quarantine failing cells. Run other arms in parallel.
+3. **panel** — build small development blocks separate from transfer and final comparison. Use independent source communities as blocks. Keep related assemblies, individuals and technical repeats together. Each block contains the same original fragments across candidate parameters. Record real fragment counts, generator truth, aligned fraction, nearest database ANI, shared accessions, homologous coverage, sample composition, QC retention and training rows. Artificial regeneration identity is a separate intervention. Do not equate closest-reference ANI with a substitution probability.
+4. **screening** — vary one focal setting across levels in each context. Use the candidate list to estimate cost and remove infeasible combinations before submission. The 840 rows describe contrasts, not scheduled jobs. Contexts change one modifier relative to a 100-taxon, long-tailed, two-tool, two-database design. Use repeated panels for different tool identities. One annotator with multiple indexes is a valid experiment. Compare source-column weighting with equal weight per distinct tool. Replicated columns are a dependence control. Where a mode ignores a parameter, test invariance and avoid fictitious replicates.
+5. **joint** — 1,120 proposed cells for limit × richness × composition × depth × sources × database count × proximity. Reuse initial annotations. Count requested taxa, accepted genomes, actual taxa, post-QC fragments and training support separately. A value of uncapped is a design label. Translate through the selected release and check resource limits first.
+6. **budgets** — 144 cells crossing depth, number of communities and CAT prefix. Split total depth across 1, 4 or 16 communities with a compatible table generator. Concatenation requires one community. Draw nested prefixes from realized eligible rows only, preserving fragment identity. Flag infeasible budgets and use the same test set within each block.
+7. **policy** — compare fixed, observable rule, small inner search, and explicit user input. Choose using development data. Test once on disjoint transfer blocks (1337), then lock **freeze** for the separate comparisons and the CAMI protocol. Do not use any of those labels for tuning. **paper** requires the paired estimates, failures, negative examples and resource accounting. A missing external comparison narrows claims.
+
+The matrices do not prescribe biological material or universal ANI bands. Before Slurm, specify the accessions, split identifiers, ANI and alignment-fraction boundaries, error models, QC recipes, valid software combinations, resource ceilings and replicate counts in a versioned manifest. Choose sample sizes from between-community variance and a predeclared precision target, not fragment count. Reject incomplete blocks explicitly. Schedule only selected cells on CTLab. Measure cold indexing, cold and warm execution, CPU time, memory, storage and failures separately.
+
+## Estimation
+
+For species or genus separately, let W be the number of incorrect assignments and U the number of abstentions among N original fragments. Fit errors with partial pooling by taxon and community, with separate models for U/N and W/(N−U). A smoothed binary event rate is (k+0.5)/(n+1). For n=0 mark no evidence. Correct yield is (N−U−W)/N. Also report conditional precision, supported taxon mass, false positives, L1 on matched profile units and costs.
+
+For each focal setting x use a main response f(x) and prespecified interactions f(x) × z with modifiers z. Include community effects, rank and domain, plus separate indicators for missing reference and failed alignment. For positive budgets compare a saturating curve with a constant and a development-only lookup or spline. Quantify prediction error and calibration by leaving out whole source blocks and database families. A misspecified curve may not define a plateau. Estimate paired uncertainty at block level. Report all attempts and use simultaneous bounds for a searched tail.
+
+| Card | Working mechanism and falsification |
+|---|---|
+| 648 | Compare weighted column mixtures with equal taxon weights and preserved samples. Predict changes in off-target mass and sample distortion at fixed realized depth. Reject a pooled policy if it loses rare taxa or masks sample structure. |
+| 649 | For iid draws with weight w, occurrence probability is 1−(1−w)^D. With deterministic allocation use observed counts instead. For B sampled rows use the exact finite-population law below. Estimate residual dependence across technical repeats. |
+| 650 | Top-K membership uses the rank of estimated abundance. Estimate inclusion frequency over paired resamples. Model the size filter separately with the observed genome size acceptance indicator. Compare lost mass versus per-taxon support under both fixed D and fixed D/K. |
+| 651 | Expected counts are proportional to column fractions. Test conservation and nonnegativity before measuring profile bias. Compare abundance correctors downstream at identical calls. Changing export alone must leave fragment decisions unchanged. |
+| 653 | Compare the conditional call-error curves versus length within simulator at fixed fragments and then fixed bases. Test length × database proximity and simulator × technology. Do not assume one nucleotide-error model applies to protein search. |
+| 655 | Compare empirical joint hit probability with 1−product(1−p_j) within sample and taxon. A duplicated source should add no independent evidence. Fit time as startup + serial work + parallel work/threads + contention. Check identities and calls for invariance. |
+| 656 | Evaluate precision and retained coverage across thresholds. Check tree-count stability by repeated fits. Importance on/off should change reporting cost only. Compare full curves with nested holdout loss. |
+| 660 | At fixed input, yield = retention × conditional correctness. Cross initial and generated QC. Decompose the joint effect by the paired difference Y11−Y10−Y01+Y00. Count removed fragments in the original denominator and report failures by taxon. |
+
+The pilot reconstructs the source and pooled caps with release functions. Numeric taxid order resolves equal counts for this reconstruction only. It simulates no FASTQ and assumes identity reference mapping. For an eligible table of N rows, taxon count m and prefix B, support is 1−choose(N−m,B)/choose(N,B). An exact ID can be absent while the genus is represented. The prefix calculation assumes uniform sampling without replacement. It does not describe stratified training or error reduction by itself.
+
+## Pilot observations and exclusions
+
+- On the archived four-caller table, 9 of 16 non-host exact IDs survived weighted allocation at K=16 and 14 at K=100. Candidate sources and their indexes differed. This is a label-support diagnostic.
+- Only three non-host taxids recurred across samples. On those taxa the leave-one-sample-out error estimate had mean absolute error 0.0156 for the same taxon versus 0.3644 pooled across taxa. Both use half-count smoothing. The same 3,670 fragments were assessed by four callers. The estimate uses labeled historical data and cannot establish transfer from regeneration to initial reads.
+- On 200 synthetic count cells, 400 draws per cell gave a maximum absolute discrepancy of 0.00343 or less in weighted support. The simulation tests the occupancy calculation only. Tiny tail events can have zero empirical variance.
+- On 384 archived categorical fits, mean absolute sensitivity error on repeat seeds was 0.0183 for the bounded curve, 0.0470 for the constant and 0.0153 for the empirical budget means. The curve is not the best predictor. The one-point criterion comes only from the earlier CAT stress test.
+- On 35 equal-mass controls, 15 violated the rescaling contract in 0.18. With 200 input rows and target 150, scale correction made one cell −49. Omitting nonpositive rows exported 199. The largest-remainder comparison conserved all targets. This concerns the rescale branch, not ordinary weighted concatenation.
+
+None of these observations selects a production default. No large runs are initiated by the scripts.
