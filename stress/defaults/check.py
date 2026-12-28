@@ -10,9 +10,36 @@ from design import screening, joint, budgets, AXES
 from diagnostics import scaling, dependence, error_transfer
 from plan import layers, PRE
 from pilot import support, allocation
+from adaptive import describe, frontier, GRID, experiment, community
 
 
 class Checks(unittest.TestCase):
+    def test_paired_community(self):
+        flat = community(71, 100, "flat")
+        tail = community(71, 100, "tail")
+        for i in (1, 2):
+            np.testing.assert_array_equal(flat[i], tail[i])
+        self.assertFalse(np.allclose(flat[0], tail[0]))
+
+    def test_features_use_only_observable_counts(self):
+        a = np.array([[[1, 3, 0], [1, 2, 1]], [[0, 3, 3], [0, 4, 2]]])
+        extra = np.pad(a, ((0, 0), (0, 0), (0, 50)))
+        np.testing.assert_allclose(describe(a), describe(extra))
+        np.testing.assert_allclose(describe(a), describe(a[::-1, ::-1, :]))
+        with self.assertRaises(ValueError):
+            describe(np.zeros_like(a))
+
+    def test_budget_frontier(self):
+        np.testing.assert_array_equal(GRID[frontier(np.ones(len(GRID)))], [[20, 500]])
+        self.assertTrue(frontier(GRID.sum(axis=1)).all())
+
+    def test_no_block_crosses_splits(self):
+        profiles, scores = experiment()
+        self.assertTrue(profiles.groupby("block").split.nunique().eq(1).all())
+        self.assertEqual(len(scores), 40 * 3 * len(GRID))
+        self.assertTrue(scores.expected.between(0, 1.00000001).all())
+        self.assertEqual(set(scores.block), set(profiles.query("split == 'check'").block))
+
     def test_smoothed_prediction_excludes_test_and_host(self):
         frame = pd.DataFrame(dict(sample=[1, 2, 1, 1], true=[7, 7, 8, 9606],
                                   rows=[9, 5, 6, 100], taxID_a=[7, 0, 0, 9606]))
