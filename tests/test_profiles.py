@@ -1155,6 +1155,44 @@ def test_regenerated_fallback_preserves_library_and_original_fragment_ids(tmp_pa
             pipeline.ground_truths(tmp_path, "regenerated", {})
 
 
+@pytest.mark.parametrize("leftover", ["A", "B"])
+def test_regenerated_truth_and_predictions_share_complete_cat(tmp_path, leftover):
+    from samovar.profile_pipeline import ground_truths, stage_tables
+
+    ann = tmp_path / "regenerated_annotations"
+    reads = tmp_path / "regenerated_trimmed"
+    ann.mkdir()
+    reads.mkdir()
+    rows = {"A": "a,A,0,101", "B": "b,B,102,102"}
+    header = "seq,sample,true,taxID_tool\n"
+    (ann / "combined_annotation_table.csv").write_text(header + "\n".join(rows.values()) + "\n")
+    (ann / f"{leftover}.annotation.csv").write_text(header + rows[leftover] + "\n")
+    for sample, tax in [("A", 101), ("B", 102)]:
+        (reads / f"{sample}.fastq").write_text(f"@{sample.lower()}|taxid:{tax}\nA\n+\nI\n")
+    (source, truth, _), = ground_truths(tmp_path, "regenerated", {})
+    assert source == "reads"
+    predictions, = stage_tables(tmp_path, "regenerated")[0].values()
+    for table in (truth, predictions):
+        assert table[["N_A", "N_B"]].sum().tolist() == [1, 1]
+
+
+def test_regenerated_exact_ids_are_distinct_but_ambiguous_aliases_fail(tmp_path):
+    from samovar.profile_pipeline import ground_truths
+
+    cat = tmp_path / "regenerated_annotations" / "combined_annotation_table.csv"
+    cat.parent.mkdir()
+    reads = tmp_path / "regenerated_trimmed" / "A.fastq"
+    reads.parent.mkdir()
+    reads.write_text("@r|taxid:102\nA\n+\nI\n@r|taxid:101\nA\n+\nI\n")
+    header = "seq,sample,true,taxID_tool\n"
+    cat.write_text(header + "r|taxid:101,A,101,0\nr|taxid:102,A,0,102\n")
+    (_, truth, _), = ground_truths(tmp_path, "regenerated", {})
+    assert truth.set_index("taxid")["N_A"].to_dict() == {"101": 1, "102": 1}
+    cat.write_text(header + "r,A,101,0\nr|taxid:102,A,0,102\n")
+    with pytest.raises(ValueError, match="ambiguous"):
+        ground_truths(tmp_path, "regenerated", {})
+
+
 def test_profile_r2_uses_aligned_fractions_and_rejects_zero_variance():
     from samovar.profiles import metadata
     from samovar.scores import profile_scores

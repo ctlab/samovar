@@ -147,42 +147,43 @@ def _fragment_check(root, stage, libraries):
     from samovar.annotation_io import annotation_csv_paths
     from samovar.seqio import fastq_record_id
 
-    paths = annotation_csv_paths(root / "regenerated_annotations") if stage == "regenerated" and libraries else []
+    paths = (annotation_csv_paths(root / "regenerated_annotations", prefer_combined=True)
+             if stage == "regenerated" and libraries else [])
     if not paths:
         yield None
         return
 
     # A caller may omit the terminal truth tag. A CAT that retained it must
     # match the full token. Never collapse arbitrary prefixes or libraries.
-    def key(token):
-        return re.sub(r"(?i)\|taxid[:|][0-9]+\|?$", "", token)
-
+    tag = re.compile(r"\|taxid[:|][0-9]+\|?$", re.IGNORECASE)
     with closing(sqlite3.connect("")) as db:
-        db.execute("CREATE TABLE expected(sample, library, fragment, token, "
-                   "PRIMARY KEY(sample, library, fragment)) WITHOUT ROWID")
+        db.execute("CREATE TABLE expected(sample, library, token, seen INTEGER DEFAULT 0 CHECK(seen <= 1), "
+                   "PRIMARY KEY(sample, library, token)) WITHOUT ROWID")
         for path in paths:
             with path.open(newline="", encoding="utf-8") as handle:
                 for row in csv.DictReader(handle):
                     sample = row.get("sample", path.name.split(".")[0])
                     token = fastq_record_id(row.get("read_id") or row.get("seq"))
                     try:
-                        db.execute("INSERT INTO expected VALUES (?,?,?,?)",
-                                   (sample, row.get("library_id", ""), key(token), token))
+                        db.execute("INSERT INTO expected(sample, library, token) VALUES (?,?,?)",
+                                   (sample, row.get("library_id", ""), token))
                     except sqlite3.IntegrityError:
                         raise ValueError(f"Duplicate regenerated CAT fragment in {sample}: {token}") from None
 
         def consume(sample, library, header):
             token = fastq_record_id(header)
-            fragment = key(token)
-            matched = db.execute(
-                "DELETE FROM expected WHERE sample=? AND library=? AND fragment=? AND token IN (?,?)",
-                (sample, library, fragment, token, fragment),
-            )
+            try:
+                matched = db.execute(
+                    "UPDATE expected SET seen=seen+1 WHERE sample=? AND library=? AND token IN (?,?)",
+                    (sample, library, token, tag.sub("", token)),
+                )
+            except sqlite3.IntegrityError:
+                raise ValueError(f"Duplicate regenerated FASTQ fragment in {sample}: {token}") from None
             if matched.rowcount != 1:
-                raise ValueError(f"Unexpected or duplicate regenerated FASTQ fragment in {sample}: {token}")
+                raise ValueError(f"Unexpected or ambiguous regenerated FASTQ fragment in {sample}: {token}")
 
         yield consume
-        if db.execute("SELECT 1 FROM expected LIMIT 1").fetchone():
+        if db.execute("SELECT 1 FROM expected WHERE seen=0 LIMIT 1").fetchone():
             raise ValueError("Regenerated FASTQ is missing CAT fragments")
 
 

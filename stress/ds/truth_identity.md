@@ -50,6 +50,8 @@ exists, every header must match exactly one retained fragment in its sample
 and library, using the original read ID for pooled rows. Order is irrelevant.
 A terminal mate suffix and a terminal FASTQ truth tag omitted by the caller
 are supported. Duplicate, missing, extra or mismatched keys stop scoring.
+The complete combined CAT takes precedence over leftover per-sample files
+for regenerated profile predictions, truth and the fallback identity check.
 Profile-only runs without a CAT still use the read source. If neither source is
 complete, the report fails. This applies to truth, not predicted abstentions;
 it does not change initial runs without labels or the combiner's file format.

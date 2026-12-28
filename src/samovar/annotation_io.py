@@ -223,7 +223,7 @@ def align_contract_columns(*frames: pd.DataFrame) -> list:
     return aligned
 
 
-def annotation_csv_paths(data_dir):
+def annotation_csv_paths(data_dir, *, prefer_combined=False):
     """Read-level artifacts only; training draws and native profiles are separate."""
     import json
     from samovar.annotation_columns import is_tax_column
@@ -282,12 +282,12 @@ def annotation_csv_paths(data_dir):
         (combined if is_combined else samples).append(path)
     if manifest.is_file():
         return samples + combined
-    return (combined or samples) if predictions else (samples or combined)
+    return (combined or samples) if predictions or prefer_combined else (samples or combined)
 
 
-def iter_annotation_chunks(data_dir, sample_name_position=0, *, usecols=None):
+def iter_annotation_chunks(data_dir, sample_name_position=0, *, usecols=None, prefer_combined=False):
     """Normalize CSV chunks while preserving sample/read IDs and source files."""
-    for path in annotation_csv_paths(data_dir):
+    for path in annotation_csv_paths(data_dir, prefer_combined=prefer_combined):
         for chunk in pd.read_csv(path, chunksize=20_000, usecols=usecols,
                                  dtype={'seq': str, 'sample': str}):
             chunk.columns = _normalize_colnames(chunk.columns)
