@@ -349,19 +349,7 @@ def _filter_taxa(
 def _scale_columns_to_n_reads(matrix: pd.DataFrame, n_reads: Optional[int]) -> pd.DataFrame:
     if not n_reads or matrix.empty:
         return matrix.round()
-    out = matrix.copy()
-    target = int(n_reads)
-    for col in out.columns:
-        total = out[col].sum()
-        if total <= 0:
-            continue
-        scaled = (out[col] / total * float(target)).round()
-        diff = target - int(scaled.sum())
-        if diff != 0 and scaled.sum() > 0:
-            idx = scaled.idxmax()
-            scaled.loc[idx] = scaled.loc[idx] + diff
-        out[col] = scaled
-    return out.round()
+    return matrix.apply(_allocate_community_total, target=int(n_reads))
 
 
 def _apply_abundance_scale(
@@ -452,9 +440,9 @@ def _allocate_community_total(weights: pd.Series, target: int) -> pd.Series:
     allocated = np.floor(raw).astype("int64")
     remaining = int(target) - int(allocated.sum())
     if remaining > 0:
-        fractions = (raw - allocated).sort_values(ascending=False, kind="stable")
-        recipients = list(fractions.index[:remaining])
-        allocated.loc[recipients] += 1
+        # A taxid can occur on multiple rows. Award each remainder by position.
+        order = np.argsort((allocated - raw).to_numpy(), kind="stable")
+        allocated.iloc[order[:remaining]] += 1
     return allocated
 
 
