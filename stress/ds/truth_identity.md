@@ -45,7 +45,12 @@ The separate profile check in `tests/test_profiles.py` exercises a **mixed**
 `true` column with one positive label and one zero. Before the fix the zero
 was counted as a reference category. Regenerated scoring now treats this
 source as incomplete, as it already does for blank labels. It can use the
-complete post-QC source instead, without mixing rows. If neither source is
+complete post-QC source instead, without mixing rows. When a read-level CAT
+exists, every header must match exactly one retained fragment in its sample
+and library, using the original read ID for pooled rows. Order is irrelevant.
+A terminal mate suffix and a terminal FASTQ truth tag omitted by the caller
+are supported. Duplicate, missing, extra or mismatched keys stop scoring.
+Profile-only runs without a CAT still use the read source. If neither source is
 complete, the report fails. This applies to truth, not predicted abstentions;
 it does not change initial runs without labels or the combiner's file format.
 

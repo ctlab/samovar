@@ -1116,6 +1116,45 @@ def test_regenerated_partial_zero_truth_requires_an_independent_complete_source(
     assert source == "per-read" and table.set_index("taxid")["N_A"].to_dict() == {"101": 1, "102": 1}
 
 
+@pytest.mark.parametrize("ids", [
+    ["r1"], ["wrong", "other"], ["r1", "r1"], ["r1", "r2", "extra"],
+])
+def test_regenerated_fallback_checks_fragment_set(tmp_path, ids):
+    from samovar.profile_pipeline import ground_truths
+
+    cat = tmp_path / "regenerated_annotations" / "combined_annotation_table.csv"
+    cat.parent.mkdir()
+    cat.write_text("seq,sample,true,taxID_tool\nr1,A,101,0\nr2,A,0,102\n")
+    reads = tmp_path / "regenerated_trimmed" / "A.fastq"
+    reads.parent.mkdir()
+    reads.write_text("".join(f"@{key}|taxid:102\nA\n+\nI\n" for key in ids))
+    with pytest.raises(ValueError, match="fragment"):
+        ground_truths(tmp_path, "regenerated", {})
+
+
+def test_regenerated_fallback_preserves_library_and_original_fragment_ids(tmp_path, monkeypatch):
+    from samovar import profile_pipeline as pipeline
+
+    cat = tmp_path / "regenerated_annotations" / "combined_annotation_table.csv"
+    cat.parent.mkdir()
+    header = "seq,sample,library_id,read_id,true,taxID_tool\n"
+    rows = "p1,A,01,r/1,0,0\np2,A,02,r/1,101,102\n"
+    cat.write_text(header + rows)
+    libraries = []
+    for library, taxon in [("02", 102), ("01", 101)]:
+        path = tmp_path / f"{library}.fastq"
+        path.write_text(f"@r|taxid:{taxon}/1\nA\n+\nI\n")
+        libraries.append(("A", library, path))
+    monkeypatch.setattr(pipeline, "_read_libraries", lambda *_: libraries)
+    (source, table, _), = pipeline.ground_truths(tmp_path, "regenerated", {})
+    assert source == "reads" and table.set_index("taxid")["N_A"].to_dict() == {"101": 1, "102": 1}
+    for invalid in (rows.replace(",02,", ",03,"), rows.replace("p2,A", "p2,B"),
+                    rows.replace(",02,", ",01,")):
+        cat.write_text(header + invalid)
+        with pytest.raises(ValueError, match="fragment"):
+            pipeline.ground_truths(tmp_path, "regenerated", {})
+
+
 def test_profile_r2_uses_aligned_fractions_and_rejects_zero_variance():
     from samovar.profiles import metadata
     from samovar.scores import profile_scores
