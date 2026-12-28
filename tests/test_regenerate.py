@@ -172,6 +172,25 @@ def test_regenerate_annotation_tables_honors_max_genomes(toy_annotation_dir, tmp
     assert len(first) <= 1
 
 
+@pytest.mark.parametrize("size,target", [(200, 150), (300, 100), (300, 500), (3, 1)])
+def test_rescale_distributes_remainder_without_losing_rows(size, target):
+    data = pd.DataFrame({"taxid": range(1, size + 1), "N_equal": 1,
+                         "N_skew": range(size), "N_empty": 0})
+    for source in (data, data.iloc[::-1].reset_index(drop=True)):
+        table = regenerate_preserve(source, n_reads=target, rescale=True, max_genomes=size)["table"]
+        assert table[["N_equal", "N_skew", "N_empty"]].sum().tolist() == [target, target, 0]
+        assert (table[["N_equal", "N_skew", "N_empty"]] >= 0).all().all()
+        assert table.N_equal.max() <= int(np.ceil(target / size))
+        assert set(table.loc[table.N_equal > 0, "taxid"].astype(int)) == set(source.taxid[:target])
+
+
+def test_rescale_awards_remainder_once_for_duplicate_taxids():
+    data = pd.DataFrame({"taxid": [562, 562, 9606], "N_s": [1, 1, 1]})
+    table = regenerate_preserve(data, n_reads=1, rescale=True)["table"]
+    assert table.N_s.tolist() == [1]
+    assert int(table.taxid.iloc[0]) == 562
+
+
 def test_preserve_rescale_when_requested(toy_annotation_dir):
     data = read_annotation_dir(toy_annotation_dir)
     tables = regenerate_preserve(data, n_reads=100, rescale=True)
