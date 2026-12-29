@@ -1,6 +1,4 @@
 """Generate per-profile training pairs using only initial calls and the full catalog."""
-import os
-from pathlib import Path
 import sys
 
 import numpy as np
@@ -36,7 +34,11 @@ def regenerate(panel, initial, cat):
         assert plan.sum()==100000 and 0<len(plan)<=200 and plan.gt(0).all()
         assert plan.index.is_unique and set(plan.index)<=set(cat.index)
         plan.rename_axis('taxid').rename('pairs').to_csv(root/name/'allocation.csv')
-        b,j = int(name[1]),int(name[2])
+        if panel=='full':
+            b = 100+8*(ord(name[1])-65)+int(name[2])
+            j = ((b-100)//2)%2
+        else:
+            b,j = int(name[1]),int(name[2])
         rows = list(pairs(cat,plan,b,j,False))
         rng = np.random.default_rng([42,b,j])
         truth.extend(write(target,name,(rows[i] for i in rng.permutation(len(rows)))))
@@ -48,5 +50,6 @@ def regenerate(panel, initial, cat):
 
 if __name__=='__main__':
     panel = sys.argv[1]
-    cat = pd.read_csv(BASE/'catalog.csv',usecols=['species','acc','bases','contigs']).set_index('species')
+    source = ROOT if panel=='full' else BASE
+    cat = pd.read_csv(source/'catalog.csv',usecols=['species','acc','bases','contigs']).set_index('species')
     regenerate(panel,matrix('test',candidates(panel),'species'),cat)

@@ -7,12 +7,12 @@ from references08 import tool
 from hash08 import digest
 
 
-def audit(root):
+def audit(root, taxa=1037, contigs=1778, bases_total=4802915463):
     assert (root/'kraken2/hash.k2d').stat().st_size>1_000_000_000
     table = list(csv.reader((root/'membership.tsv').open(),delimiter='\t'))
     expected = {name:int(tax) for name,tax,acc,bases in table}
-    assert len(expected)==len(table)==1778 and len(set(expected.values()))==1037
-    assert sum(int(x[-1]) for x in table)==4802915463
+    assert len(expected)==len(table)==contigs and len(set(expected.values()))==taxa
+    assert sum(int(x[-1]) for x in table)==bases_total
     with (root/'reference-audit.csv').open('w') as f:
         writer = csv.writer(f)
         writer.writerow(['tool','source','records','taxa','membership_sha256'])

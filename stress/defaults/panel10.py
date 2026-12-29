@@ -61,7 +61,7 @@ def inputs():
         tmp = cat.loc[part.index].copy()
         tmp['block'] = b
         rows = replay(tmp,b,int(part['shape'].iloc[0]))
-        truth.extend(write(dest,f'd{block:02d}',rows))
+        truth.extend(write(dest,f'd{chr(65+block//8)}{block%8}',rows))
         print(block,len(rows),flush=True)
     combine(dest)
     pd.DataFrame(truth,columns=['seq','sample','true']).to_csv(sealed/'truth.csv',index=False)

@@ -24,7 +24,7 @@ assert LOCK['design']==digest(BASE/'design-lock.json')
 
 
 def candidates(panel):
-    if panel=='six':
+    if panel in ('six','full'):
         return sorted(candidates('common')+['common-kaiju'])
     return LOCK['choices'][panel]['inputs']
 
@@ -83,7 +83,7 @@ def convert(group,tags):
         assert set(found)<=ids
         x = pd.DataFrame(dict(seq=keys))
         x['sample'] = x.seq.str[:3]
-        x['pred'] = x.seq.map(found).fillna(0).astype('int64').replace(merged)
+        x['pred'] = x.seq.map(found).fillna(0).astype('int64').map(lambda t:merged.get(t,t))
         x['species'] = x.pred.map(species)
         x.to_csv(path/'normalized.csv.gz',index=False)
         print(group,tag,len(x),digest(path/'normalized.csv.gz'),flush=True)
@@ -103,6 +103,18 @@ def matrix(group,tags,column):
 def order():
     from fractions import Fraction
     y = pd.read_csv(BASE/'dev-truth.csv').set_index('seq').true
+    if ROOT.name=='panel10':
+        data = matrix('dev',candidates('full'),'species')
+        assert data.index.equals(y.index) and len(y)==24000
+        scores = {k:Fraction(int(data[k].eq(y).sum()),len(y)) for k in data}
+        keys = sorted(scores,key=lambda k:(-scores[k],k.encode()))
+        frozen = dict(full=keys,scores={k:str(s) for k,s in scores.items()},
+                      rules=digest(Path(__file__).with_name('design10.md')),
+                      indexes=digest(ROOT/'indexes.json'))
+        print(frozen)
+        with (ROOT/'order.json').open('x') as out:
+            json.dump(frozen,out,indent=2)
+        return
     x = matrix('dev',['common-kaiju'],'species').iloc[:,0]
     assert x.index.equals(y.index) and len(x)==24000
     scores = {k:Fraction(s) for p in LOCK['choices'].values() for k,s in p['exact_means'].items()}
