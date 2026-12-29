@@ -27,7 +27,7 @@ def measure(reads, db, tmp):
                         source.readline()
                     continue
                 keys.append(k)
-                dest.write(f'@q{i}/{mate}\n')
+                dest.write(f'@q{len(keys)-1}/{mate}\n')
                 for _ in range(3):
                     dest.write(source.readline())
         if files:
@@ -48,7 +48,7 @@ def measure(reads, db, tmp):
                 folder = db/(name+'_db')
                 out = tmp/'calls'
                 if name == 'kaiju':
-                    cmd = [exe, '-x', '-z', str(threads), '-t', folder/'nodes.dmp', '-f', folder/'kaiju_db.fmi',
+                    cmd = [exe, '-z', str(threads), '-t', folder/'nodes.dmp', '-f', folder/'kaiju_db.fmi',
                            '-i', files[0], '-j', files[1], '-o', out]
                 else:
                     cmd = [exe, '--threads', str(threads), '--db', folder, '--paired', '--output', out, *files]
@@ -58,7 +58,6 @@ def measure(reads, db, tmp):
                 peak = max(peak, int(rss))
                 z = pd.read_csv(out, sep='\t', header=None, usecols=[1, 2], dtype=str)
                 z.index = z[1].str.extract('^q([0-9]+)(?:/[12])?$', expand=False).astype(int)
-                print(name,len(z),z.index.nunique(),z.index.min(),z.index.max(),z.head(2))
                 assert np.array_equal(z.sort_index().index, np.arange(len(y)))
                 calls[name] = z[2].sort_index().astype(int).to_numpy()
                 yield dict(rep=repeat, budget=budget, tool=name, threads=threads, seconds=sec,
