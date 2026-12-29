@@ -45,7 +45,7 @@ def build(root, tax, key):
     if key in ['krakenuniq','kraken2']:
         lib = d/'library'/'added'
         lib.mkdir(parents=True)
-        (lib/'community.fa').hardlink_to(fa)
+        (lib/('community.fna' if key=='kraken2' else 'community.fa')).hardlink_to(fa)
         (d/'taxonomy').mkdir()
         for name in ['nodes.dmp','names.dmp']:
             shutil.copyfile(tax/name,d/'taxonomy'/name)
