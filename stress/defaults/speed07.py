@@ -15,6 +15,7 @@ from samovar.tool_spec import scheduler_threads
 
 
 def measure(reads, db, tmp):
+    original = None
     files = []
     for mate in (1, 2):
         path = tmp/f'm{mate}.fq'

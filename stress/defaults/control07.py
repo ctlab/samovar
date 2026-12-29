@@ -15,6 +15,7 @@ from samovar.qc import trim_stage
 
 
 def records(folder):
+    ident = None
     files = sorted(folder.glob('*.fastq'))
     assert len(files) in (1,2),folder
     for m, f in enumerate(files):

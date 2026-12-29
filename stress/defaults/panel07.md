@@ -125,6 +125,22 @@ generation. Explicit input is represented by a declared 300/100k control,
 with no estimate of human effort. Select a fixed 300/10k for this transfer
 experiment and require explicit input beyond the observed domain.
 
+### Separate timing and fitting checks
+
+See saturation07.py and saturation.csv. Each family has six independent catalog
+blocks with six cells per block. At K=300 the separately timed 10k run lost
+1.049 percentage points against 100k in the first family and gained 0.248
+in the second. Three and six blocks respectively passed all mean margins.
+A single 40k draw was the cheapest tested depth satisfying all bounds in all
+12 blocks. It took 3.57 and 4.09 s in the two families. Two and four draws
+also passed but cost more. The 40k prefix of a 100k CAT passed in all 12
+blocks whereas 10k failed in three. A 2k prefix lost 4.91 and 7.84 points
+of rare-label representation at fit time even though allocation was unchanged.
+Maximum cumulative Python RSS was 532 MiB, excluding child processes. See
+Slurm accounting for the enclosing jobs. RSS within one process cannot be
+charged to individual arms. These stratified checks do not change the preset
+choice for transfer. They use 100k as reference, versus 1M for transfer.
+
 ## Reference audit
 
 The local catalog is the maximal one-species-per-row set under the
