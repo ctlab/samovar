@@ -1,0 +1,283 @@
+{
+  "candidates": [
+    "common-blastn",
+    "common-bowtie2",
+    "common-kraken2",
+    "common-krakenuniq",
+    "common-metax",
+    "native-blastn",
+    "native-kaiju",
+    "native-kraken2",
+    "native-krakenuniq",
+    "native-metax"
+  ],
+  "catalog": "e1e916af5fccf09928ff86441785f5dc8265b22e47b347f22c1f0537eca667bb",
+  "code": {
+    "audit08.py": "dc8e11323336b766647228f6dd54ca5e10ed59682d3b4bdac149e2c55b0491e6",
+    "bundle08.py": "6799a7c2b9fba07456e3a8af71136142c578e8a305c870d4802706f46c868a4c",
+    "catalog07.py": "c688cd98e1559975276cdd6470a38e3b1045b2a8341872ea73aca87a7347b7f6",
+    "decisions08.md": "80a5cb308c83589c6a6f659b99f8de1de4623b5a9ee778c6ac688185b389800f",
+    "design08.md": "b5e2c94da592862ae5b9652818f37254cec43600e3921457aced45d84d3e5560",
+    "hash08.py": "0ddfe867b1cd07d7a166c86ef24877168626b26fa42239762c49af3e0db467b4",
+    "independent_validation.md": "5d530af5d8e62ad23c8fc1f02e22718484d8405f871aa8c22b9e4d3f20483258",
+    "independent_validation_check.py": "fe05b66d425bd39652858bcfe18707afc3be0450aad47fdb629e23e2416587ea",
+    "inputs08.py": "89832b5fe8552260969926ec0dfbb2ab87d71e635f29870ff35441e70d4b5edb",
+    "kreport.py": "0a563b878e7f44b5d363aa4ad427b442b99c7dcda0b97bb39ab1cb011b0825e2",
+    "lengths08.py": "df9bbcb83c00f31270c22e9ac3794676651cdf0d2e7e52f4ebab7c75d142504c",
+    "lock08.py": "5b352ff73a9bd5fa895c2884a2bb5db671bafbc394ed1dfd8bce3a9272ad5b83",
+    "overlap08.py": "d6bff3582e3d4ced36e4b9fef71504b92299f87ccf3f14d203da79e74ad1de9c",
+    "profiles.py": "61151944733e55f80f999dde037e30531db46ab60a31abf3c609dd09b82e105c",
+    "pyproject.toml": "496658013561ca84c0022d3cf9474b4134d1c4767bc3b0107c2051743c4d331d",
+    "references08.py": "fd719f3195580670b1229d7aeb2fc69c84644d5b9bcece169b6f0969abecb56d",
+    "reprofiling.py": "4ef9bebe95318b360104442fa039b1564aaf3510ce261e74fd59bf7e286c96af",
+    "score08.py": "b62431782a39f4099fb9e324ee57a9a5187f71d5fa5765e0a52b2ffa36e3d09a",
+    "scores.py": "c1505262d9a499fb00ce67cdf8300bd6ffe56efc2cbe765865a33a9b040a4b7d",
+    "singles08.py": "c64738998c334ac58dcf0a13af80dedd747d982322dc5caf42387bbfd190df2c",
+    "stage08.py": "5ee9e8b749fdd00420ce6a31342d764ef981e82b59394c26d7752d34909f2cb0",
+    "transfer07.py": "87aebfac9c4a0888b55a50abafb9fa34e2d7cfb6926c38216ac347185568ff55"
+  },
+  "commit": "7d2582986c1b757e8ef789160ead0b4d03fbbde4",
+  "config": {
+    "common-blastn": {
+      "index": "291b56bbb9e52a05d5f535953bc29dd9edc973ecdb382ae6d967ed905a77b819",
+      "invocation": "b7578a50abfea3e91e05b84477f78385e50999dbf9d192ff985ed8d9d95979e7",
+      "program": {
+        "binary": "blastn",
+        "config": "common-blastn",
+        "cpus": "6",
+        "sha256": "6341f58f1f295688839382f3c8182deef6fef2c12551897a424235cbe24f89f3",
+        "slurm": "25272"
+      },
+      "version": [
+        "blastn: 2.16.0+"
+      ]
+    },
+    "common-bowtie2": {
+      "index": "9cd4f01b34fba9e7a77d417d6d508aacd35991556d3b037ca7a76d992bd23c97",
+      "invocation": "442711b9f57d60a046f203df692b4642fae69037d837c0c0a79626ed295f8d90",
+      "program": {
+        "binary": "bowtie2",
+        "companion": {
+          "bowtie2-align-l": "71d8f1ff9d45a1416392a0e5c19aa91aa01df2a6330cbdda3a5d5b0065cfdc51"
+        },
+        "config": "common-bowtie2",
+        "cpus": "6",
+        "sha256": "6cc7dd36fed65558ff9ade021072b16f990650900247c89f2937bfc779968440",
+        "slurm": "25273"
+      },
+      "version": [
+        "bowtie2-align-s version 2.5.2"
+      ]
+    },
+    "common-kraken2": {
+      "index": "4af3b55fa06967a422849d34d8a1bfe75cdd61bceb0d690de64dc1b4a42d6cc0",
+      "invocation": "a8d1c5640cfebc97663595049dbb47e6bfae2178b78c6f11e6ef02056b22827d",
+      "program": {
+        "binary": "kraken2",
+        "companion": {
+          "classify": "8433b1261c814263a81dfe1eba18e45fc917c83ff1197e6676c3e5a63b7d380e"
+        },
+        "config": "common-kraken2",
+        "cpus": "6",
+        "sha256": "2e5cdf8ca767af31487e0ecde40c86de9d277715a2abbe129f96676175cfc6e3",
+        "slurm": "25303"
+      },
+      "version": [
+        "Kraken version 2.0.7-beta"
+      ]
+    },
+    "common-krakenuniq": {
+      "index": "e925f4d2b886cee3e024b34a3001d37ec5be183c14fb2a4d23c2793dce96408b",
+      "invocation": "3fd65dc6cd2703532b324d28313a0cd3c639400d1cb22c393de02fdcfc7e9d3e",
+      "program": {
+        "binary": "krakenuniq",
+        "companion": {
+          "classify": "f493a8f86e29f6e338f4ba345427d573c45f04fb90faf58308bc86c57ec04393"
+        },
+        "config": "common-krakenuniq",
+        "cpus": "1",
+        "sha256": "cdee6c22ce4c95588bb468495b47b2dc855dbb1ea26a12df7f54bf6411e4a0b9",
+        "slurm": "25341"
+      },
+      "version": [
+        "KrakenUniq version 1.0.4"
+      ]
+    },
+    "common-metax": {
+      "index": "24168d05efff4b5792c58e8fcd0cfc1084ef8e8c8da3b9a0d026b90400bfb3ab",
+      "invocation": "d2f2905a69b95827ebef636540a148b3abb3c6ed59a4f4a9bb075ae7ddff5d1d",
+      "program": {
+        "binary": "metax",
+        "companion": {
+          "maCMD": "b25cc099cddb8dd0ca4ce93bf74324f15223db769e998835ad5bfe107c1b4920"
+        },
+        "config": "common-metax",
+        "cpus": "6",
+        "sha256": "c2f71b4f4e1ff2a05c3b95369ea7fc88d23e8aff1fb87ceb56cf3bcd9142e5de",
+        "slurm": "25275"
+      },
+      "version": [
+        "metax 0.9.23-beta"
+      ]
+    },
+    "native-blastn": {
+      "index": "a75df3d0809704f2028d06a927c0380c014a65a430d52178a9513b3fffe0865b",
+      "invocation": "24975f7ee443f2a74d0319346a9921c6a3080c6abc32f5464d7a4f7127e0604f",
+      "program": {
+        "binary": "blastn",
+        "config": "native-blastn",
+        "cpus": "8",
+        "sha256": "6341f58f1f295688839382f3c8182deef6fef2c12551897a424235cbe24f89f3",
+        "slurm": "25278"
+      },
+      "version": [
+        "blastn: 2.16.0+"
+      ]
+    },
+    "native-kaiju": {
+      "index": "d124d13a4acfabdde86cc48c35bb871ad127e54eb0aedd1be2aa5cb7c9427113",
+      "invocation": "aa78e6507598f1b9504bf699fb6abb8825d1fde05bd7636361b3950ae2f73bd6",
+      "program": {
+        "binary": "kaiju",
+        "config": "native-kaiju",
+        "cpus": "6",
+        "sha256": "caf02b84625173212d0cea8e3506764b560c8f503188315997001eacdc9b9c17",
+        "slurm": "25279"
+      },
+      "version": [
+        "Kaiju 1.10.1"
+      ]
+    },
+    "native-kraken2": {
+      "index": "b7dc315da8823a82731069aea4bbc3563ad84cabe755cc0049be4b67529c641a",
+      "invocation": "37e61129ff1dd31ad638e160ba9f41c49d33e1ae6cbaab15354158f917225d70",
+      "program": {
+        "binary": "kraken2",
+        "companion": {
+          "classify": "8433b1261c814263a81dfe1eba18e45fc917c83ff1197e6676c3e5a63b7d380e"
+        },
+        "config": "native-kraken2",
+        "cpus": "4",
+        "sha256": "2e5cdf8ca767af31487e0ecde40c86de9d277715a2abbe129f96676175cfc6e3",
+        "slurm": "25284"
+      },
+      "version": [
+        "Kraken version 2.0.7-beta"
+      ]
+    },
+    "native-krakenuniq": {
+      "index": "88e971143f21d7bee40b39437760a40aa862dae2141ab8a7982c76927ce35032",
+      "invocation": "9afb2394408a4b16020a45a6a31270d9a84ee7ca3257a1ce4462128cd52f529b",
+      "program": {
+        "binary": "krakenuniq",
+        "companion": {
+          "classify": "f493a8f86e29f6e338f4ba345427d573c45f04fb90faf58308bc86c57ec04393"
+        },
+        "config": "native-krakenuniq",
+        "cpus": "1",
+        "sha256": "cdee6c22ce4c95588bb468495b47b2dc855dbb1ea26a12df7f54bf6411e4a0b9",
+        "slurm": "25340"
+      },
+      "version": [
+        "KrakenUniq version 1.0.4"
+      ]
+    },
+    "native-metax": {
+      "index": "0777e41bc65ec6ae86cdf6b9443026e88db5980c5f6cc5b0bca7b0810e054005",
+      "invocation": "994948722b4d0e54ba09e300465ed29144e6c4aae310497956177811ddc79f12",
+      "program": {
+        "binary": "metax",
+        "companion": {
+          "maCMD": "b25cc099cddb8dd0ca4ce93bf74324f15223db769e998835ad5bfe107c1b4920"
+        },
+        "config": "native-metax",
+        "cpus": "8",
+        "sha256": "c2f71b4f4e1ff2a05c3b95369ea7fc88d23e8aff1fb87ceb56cf3bcd9142e5de",
+        "slurm": "25276"
+      },
+      "version": [
+        "metax 0.9.23-beta"
+      ]
+    }
+  },
+  "created_utc": "2026-12-29T13:55:56.471550+00:00",
+  "decision": "descriptive only",
+  "development": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "future": [
+    6,
+    7,
+    8,
+    9
+  ],
+  "future_keys": [
+    {
+      "block": 6,
+      "repeat": 1,
+      "shape": 0
+    },
+    {
+      "block": 6,
+      "repeat": 1,
+      "shape": 1
+    },
+    {
+      "block": 7,
+      "repeat": 1,
+      "shape": 0
+    },
+    {
+      "block": 7,
+      "repeat": 1,
+      "shape": 1
+    },
+    {
+      "block": 8,
+      "repeat": 1,
+      "shape": 0
+    },
+    {
+      "block": 8,
+      "repeat": 1,
+      "shape": 1
+    },
+    {
+      "block": 9,
+      "repeat": 1,
+      "shape": 0
+    },
+    {
+      "block": 9,
+      "repeat": 1,
+      "shape": 1
+    }
+  ],
+  "inputs": {
+    "coverage.csv": "5b7997b0675738cd31a61ee3bab60f7ea404019866f5f7731193ea42246713de",
+    "design.csv": "a52accc583b37f979428739a56bb7d1b5dab20dc6428c4d185c9e37c74bcbbab",
+    "dev-truth.csv": "38d01b5a4cfbf2a649c3d0f99753394d5f5358e12ab2305859a449696da1fa97",
+    "inputs.csv": "a086fcb427dce3c2714291319fdaca61602b4eb3aadbfedc5e023f2669228c04",
+    "manifest.csv": "d982edeb742d008737b81b72661d030f4cce496081e949d1b4c7a0997cb84698",
+    "membership.tsv": "8f5ee65ece987a68b3d9794acce49bdc3341787ff474f3a63cd2aab8db41f59d",
+    "reference-audit.csv": "4ec437d852836d3cc6457c2da5b8079fea7f645b888c75ae6b4731f9fdf96824",
+    "taxonomy.sha256": "beb5d4fa14f59f2862e2ea2c6799018a1135bbef806b69678c7682f63ab4b321"
+  },
+  "numpy": "2.3.5",
+  "pandas": "2.3.3",
+  "partition": "567e3722f3b62cf48b6b641beb50e300bfdd7765bef5611ce9521cb21a18cf48",
+  "per_profile": 2000,
+  "protocol": "v2",
+  "python": "3.13.2 | packaged by conda-forge | (main, Feb 17 2025, 14:10:22) [GCC 13.3.0]",
+  "seed": 82901,
+  "unavailable": {
+    "common-kaiju": "No assembly-linked protein release",
+    "native-bowtie2": "Host-only index"
+  },
+  "version": "08"
+}
