@@ -15,8 +15,8 @@ def tool(key):
     return str(resolve_executable(key,tool_key=key))
 
 
-def write(root, catalog, tax):
-    assert catalog.species.is_unique and catalog.sha256.is_unique and len(catalog)==1037
+def write(root, catalog, tax, expected=1037):
+    assert catalog.species.is_unique and catalog.sha256.is_unique and len(catalog)==expected
     have = set(catalog.species)
     with (tax/'nodes.dmp').open() as f:
         for line in f:

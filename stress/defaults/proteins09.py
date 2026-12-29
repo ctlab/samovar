@@ -17,7 +17,7 @@ from references08 import tool
 
 def prepare(root, target, scratch, threads):
     cat = pd.read_csv(root/'catalog.csv').set_index('species')
-    assert len(cat)==cat.index.nunique()==1037
+    assert len(cat)==cat.index.nunique() and len(cat) in (1037,1997)
     expected = list(csv.reader((root/'membership.tsv').open(),delimiter='\t'))
     fasta = scratch/'source'
     fasta.mkdir()
