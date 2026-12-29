@@ -730,6 +730,7 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
                          'lineage': lineage, 'requested_fragments': depth, 'libraries': [],
                          'requested_abundance': {str(taxid): float(value) for taxid, value in zip(table.taxid, table[column]) if value > 0}}
                 for lib in libraries:
+                    requested_length = lib.get('read_length') or read_length
                     pool = (_library_scope(lib['pool'], source) if lineage['kind'] == 'direct' and lib['pool']
                             else 'synthetic_' + community if lineage['kind'] != 'direct' else '')
                     count = int(allocations[lib['library_id']])
@@ -752,7 +753,7 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
                     observed['N_simulation'] = _scale_amounts(observed['N_simulation'].tolist(), count)
                     simulate_from_sample_tables({community: observed}, available_genomes, str(backend),
                                                 annotator_cols={'simulation': 'N_simulation'}, total_amount=count,
-                                                model=lib.get('model') or model, read_length=lib.get('read_length') or read_length,
+                                                model=lib.get('model') or model, read_length=requested_length,
                                                 cpus=cpus, seed=effective_seed, gzip_reads=gzip_reads,
                                                 reads_generator=lib['reads_generator'], extra_ids=[],
                                                 metadata=metadata, config=local, genome_dir=genome_dir)
@@ -770,11 +771,14 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
                     suffix = '.fastq.gz' if gzip_reads else '.fastq'
                     stem = _library_scope(community, lib['library_id'])
                     paths = [(one, 'R1'), (two, 'R2')] if lib['layout'] == 'pe' else [(one, '')]
+                    lengths = {}
                     for path, mate in paths:
+                        histogram = Counter()
                         dest = output / (stem + ('_' + mate if mate else '') + suffix)
                         pending = dest.with_name('.pending.' + dest.name)
                         with open_text(pending, 'wt') as handle:
                             for header, sequence, plus, quality in iter_fastq_records(path):
+                                histogram[len(sequence.rstrip('\r\n'))] += 1
                                 requested = extract_true_taxid(header)
                                 if requested not in references:
                                     raise ValueError(f'Regenerated read has missing reference/truth: {header.strip()}')
@@ -783,6 +787,7 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
                                 handle.write(header + '\n' + sequence + plus + quality)
                                 if mate != 'R2':
                                     truth[actual] += 1
+                        lengths[mate or 'SE'] = dict(histogram)
                         pending.replace(dest)
                         manifest.append({'sample_id': community, 'library_id': lib['library_id'],
                                          'path': str(dest.resolve()), 'technology': lib['technology'],
@@ -792,7 +797,17 @@ def _simulate_library_templates(sample_tables, available_genomes, output_dir, *,
                     realized = sum(truth.values())
                     if count > 0 and not realized:
                         raise RuntimeError(f"Generator produced an empty positive-depth library {community}/{lib['library_id']}")
+                    _, generator = resolve_reads_generator(lib['reads_generator'])
+                    if generator in {'iss', 'art'} and any(
+                            size != requested_length for counts in lengths.values() for size in counts):
+                        logger.warning(
+                            '%s/%s: %s simulator profile takes precedence over requested read_length=%s. '
+                            'Observed lengths before QC (bp: reads) %s. Reads were not trimmed.',
+                            community, lib['library_id'], generator, requested_length, lengths,
+                        )
                     entry['libraries'].append({**lib, 'pool': pool, 'requested_fragments': count,
+                                               'requested_read_length': requested_length,
+                                               'read_length_counts': lengths,
                                                'realized_fragments': realized, 'seed': effective_seed,
                                                'actual_truth': dict(truth)})
                 plan['communities'].append(entry)

@@ -1133,7 +1133,9 @@ def library_templates(config):
                 'layout': 'pe' if row['layout'] == 'interleaved' else row['layout'],
                 'hybrid': row.get('hybrid', ''), 'reads_generator': generator,
                 'model': params.get('model') or identity.get('model') or config.get('model') or 'hiseq',
-                'read_length': int(params.get('read_length') or identity.get('read_length') or config.get('read_length') or 150),
+                'read_length': (params.get('read_length', identity.get('read_length', config.get('read_length', 150)))
+                                if row['technology'] == 'illumina' else
+                                int(params.get('read_length') or identity.get('read_length') or config.get('read_length') or 150)),
                 'extra_flags': params.get('extra_flags', identity.get('extra_flags', '')),
                 'weight': weight, 'pool': row.get('pool', ''),
             })
@@ -1174,6 +1176,11 @@ def library_templates(config):
             for item in libraries:
                 item['weight'] = float(weights[item['library_id']])
         for item in libraries:
+            if item['technology'] == 'illumina' and ('read_length' in item or 'read_length' in config):
+                length = str(item.get('read_length', config.get('read_length')))
+                if not length.isdecimal() or int(length) < 1:
+                    raise ValueError(f"Library {item['library_id']} read_length must be a positive integer")
+                item['read_length'] = int(length)
             item['weight'] = float(item['weight'])
         if any(not np.isfinite(item['weight']) or item['weight'] < 0 for item in libraries):
             raise ValueError('Regeneration library weights must be finite and nonnegative')

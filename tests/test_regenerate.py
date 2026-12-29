@@ -1197,6 +1197,15 @@ def test_failed_generator_is_recorded_in_table_selection(toy_annotation_dir, tmp
 
 
 
+@pytest.mark.parametrize('length', [0, -1, 150.5, True, '100bp', None])
+def test_invalid_library_read_length(length):
+    from samovar.regenerate import library_templates
+    lib = {'library_id': 'short', 'technology': 'illumina', 'layout': 'pe',
+           'reads_generator': 'iss', 'read_length': length}
+    with pytest.raises(ValueError, match='read_length'):
+        library_templates({'regeneration': {'template': {'libraries': [lib]}}})
+
+
 def _template_manifest(tmp_path, *, conflict=False):
     from samovar.config import write_reads_manifest
     rows = []

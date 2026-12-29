@@ -395,6 +395,10 @@ def test_regeneration_templates_preserve_libraries_and_actual_truth(tmp_path, mo
     assert plan['communities'][0]['requested_abundance'] == ({'999':100} if mass else {})
     assert sum(lib['realized_fragments'] for lib in plan['communities'][0]['libraries']) == (8 if mass else 0)
     assert plan['communities'][0]['lineage']['kind'] == 'global'
+    libs = {lib['library_id']: lib for lib in plan['communities'][0]['libraries']}
+    assert libs['short']['requested_read_length'] == 150
+    assert libs['short']['read_length_counts'] == {mate: {'4': 6} if mass else {} for mate in ('R1', 'R2')}
+    assert libs['long']['read_length_counts'] == {'SE': {'4': 2} if mass else {}}
     before = {row['path']:Path(row['path']).read_bytes() for row in rows}
     run()
     assert plan == json.loads((output/'.regeneration.json').read_text())
