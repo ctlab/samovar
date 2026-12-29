@@ -50,3 +50,35 @@ Retain timing, software versions, denominators, seeds, peak RSS and failures.
   no superiority testing. Report subgroup reversals, unresolved contexts,
   and conditional fit vs total costs separately. Holdout results cannot
   change policy. Native competition remains under the separate #1318 protocol.
+
+## Freeze after development, before accession-based scoring
+
+Do not deploy the contextual model. On the second synthetic family it
+missed 30 of 41 acceptable efficient reductions. The full-coverage cap
+of 300 with 10,000 pairs passed mean limits on this family. Series 06
+had a marginal failure at 10,000. Treat transport as a question, not
+a recommendation. Compare the candidate to K300/D1M as the primary
+reference, K100/D1M as the software control and K200/D100k as the
+previous candidate. Report all four arms even when ranking reverses.
+Use the same model settings in each. Block-level intervals are descriptive.
+Check K300/D10k by YAML and CLI, and confirm stage values against Hydra.
+
+Inspect the sequence sample before scoring. The six default blocks and four
+future blocks use one shared background catalog. Remove both sources in a
+cross-block pair above 0.25 Jaccard for oriented 25-mers beginning AGTCTA,
+including matches to background. Reassign ten source roles to previously
+unused bacterial references before scoring. Preserve ranks, identity,
+richness and union coverage. Do not mask a second time. The 1,037-entry
+catalog retains the two nearly identical background labels. Their presence
+does not count as two independent validation observations. Keep both
+within-block hits. Distance calculations are against parental sequence,
+with a separate nearest-sketch audit. Each default block has 20,000 pairs
+per shape, 126 bases per mate on 320-base callable windows with a 0.5%
+substitution error. Use distinct deterministic streams for input and
+regeneration, with exact parental references in regeneration. Classify
+both arms on the same pair of masked Kraken indexes. Regenerate each arm
+from scratch to measure marginal costs, exclude index staging, initial calls
+and allocation setup from the reported regeneration-to-prediction sum.
+This is a stage benchmark on processed reference sequences. The public CLI
+controls check settings and initial annotation separately. There is no
+claim of end-to-end equivalence to a native ISS simulation.

@@ -1,0 +1,17 @@
+{
+  "version": "07",
+  "k": 300,
+  "d": 10000,
+  "limits": [
+    0.01,
+    0.02,
+    0.05
+  ],
+  "seed": 42,
+  "trees": 80,
+  "threshold": 0.6666666666666666,
+  "mode": "concat_weighted",
+  "qc": "",
+  "rescale": false,
+  "fallback": "explicit input for missing evidence, unknown indexes or more than 300 calls"
+}

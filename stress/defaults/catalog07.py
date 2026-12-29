@@ -78,7 +78,7 @@ def select(root):
 
 def build(root, j):
     df = pd.read_csv(root/'catalog.csv')
-    out = root/'matched'/str(j)
+    out = root/'indexes'/str(j)
     out.mkdir(parents=True, exist_ok=False)
     if j<2:
         df = df[df[f'index{j}']]

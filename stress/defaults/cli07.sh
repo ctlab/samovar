@@ -25,7 +25,14 @@ else
   mkdir "$d/input"
   for m in 1 2; do head -n 40000 "$3"/*_R$m.fastq > "$d/input/A_full_R$m.fastq"; done
   args=(-i "$d/input")
-  if ((i==7)); then
+  if ((i==9)); then
+    printf 'input_dir: %s\nmax_genomes: 300\nN_reads: 10000\n' "$d/input" > "$d/arm.yaml"
+    args=(--input_config "$d/arm.yaml")
+  elif ((i==10)); then
+    args+=(--max-genomes 300 --N_reads 10000)
+  elif ((i==11)); then
+    args+=(--max-genomes 300 --N_reads 1000000)
+  elif ((i==7)); then
     printf 'input_dir: %s\nmax_genomes: 200\nN_reads: 100000\n' "$d/input" > "$d/arm.yaml"
     args=(--input_config "$d/arm.yaml")
   elif ((i==8)); then
