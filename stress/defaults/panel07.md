@@ -189,3 +189,79 @@ free and the shared volume about 11 TB at inspection. Recheck each node.
 Place additional builds in the experiment output tree, separate from the
 shared library. Provision new assembly-matched proteins separately before
 considering a Kaiju arm in the common comparison.
+
+
+## Transfer and disposition
+
+See [replay instructions](replay07.md). Freeze 5f9cbd7 preceded transfer.
+The first attempt at replay stopped before scoring because the species
+column was consumed as an index. bd8a5ec preserved that column. No threshold
+or source changed. CLI, YAML, stage snapshots and Hydra gave identical
+candidate settings. The CLI controls ended at initial combination. The
+budget comparison ran the allocation and RFC2 stages with a dedicated
+simulator. Read lengths were 126 bases per mate on 320-base windows.
+Identity here means unchanged callable sites after substitutions.
+
+All 840 templates had unique parental best hits by sketch in the full
+catalog. No template equaled its own parent. Only 600 species in six
+disjoint blocks entered scoring. Two profiles per block gave 240,000 PE
+observations. The two flat Kraken indexes were fixed. Mixed blocks contained
+10% archaeal species and used 94% identity. Bacterial blocks used 99%.
+Only 100-species blocks had partial union coverage (65%). Masking depends
+on rank, which also determines abundance in inverse-rank profiles. These
+are joint scenarios. None identifies the independent effects of domain,
+identity, masking or richness.
+
+Slurm 24816, 48 fits, 25.32 million regenerated pairs. All 12 profiles
+exceeded the guard of 300 distinct nonzero labels (range 330–632). No
+automatic recommendation was made. The following are forced inputs.
+Seconds are mean simulation, reannotation and model fit through prediction,
+excluding staging, original calls, allocation and feature reporting. Peak
+Slurm batch RSS was 7.88 GiB. Rare support is the proportion of source
+labels in the lowest rank fifth with positive regenerated counts.
+
+| Cap | Pairs | Exact % | L1 | Rare % | Seconds | Profiles within margins |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 1M | 83.95 | 0.31611 | 72.26 | 115.54 | 8/12 |
+| 200 | 100k | 88.94 | 0.21782 | 88.33 | 29.54 | 11/12 |
+| 300 | 10k | 87.89 | 0.23712 | 88.33 | 26.25 | 5/12 |
+| 300 | 1M | 89.33 | 0.21120 | 88.33 | 151.98 | Reference |
+
+Against 300/1M, 300/10k lost 1.440 points and added 0.02592 to L1.
+Reject this reduction for general use. The earlier 200/100k comparator
+lost 0.390 points (paired 95% block interval 0.255 to 0.5775), with L1
+up 0.006625 (0.00374 to 0.01068) and rare allocation unchanged. It passed
+the mean limits. The uniform 140-species bacterial profile lost 1.055
+points and added 0.0209 to L1. Relative to the software control 100/1M,
+200/100k gained 4.99 points on average. Its advantage depends on the
+community. Preserve this comparator for further testing, with explicit
+input outside the modeled range. No automatic choice is validated here.
+
+Post hoc, compare both fixed priority orders on identical evaluation
+fragments (baselines07.py, Slurm 25017). The two indexes scored 65.62%
+and 70.14%. The first nonzero label scored 86.00% in either order to
+two decimal places. At 300/1M, RFC2 exceeded both orders in all profiles,
+by a mean 3.33 points against A first. This finding applies to these
+two index masks. It does not measure a gain over Metax.
+
+Slurm 24860 ran another 60 fits at 40k, sharing a pool across caps within
+profile. In 100-species blocks all 65 available parents were retained
+at cap 100. Increasing it to 300 admitted 200 more non-source labels
+and no more parents. In 140-species blocks, mean retained parents grew
+from 99.75 at 100 to 139.50 at 200. No universal cap-to-richness ratio
+emerged. Check labels07.py for the paired status of each label. A label
+without positive allocation at any larger tested cap is recorded separately
+from a missing parent and a present but uncalled parent. In development
+at 100 sources and cap 100, 17.50 were absent, 0.04 uncalled and 24.88
+restored by a larger cap. Slurm 24933 checked CAT occupancy conditional
+on allocation. The hypergeometric probability of at least one row in
+a shuffled 2k prefix predicted 79.67% rare representation vs 79.14%
+observed. The subsequent training split retained 77.07%.
+
+Slurm 24927 and 24944 checked pairing, margins, allocations, fragment
+totals and source status. The manuscript bundle contains development.zip,
+evidence.zip, both label tables, representation.csv, baselines.csv and
+paired.csv with 10,000 paired block resamples. Treat the six blocks as
+descriptive evidence under a shared catalog. A new deployment or external
+comparison needs a fresh test. The 240 future source roles remain unused
+as evaluation communities.
