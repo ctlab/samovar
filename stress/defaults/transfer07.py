@@ -90,7 +90,7 @@ def go(w,b,tmp,cases):
     assert arms[2]==(lock['k'],lock['d'])
     arms = [arms[0],arms[1],arms[2],arms[4]]
     root = w/'reserved'
-    catalog = pd.read_csv(root/'catalog.csv').set_index('species')
+    catalog = pd.read_csv(root/'catalog.csv').set_index('species',drop=False)
     audit = pd.read_csv(root/'distance.csv').set_index('species')
     catalog['input_hash'] = audit.input_hash
     part = catalog[catalog.block.eq(b)]
@@ -101,7 +101,7 @@ def go(w,b,tmp,cases):
         inside = set(pd.read_table(db/str(k)/'seqid2taxid.map',header=None)[1])
         assert inside==set(catalog.index[catalog[f'index{k}']])
     for shape in (0,1):
-        dest = w/f'hold-{b}-{shape}'
+        dest = w/f'transfer-{b}-{shape}'
         dest.mkdir()
         cfg.to_csv(dest/'settings.csv',index=False)
         weight = (1.+part['rank'])**(-shape)
