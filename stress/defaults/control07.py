@@ -5,6 +5,7 @@ import time
 import sys
 import re
 import json
+import os
 
 import yaml
 import pandas as pd
@@ -12,6 +13,8 @@ import numpy as np
 
 from samovar.seqio import iter_fastq_records, fastq_record_id
 from samovar.qc import trim_stage
+
+CLI_ARRAY = int(os.environ.get("SAMOVAR_CLI_ARRAY", "24569"))
 
 
 def records(folder):
@@ -31,7 +34,7 @@ def records(folder):
 
 def run(w, cases):
     for i in cases:
-        base = w/f'cli-24569-{i}'/'run'
+        base = w/f'cli-{CLI_ARRAY}-{i}'/'run'
         folder = base/'regenerated'
         if not (folder/'reads_manifest.tsv').is_file():
             raise ValueError(f'No library {i}')
@@ -81,7 +84,7 @@ def run(w, cases):
 def config(w):
     rows = []
     for i in (6,7,8):
-        d = w/f'cli-24569-{i}'/'run'
+        d = w/f'cli-{CLI_ARRAY}-{i}'/'run'
         hydra = yaml.safe_load((d/'.hydra/config.yaml').read_text())['stage_configs']
         z = {}
         for stage,keys in [('annotation2iss','N_reads max_genomes read_length seed rescale_abundance table_reads_generator'),
