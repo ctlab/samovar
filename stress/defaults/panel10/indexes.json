@@ -1,0 +1,135 @@
+{
+  "blastn": {
+    "ref.ndb": {
+      "bytes": 20480,
+      "sha256": "f055afb92e619bfee66e99f6993cb4c3e03450fe2f1b63cdd186f12cd6c533bd"
+    },
+    "ref.nhr": {
+      "bytes": 392450,
+      "sha256": "3ce836368b611e436a61af2188259477d4e63ef1a293b3a162cbcc6f21f29f2f"
+    },
+    "ref.nin": {
+      "bytes": 42408,
+      "sha256": "bbd0e7e1b1e96b2cad4e8e210327fb268ed35adf1acfd95933e9374981e5f0ad"
+    },
+    "ref.njs": {
+      "bytes": 518,
+      "sha256": "ac4e414935f36b57dbffd448a3cb00168b1dc894d2ee332cc3eb1a77f292e8c3"
+    },
+    "ref.not": {
+      "bytes": 42236,
+      "sha256": "373778e8bdc16d0d96c2a0711d614dd263487c1f987f1c0f853271df47e26e84"
+    },
+    "ref.nsq": {
+      "bytes": 2132754392,
+      "sha256": "54f03c6ffc90d7aa9191f8c4428c7ff9ca610af928efc03cd5dba5a91795d8a4"
+    },
+    "ref.ntf": {
+      "bytes": 16384,
+      "sha256": "67982e4d7b1490b09cce06e7c29175c6bd011cd542cfacb1a1c310084a50821a"
+    },
+    "ref.nto": {
+      "bytes": 14080,
+      "sha256": "81f047672ea215baed6ac7f1cb8285369914fa1ad110e8f54a1a8120bcde4c92"
+    }
+  },
+  "bowtie2": {
+    "ref.1.bt2l": {
+      "bytes": 2852045418,
+      "sha256": "32abef03e9909054ca3d9839d27d43b609584c2612f81514f16029ada7682bc6"
+    },
+    "ref.2.bt2l": {
+      "bytes": 4264709380,
+      "sha256": "d191ecf54bc0c2660bdf0f6f290590949ba7c89839f786dc83a01463393ec204"
+    },
+    "ref.3.bt2l": {
+      "bytes": 225619,
+      "sha256": "30fdd9a88cd3630fe514ccca3251be9ee663e1a4f02df945f73556f7a1641dc6"
+    },
+    "ref.4.bt2l": {
+      "bytes": 2132354686,
+      "sha256": "d9f6cb7add2e5ad448622ee0fb181a52b683ddc94ec5cb72f5e3696ed679d270"
+    },
+    "ref.rev.1.bt2l": {
+      "bytes": 2852045418,
+      "sha256": "44b0881ecd3d9e0f1a35f8e1e3dcd04f52e4e4d358be745a4516898925d582ac"
+    },
+    "ref.rev.2.bt2l": {
+      "bytes": 4264709380,
+      "sha256": "cbc3a3923f34ceb539c4b9649cbe8f3dd24644f3f3c0c6c678765e79ad356c2a"
+    }
+  },
+  "catalog": "54656761c1cab8a5f4671a57e06cd4d03d9580633f22cf725f4617a0e5884f9d",
+  "kaiju": {
+    "kaiju": "caf02b84625173212d0cea8e3506764b560c8f503188315997001eacdc9b9c17",
+    "kaiju-mkbwt": "a600a3981290346e6f76a145f9c62485e26b22b44c8021516b50e5cb74acaa76",
+    "kaiju-mkfmi": "11b51ab8a8d5ea3101a1d90c1ce170006cb68e67806bd122cfe3c9e2b35b5cea",
+    "kaiju_db.fmi": "cc34b91e8c56e94cfafc6c31e0289c138a1f0c0ee60ac51bd6dbbf15340c8a77",
+    "nodes.dmp": "c8acb14845b612fe102c223fd7904fd213c6aa3345dee3bccdfd0ca9d19737f9",
+    "prodigal": "b595f2855e7407dc4a2e3b6aa60704ab6478170630327d41802f9a64491a9e16",
+    "proteins.csv": "e12978c54c88011f5e1f95db5ed2453c4cedef4102fda951b9bbb4e4a425d8ec"
+  },
+  "kraken2": {
+    "hash.k2d": {
+      "bytes": 14760603092,
+      "sha256": "a738aef0139c1dc509dc20a98e56501eda89567ce6ac3249fe7218af44ee297d"
+    },
+    "opts.k2d": {
+      "bytes": 48,
+      "sha256": "9de9950e4c3ba59e008705f45d5b7ac735109f6615c1b41c0fb6764e52d752c6"
+    },
+    "seqid2taxid.map": {
+      "bytes": 196126,
+      "sha256": "06db347f437b6f50010a27bf3622e15a7ac8880bf480cdd8c9f9e312c266b4e0"
+    },
+    "taxo.k2d": {
+      "bytes": 297980,
+      "sha256": "0345be6eb20c33527986a2a8e35febb8d7bb79124b0f5232b310e9e71b82bc82"
+    }
+  },
+  "krakenuniq": {
+    "database.idx": {
+      "bytes": 2147483664,
+      "sha256": "b3c91022668dc76a28fd59435259c3d6e223a74610f0a66911e894ec29d874a4"
+    },
+    "database.kdb": {
+      "bytes": 96122361940,
+      "sha256": "c1f9248b0f4076c107bd0084f7f9af40f4932c1ea75e99aa9216b103b09728a6"
+    },
+    "seqid2taxid.map": {
+      "bytes": 252430,
+      "sha256": "b82d41c4c033cf9324007e6e363f374baf01f0180118657075ac5695d54ce684"
+    },
+    "taxDB": {
+      "bytes": 149347553,
+      "sha256": "152c1617448d56a3ec659cdb91750c3648535582b9eb782d18f4c6406acf9e4d"
+    }
+  },
+  "membership": "5fbca2ac2d2e65af17df51ef997e511770faf3e2a68b9351141589e9be2a75b8",
+  "metax": {
+    "community.amb": {
+      "bytes": 148141,
+      "sha256": "8ccb536496ee244fbc0ba92f4d30fc96eea86b8f3c2e0adb7d8a7898ae4ca7f3"
+    },
+    "community.ann": {
+      "bytes": 266458,
+      "sha256": "edaaa24054572f62b8676420e5e33b96d2658110086a979c4ee27636ddda2b28"
+    },
+    "community.bwt": {
+      "bytes": 8530544428,
+      "sha256": "0fb7772b0b8d7380a3ae87ed7fe4a10cf666cc72c429bcce7a2ec84607a97b8f"
+    },
+    "community.pac": {
+      "bytes": 2132636082,
+      "sha256": "aeeedad38f03b3e90f68190d04e0cda34640bd5c6f4983d29b39799d512646ff"
+    },
+    "community.sa": {
+      "bytes": 4265272212,
+      "sha256": "12d6e0e8e0aae1e0f83867c16a15530253cb407c052fb7159562b6216be14591"
+    },
+    "metax_db.json": {
+      "bytes": 142,
+      "sha256": "d145d0806b825dab720e19d3281c17a4d5e31f19bc644a36c622a6376ecd1071"
+    }
+  }
+}

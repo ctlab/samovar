@@ -1,0 +1,43 @@
+{
+  "common": [
+    "common-kraken2",
+    "common-blastn",
+    "common-krakenuniq",
+    "common-bowtie2",
+    "common-metax"
+  ],
+  "native": [
+    "native-blastn",
+    "native-kaiju",
+    "native-kraken2",
+    "native-metax",
+    "native-krakenuniq"
+  ],
+  "six": [
+    "common-kraken2",
+    "common-blastn",
+    "common-krakenuniq",
+    "common-bowtie2",
+    "common-kaiju",
+    "common-metax"
+  ],
+  "database": [
+    "common-kraken2",
+    "native-kraken2"
+  ],
+  "scores": {
+    "common-blastn": "1163/1200",
+    "common-bowtie2": "20563/24000",
+    "common-kraken2": "11699/12000",
+    "common-krakenuniq": "22573/24000",
+    "common-metax": "11311/24000",
+    "native-blastn": "3373/4800",
+    "native-kaiju": "16283/24000",
+    "native-kraken2": "15149/24000",
+    "native-krakenuniq": "0",
+    "native-metax": "89/200",
+    "common-kaiju": "19369/24000"
+  },
+  "kaiju": "e6477c44c6315ed75939ac9a1b96614972d303919e1f98d5bbc668d748711093",
+  "rules": "b56a57f6364761a04350f3a7cccbc7d285468e6ebde1c9b58ac418510fc66095"
+}
