@@ -13,7 +13,7 @@ z = Path(os.environ['z'])
 cat = pd.read_csv(z/'catalog.csv').set_index('species')
 lengths = cat.bases.to_dict()
 md = metadata(dict(basis='organisms',unit='fraction',normalization='classified'))
-truth = pd.read_csv(z/'sealed/truth.csv',index_col='seq')
+
 
 
 def genome(values, sample, native=False):
@@ -33,13 +33,18 @@ def genome(values, sample, native=False):
 
 
 def evaluate(arm):
+    fresh = arm=='fresh'
+    truth = pd.read_csv((h/'fresh' if fresh else z)/'sealed/truth.csv',index_col='seq')
+    design = pd.read_csv(h/'fresh/sealed/catalog.csv').set_index('species') if fresh else cat
     _,_,species = species_map()
     if arm in ('base','drop'):
         source = z if arm=='base' else h/'drop'
         pred = pd.read_csv(source/'full/predictions.csv.gz',index_col='seq')
         pred = pred.join(pd.read_csv(h/f'{arm}-switch.csv.gz',index_col='seq'),validate='1:1')
-    elif arm=='cal':
-        pred = pd.read_csv(h/'cal-calls.csv.gz',index_col='seq')
+    elif arm in ('cal','fresh'):
+        pred = pd.read_csv(h/f'{arm}-calls.csv.gz',index_col='seq')
+        if fresh:
+            profiles = pd.read_csv(h/'fresh-native.csv')
     else:
         raise ValueError(arm)
     if arm=='base':
@@ -52,9 +57,9 @@ def evaluate(arm):
     pred = pred.apply(lambda c:c.map(species))
     rows, vectors, fragments = [], [], []
     for sample,y in truth.groupby('sample'):
-        block = (ord(sample[1])-65)*8+int(sample[2])
-        community = cat[cat.block==block]
-        assert len(community)==30 and set(y.true)==set(community.index)
+        block = (ord(sample[1])-(69 if fresh else 65))*8+int(sample[2])
+        community = design[design.block==block]
+        assert len(community)==(15 if fresh else 30) and set(y.true)==set(community.index)
         target = (1.+community['rank'])**(-int(community['shape'].iloc[0]))
         realized = y.true.value_counts()
         reference = {key:genome(q,sample) for key,q in [('realized',realized),('target',target)]}
@@ -70,8 +75,9 @@ def evaluate(arm):
             if tag in ('vote','rfc2','switch','rank_switch','calibrated','mixture','matched','common-kraken2'):
                 retained = counts[counts>=2]
                 choices[tag+'_min2'] = (retained,False,1-retained.sum()/len(y))
-        if arm=='base':
-            for key,caller in [('default','common-metax'),('0.95','mx95'),('0.90','mx90')]:
+        if arm=='base' or fresh:
+            modes = [('default','common-metax')] if fresh else [('default','common-metax'),('0.95','mx95'),('0.90','mx90')]
+            for key,caller in modes:
                 data = profiles[(profiles['sample']==sample)&(profiles['mode']==key)]
                 assert data.taxid.is_unique
                 choices['profile_'+key] = (data.set_index('taxid').abundance,True,calls[caller].eq(0).mean())
