@@ -1,0 +1,177 @@
+rank,schema,taxonomy,taxonomy_version,sample,tool,unit,truth_source,tp,vp,fn,fp,unscorable,total,ppv,sensitivity,f1,coverage,classified_at_rank,reason,scope
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,native-blastn,fragment,simulation,1370,0,271,359,0,2000,0.7923655292076345,0.685,0.7347814427460445,0.8645,0.8645,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,native-blastn,fragment,simulation,1390,0,258,352,0,2000,0.7979334098737084,0.695,0.7429182255478354,0.871,0.871,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,native-blastn,fragment,simulation,1346,0,356,298,0,2000,0.818734793187348,0.673,0.7387486278814491,0.822,0.822,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,native-blastn,fragment,simulation,1319,0,357,324,0,2000,0.8027997565429094,0.6595,0.7241284655503705,0.8215,0.8215,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,native-blastn,fragment,simulation,1463,0,272,265,0,2000,0.8466435185185185,0.7315,0.7848712446351931,0.864,0.864,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,native-blastn,fragment,simulation,1437,0,246,317,0,2000,0.8192702394526796,0.7185,0.7655833777304211,0.877,0.877,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,native-blastn,fragment,simulation,1302,0,431,267,0,2000,0.8298279158699808,0.651,0.7296161389745027,0.7845,0.7845,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,native-blastn,fragment,simulation,923,0,700,377,0,2000,0.71,0.4615,0.5593939393939393,0.65,0.65,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,native-kaiju,fragment,simulation,1568,260,129,43,0,2000,0.973308504034761,0.784,0.868457490999723,0.9355,0.8055,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,native-kaiju,fragment,simulation,1623,227,121,29,0,2000,0.9824455205811138,0.8115,0.8888280394304491,0.9395,0.826,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,native-kaiju,fragment,simulation,1161,237,517,85,0,2000,0.9317817014446228,0.5805,0.7153419593345657,0.7415,0.623,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,native-kaiju,fragment,simulation,1161,234,537,68,0,2000,0.9446704637917006,0.5805,0.719108082997832,0.7315,0.6145,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,native-kaiju,fragment,simulation,1617,189,149,45,0,2000,0.9729241877256317,0.8085,0.8831239759694155,0.9255,0.831,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,native-kaiju,fragment,simulation,1628,177,147,48,0,2000,0.9713603818615751,0.814,0.8857453754080522,0.9265,0.838,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,native-kaiju,fragment,simulation,1073,232,608,87,0,2000,0.925,0.5365,0.6791139240506329,0.696,0.58,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,native-kaiju,fragment,simulation,966,212,633,189,0,2000,0.8363636363636363,0.483,0.6123613312202852,0.6835,0.5775,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,native-kraken2,fragment,simulation,1364,102,197,337,0,2000,0.8018812463256908,0.682,0.7370980815995678,0.9015,0.8505,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,native-kraken2,fragment,simulation,1393,67,205,335,0,2000,0.8061342592592593,0.6965,0.7473175965665235,0.8975,0.864,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,native-kraken2,fragment,simulation,1080,193,439,288,0,2000,0.7894736842105263,0.54,0.6413301662707839,0.7805,0.684,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,native-kraken2,fragment,simulation,1053,188,438,321,0,2000,0.7663755458515283,0.5265,0.6241849436870183,0.781,0.687,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,native-kraken2,fragment,simulation,1361,106,280,253,0,2000,0.8432465923172243,0.6805,0.7531820697288323,0.86,0.807,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,native-kraken2,fragment,simulation,1224,147,254,375,0,2000,0.7654784240150094,0.612,0.6801889413726036,0.873,0.7995,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,native-kraken2,fragment,simulation,983,200,502,315,0,2000,0.7573189522342064,0.4915,0.5961188599151,0.749,0.649,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,native-kraken2,fragment,simulation,732,173,746,349,0,2000,0.6771507863089732,0.366,0.47517039922103205,0.627,0.5405,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,native-metax,fragment,simulation,1625,0,350,25,0,2000,0.9848484848484849,0.8125,0.8904109589041096,0.825,0.825,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,native-metax,fragment,simulation,1729,0,256,15,0,2000,0.9913990825688074,0.8645,0.9236111111111112,0.872,0.872,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,native-metax,fragment,simulation,94,0,1906,0,0,2000,1.0,0.047,0.0897803247373448,0.047,0.047,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,native-metax,fragment,simulation,81,0,1918,1,0,2000,0.9878048780487805,0.0405,0.07780979827089338,0.041,0.041,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,native-metax,fragment,simulation,1715,0,279,6,0,2000,0.9965136548518303,0.8575,0.9217952163396937,0.8605,0.8605,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,native-metax,fragment,simulation,1745,0,254,1,0,2000,0.9994272623138603,0.8725,0.9316604378003204,0.873,0.873,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,native-metax,fragment,simulation,63,0,1935,2,0,2000,0.9692307692307692,0.0315,0.06101694915254237,0.0325,0.0325,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,native-metax,fragment,simulation,74,0,1926,0,0,2000,1.0,0.037,0.07135969141755062,0.037,0.037,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,native-krakenuniq,fragment,simulation,0,0,1982,18,0,2000,0.0,0.0,,0.009,0.009,undefined F1: PPV and sensitivity are zero,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,native-krakenuniq,fragment,simulation,0,0,1984,16,0,2000,0.0,0.0,,0.008,0.008,undefined F1: PPV and sensitivity are zero,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,native-krakenuniq,fragment,simulation,0,0,1994,6,0,2000,0.0,0.0,,0.003,0.003,undefined F1: PPV and sensitivity are zero,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,native-krakenuniq,fragment,simulation,0,3,1991,6,0,2000,0.0,0.0,,0.0045,0.003,undefined F1: PPV and sensitivity are zero,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,native-krakenuniq,fragment,simulation,0,1,1977,22,0,2000,0.0,0.0,,0.0115,0.011,undefined F1: PPV and sensitivity are zero,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,native-krakenuniq,fragment,simulation,0,1,1987,12,0,2000,0.0,0.0,,0.0065,0.006,undefined F1: PPV and sensitivity are zero,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,native-krakenuniq,fragment,simulation,0,1,1991,8,0,2000,0.0,0.0,,0.0045,0.004,undefined F1: PPV and sensitivity are zero,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,native-krakenuniq,fragment,simulation,0,0,1994,6,0,2000,0.0,0.0,,0.003,0.003,undefined F1: PPV and sensitivity are zero,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,priority,fragment,simulation,1592,36,4,368,0,2000,0.8122448979591836,0.796,0.804040404040404,0.998,0.98,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,priority,fragment,simulation,1613,26,2,359,0,2000,0.8179513184584178,0.8065,0.8121852970795568,0.999,0.986,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,priority,fragment,simulation,1513,51,93,343,0,2000,0.8151939655172413,0.7565,0.7847510373443983,0.9535,0.928,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,priority,fragment,simulation,1503,35,98,364,0,2000,0.8050348152115694,0.7515,0.7773467804499612,0.951,0.9335,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,priority,fragment,simulation,1698,19,7,276,0,2000,0.8601823708206687,0.849,0.8545546049320585,0.9965,0.987,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,priority,fragment,simulation,1644,13,11,332,0,2000,0.8319838056680162,0.822,0.8269617706237424,0.9945,0.988,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,priority,fragment,simulation,1496,58,125,321,0,2000,0.8233351678591084,0.748,0.7838616714697407,0.9375,0.9085,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,priority,fragment,simulation,1144,60,263,533,0,2000,0.6821705426356589,0.572,0.6222463965189012,0.8685,0.8385,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,vote,fragment,simulation,1437,22,440,101,0,2000,0.9343302990897269,0.7185,0.8123233465234595,0.78,0.769,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,vote,fragment,simulation,1653,12,241,94,0,2000,0.9461934745277619,0.8265,0.8823058446757407,0.8795,0.8735,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,vote,fragment,simulation,1316,67,490,127,0,2000,0.911988911988912,0.658,0.7644496079000872,0.755,0.7215,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,vote,fragment,simulation,1365,67,406,162,0,2000,0.8939096267190569,0.6825,0.7740289197618372,0.797,0.7635,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,vote,fragment,simulation,1621,14,336,29,0,2000,0.9824242424242424,0.8105,0.8882191780821919,0.832,0.825,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,vote,fragment,simulation,1295,14,654,37,0,2000,0.9722222222222222,0.6475,0.7773109243697478,0.673,0.666,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,vote,fragment,simulation,1221,70,578,131,0,2000,0.9031065088757396,0.6105,0.7285202863961815,0.711,0.676,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,vote,fragment,simulation,937,72,760,231,0,2000,0.8022260273972602,0.4685,0.591540404040404,0.62,0.584,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,lineage,fragment,simulation,1503,7,463,27,0,2000,0.9823529411764705,0.7515,0.851558073654391,0.7685,0.765,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,lineage,fragment,simulation,1541,2,441,16,0,2000,0.989723827874117,0.7705,0.8664605004217036,0.7795,0.7785,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,lineage,fragment,simulation,1385,38,423,154,0,2000,0.8999350227420403,0.6925,0.7827069793727041,0.7885,0.7695,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,lineage,fragment,simulation,1370,27,413,190,0,2000,0.8782051282051282,0.685,0.7696629213483147,0.7935,0.78,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,lineage,fragment,simulation,1589,5,388,18,0,2000,0.9887990043559427,0.7945,0.8810645966176878,0.806,0.8035,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,lineage,fragment,simulation,1464,4,515,17,0,2000,0.9885212694125591,0.732,0.8411376041367423,0.7425,0.7405,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,lineage,fragment,simulation,1332,44,480,144,0,2000,0.9024390243902439,0.666,0.7663981588032222,0.76,0.738,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,lineage,fragment,simulation,1037,49,645,269,0,2000,0.7940275650842267,0.5185,0.6273442226255292,0.6775,0.653,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,rfc2,fragment,simulation,1883,0,109,8,0,2000,0.9957694341618192,0.9415,0.9678745823695709,0.9455,0.9455,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,rfc2,fragment,simulation,1920,0,77,3,0,2000,0.9984399375975039,0.96,0.9788427224063216,0.9615,0.9615,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,rfc2,fragment,simulation,968,0,886,146,0,2000,0.8689407540394973,0.484,0.621708413615928,0.557,0.557,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,rfc2,fragment,simulation,1109,0,834,57,0,2000,0.951114922813036,0.5545,0.70056854074542,0.583,0.583,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,rfc2,fragment,simulation,1880,0,117,3,0,2000,0.9984067976633032,0.94,0.9683234612413083,0.9415,0.9415,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,rfc2,fragment,simulation,1901,0,99,0,0,2000,1.0,0.9505,0.9746218918226096,0.9505,0.9505,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,rfc2,fragment,simulation,867,0,1038,95,0,2000,0.9012474012474012,0.4335,0.5854152599594868,0.481,0.481,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,rfc2,fragment,simulation,950,0,924,126,0,2000,0.8828996282527881,0.475,0.6176853055916774,0.538,0.538,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,switch,fragment,simulation,1642,15,329,14,0,2000,0.9915458937198067,0.821,0.8982494529540481,0.8355,0.828,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,switch,fragment,simulation,1836,4,148,12,0,2000,0.9935064935064936,0.918,0.9542619542619543,0.926,0.924,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,switch,fragment,simulation,1303,67,523,107,0,2000,0.9241134751773049,0.6515,0.7642228739002932,0.7385,0.705,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,switch,fragment,simulation,1348,67,465,120,0,2000,0.9182561307901907,0.674,0.7773933102652827,0.7675,0.734,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,switch,fragment,simulation,1720,9,263,8,0,2000,0.9953703703703703,0.86,0.9227467811158798,0.8685,0.864,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,switch,fragment,simulation,1452,7,530,11,0,2000,0.9924812030075187,0.726,0.8385792665319087,0.735,0.7315,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,switch,fragment,simulation,1238,70,595,97,0,2000,0.9273408239700375,0.619,0.7424287856071965,0.7025,0.6675,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,switch,fragment,simulation,982,71,723,224,0,2000,0.814262023217247,0.491,0.6126013724266999,0.6385,0.603,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d60,rank_switch,fragment,simulation,1895,0,79,26,0,2000,0.9864653826132223,0.9475,0.9665901555725581,0.9605,0.9605,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d61,rank_switch,fragment,simulation,1929,0,54,17,0,2000,0.9912641315519013,0.9645,0.9776989356310188,0.973,0.973,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d70,rank_switch,fragment,simulation,1443,0,371,186,0,2000,0.8858195211786372,0.7215,0.7952604023146873,0.8145,0.8145,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d71,rank_switch,fragment,simulation,1436,0,360,204,0,2000,0.875609756097561,0.718,0.7890109890109891,0.82,0.82,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d80,rank_switch,fragment,simulation,1913,0,67,20,0,2000,0.9896533885152613,0.9565,0.9727943046020849,0.9665,0.9665,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d81,rank_switch,fragment,simulation,1916,0,66,18,0,2000,0.9906928645294726,0.958,0.9740721911540416,0.967,0.967,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d90,rank_switch,fragment,simulation,1412,0,429,159,0,2000,0.8987905792488861,0.706,0.7908148977877344,0.7855,0.7855,,all
+species,kraken2-rank-v1,ncbi,c8acb14845b6,d91,rank_switch,fragment,simulation,1131,0,564,305,0,2000,0.7876044568245125,0.5655,0.6583236321303841,0.718,0.718,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,native-blastn,fragment,simulation,1680,0,271,49,0,2000,0.97165991902834,0.84,0.9010458567980691,0.8645,0.8645,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,native-blastn,fragment,simulation,1669,0,258,73,0,2000,0.9580941446613088,0.8345,0.892036344200962,0.871,0.871,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,native-blastn,fragment,simulation,1615,0,356,29,0,2000,0.982360097323601,0.8075,0.8863885839736554,0.822,0.822,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,native-blastn,fragment,simulation,1617,0,357,26,0,2000,0.9841752891052952,0.8085,0.8877298929453746,0.8215,0.8215,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,native-blastn,fragment,simulation,1672,0,272,56,0,2000,0.9675925925925926,0.836,0.8969957081545064,0.864,0.864,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,native-blastn,fragment,simulation,1703,0,246,51,0,2000,0.9709236031927024,0.8515,0.9072988811933937,0.877,0.877,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,native-blastn,fragment,simulation,1495,0,431,74,0,2000,0.952836201402167,0.7475,0.8377696833847016,0.7845,0.7845,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,native-blastn,fragment,simulation,1226,0,700,74,0,2000,0.943076923076923,0.613,0.743030303030303,0.65,0.65,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,native-kaiju,fragment,simulation,1814,37,129,20,0,2000,0.9890948745910578,0.907,0.9462702138758476,0.9355,0.917,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,native-kaiju,fragment,simulation,1828,31,121,20,0,2000,0.9891774891774892,0.914,0.9501039501039501,0.9395,0.924,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,native-kaiju,fragment,simulation,1408,41,517,34,0,2000,0.9764216366158114,0.704,0.8181289947704823,0.7415,0.721,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,native-kaiju,fragment,simulation,1404,27,537,32,0,2000,0.9777158774373259,0.702,0.8172293364377182,0.7315,0.718,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,native-kaiju,fragment,simulation,1776,47,149,28,0,2000,0.9844789356984479,0.888,0.9337539432176656,0.9255,0.902,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,native-kaiju,fragment,simulation,1804,39,147,10,0,2000,0.9944873208379272,0.902,0.9459884635553224,0.9265,0.907,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,native-kaiju,fragment,simulation,1283,69,608,40,0,2000,0.9697656840513983,0.6415,0.7721938007824255,0.696,0.6615,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,native-kaiju,fragment,simulation,1259,58,633,50,0,2000,0.9618029029793735,0.6295,0.76095497129042,0.6835,0.6545,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,native-kraken2,fragment,simulation,1674,42,197,87,0,2000,0.9505962521294719,0.837,0.8901887795798991,0.9015,0.8805,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,native-kraken2,fragment,simulation,1653,38,205,104,0,2000,0.9408081957882755,0.8265,0.8799574128293852,0.8975,0.8785,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,native-kraken2,fragment,simulation,1334,87,439,140,0,2000,0.9050203527815468,0.667,0.7679907887161773,0.7805,0.737,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,native-kraken2,fragment,simulation,1346,77,438,139,0,2000,0.9063973063973064,0.673,0.7724533715925395,0.781,0.7425,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,native-kraken2,fragment,simulation,1582,39,280,99,0,2000,0.9411064842355741,0.791,0.8595490355881554,0.86,0.8405,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,native-kraken2,fragment,simulation,1532,57,254,157,0,2000,0.9070455891059799,0.766,0.8305773922472214,0.873,0.8445,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,native-kraken2,fragment,simulation,1207,92,502,199,0,2000,0.8584637268847796,0.6035,0.7087492660011745,0.749,0.703,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,native-kraken2,fragment,simulation,996,68,746,190,0,2000,0.8397976391231029,0.498,0.6252354048964218,0.627,0.593,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,native-metax,fragment,simulation,1650,0,350,0,0,2000,1.0,0.825,0.9041095890410958,0.825,0.825,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,native-metax,fragment,simulation,1744,0,256,0,0,2000,1.0,0.872,0.9316239316239316,0.872,0.872,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,native-metax,fragment,simulation,94,0,1906,0,0,2000,1.0,0.047,0.0897803247373448,0.047,0.047,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,native-metax,fragment,simulation,82,0,1918,0,0,2000,1.0,0.041,0.0787704130643612,0.041,0.041,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,native-metax,fragment,simulation,1720,0,279,1,0,2000,0.999418942475305,0.86,0.9244826659500134,0.8605,0.8605,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,native-metax,fragment,simulation,1745,0,254,1,0,2000,0.9994272623138603,0.8725,0.9316604378003204,0.873,0.873,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,native-metax,fragment,simulation,65,0,1935,0,0,2000,1.0,0.0325,0.06295399515738499,0.0325,0.0325,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,native-metax,fragment,simulation,74,0,1926,0,0,2000,1.0,0.037,0.07135969141755062,0.037,0.037,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,native-krakenuniq,fragment,simulation,0,0,1982,18,0,2000,0.0,0.0,,0.009,0.009,undefined F1: PPV and sensitivity are zero,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,native-krakenuniq,fragment,simulation,0,0,1984,16,0,2000,0.0,0.0,,0.008,0.008,undefined F1: PPV and sensitivity are zero,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,native-krakenuniq,fragment,simulation,0,0,1994,6,0,2000,0.0,0.0,,0.003,0.003,undefined F1: PPV and sensitivity are zero,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,native-krakenuniq,fragment,simulation,0,3,1991,6,0,2000,0.0,0.0,,0.0045,0.003,undefined F1: PPV and sensitivity are zero,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,native-krakenuniq,fragment,simulation,0,1,1977,22,0,2000,0.0,0.0,,0.0115,0.011,undefined F1: PPV and sensitivity are zero,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,native-krakenuniq,fragment,simulation,0,1,1987,12,0,2000,0.0,0.0,,0.0065,0.006,undefined F1: PPV and sensitivity are zero,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,native-krakenuniq,fragment,simulation,0,1,1991,8,0,2000,0.0,0.0,,0.0045,0.004,undefined F1: PPV and sensitivity are zero,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,native-krakenuniq,fragment,simulation,0,0,1994,6,0,2000,0.0,0.0,,0.003,0.003,undefined F1: PPV and sensitivity are zero,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,priority,fragment,simulation,1940,2,4,54,0,2000,0.9729187562688064,0.97,0.971457185778668,0.998,0.997,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,priority,fragment,simulation,1918,2,2,78,0,2000,0.9609218436873748,0.959,0.95995995995996,0.999,0.998,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,priority,fragment,simulation,1845,11,93,51,0,2000,0.9731012658227848,0.9225,0.9471252566735113,0.9535,0.948,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,priority,fragment,simulation,1843,7,98,52,0,2000,0.9725593667546174,0.9215,0.9463414634146341,0.951,0.9475,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,priority,fragment,simulation,1926,4,7,63,0,2000,0.9683257918552036,0.963,0.9656555527701178,0.9965,0.9945,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,priority,fragment,simulation,1928,3,11,58,0,2000,0.9707955689828801,0.964,0.9673858504766683,0.9945,0.993,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,priority,fragment,simulation,1742,23,125,110,0,2000,0.9406047516198704,0.871,0.9044652128764279,0.9375,0.926,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,priority,fragment,simulation,1576,20,263,141,0,2000,0.9178800232964472,0.788,0.8479956954533227,0.8685,0.8585,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,vote,fragment,simulation,1557,1,440,2,0,2000,0.9987171263630532,0.7785,0.8749648777746557,0.78,0.7795,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,vote,fragment,simulation,1755,0,241,4,0,2000,0.9977259806708357,0.8775,0.933758978451716,0.8795,0.8795,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,vote,fragment,simulation,1475,12,490,23,0,2000,0.9846461949265688,0.7375,0.8433390508862207,0.755,0.749,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,vote,fragment,simulation,1562,8,406,24,0,2000,0.9848675914249685,0.781,0.8711656441717791,0.797,0.793,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,vote,fragment,simulation,1657,3,336,4,0,2000,0.9975918121613486,0.8285,0.9052171537831193,0.832,0.8305,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,vote,fragment,simulation,1342,1,654,3,0,2000,0.9977695167286246,0.671,0.802391629297459,0.673,0.6725,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,vote,fragment,simulation,1363,18,578,41,0,2000,0.9707977207977208,0.6815,0.8008225616921268,0.711,0.702,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,vote,fragment,simulation,1151,18,760,71,0,2000,0.94189852700491,0.5755,0.7144630664183736,0.62,0.611,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,lineage,fragment,simulation,1536,0,463,1,0,2000,0.9993493819128172,0.768,0.8685326547921969,0.7685,0.7685,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,lineage,fragment,simulation,1558,0,441,1,0,2000,0.9993585631815266,0.779,0.875526833380163,0.7795,0.7795,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,lineage,fragment,simulation,1544,6,423,27,0,2000,0.9828134945894335,0.772,0.8647437692523103,0.7885,0.7855,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,lineage,fragment,simulation,1552,5,413,30,0,2000,0.9810366624525917,0.776,0.8665549972082636,0.7935,0.791,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,lineage,fragment,simulation,1608,1,388,3,0,2000,0.9981378026070763,0.804,0.8906120188313487,0.806,0.8055,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,lineage,fragment,simulation,1484,0,515,1,0,2000,0.9993265993265993,0.742,0.8516499282639884,0.7425,0.7425,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,lineage,fragment,simulation,1452,16,480,52,0,2000,0.9654255319148937,0.726,0.8287671232876713,0.76,0.752,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,lineage,fragment,simulation,1265,16,645,74,0,2000,0.9447348767737117,0.6325,0.7577118897873615,0.6775,0.6695,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,rfc2,fragment,simulation,1883,0,109,8,0,2000,0.9957694341618192,0.9415,0.9678745823695709,0.9455,0.9455,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,rfc2,fragment,simulation,1922,0,77,1,0,2000,0.999479979199168,0.961,0.9798623502421616,0.9615,0.9615,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,rfc2,fragment,simulation,968,0,886,146,0,2000,0.8689407540394973,0.484,0.621708413615928,0.557,0.557,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,rfc2,fragment,simulation,1120,0,834,46,0,2000,0.9605488850771869,0.56,0.7075173720783324,0.583,0.583,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,rfc2,fragment,simulation,1880,0,117,3,0,2000,0.9984067976633032,0.94,0.9683234612413083,0.9415,0.9415,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,rfc2,fragment,simulation,1901,0,99,0,0,2000,1.0,0.9505,0.9746218918226096,0.9505,0.9505,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,rfc2,fragment,simulation,892,0,1038,70,0,2000,0.9272349272349273,0.446,0.6022957461174883,0.481,0.481,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,rfc2,fragment,simulation,973,0,924,103,0,2000,0.904275092936803,0.4865,0.6326397919375812,0.538,0.538,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,switch,fragment,simulation,1571,1,427,1,0,2000,0.9993638676844784,0.7855,0.8796192609182532,0.7865,0.786,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,switch,fragment,simulation,1761,0,238,1,0,2000,0.9994324631101021,0.8805,0.9362041467304625,0.881,0.881,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,switch,fragment,simulation,1454,12,503,31,0,2000,0.9791245791245792,0.727,0.8344332855093257,0.7485,0.7425,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,switch,fragment,simulation,1521,8,446,25,0,2000,0.9838292367399741,0.7605,0.8578680203045684,0.777,0.773,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,switch,fragment,simulation,1653,3,341,3,0,2000,0.9981884057971014,0.8265,0.9042669584245078,0.8295,0.828,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,switch,fragment,simulation,1345,0,654,1,0,2000,0.9992570579494799,0.6725,0.8039450089659295,0.673,0.673,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,switch,fragment,simulation,1359,18,582,41,0,2000,0.9707142857142858,0.6795,0.7994117647058824,0.709,0.7,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,switch,fragment,simulation,1155,18,750,77,0,2000,0.9375,0.5775,0.7147277227722771,0.625,0.616,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d60,rank_switch,fragment,simulation,1962,0,35,3,0,2000,0.9984732824427481,0.981,0.9896595208070619,0.9825,0.9825,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d61,rank_switch,fragment,simulation,1972,0,26,2,0,2000,0.9989868287740629,0.986,0.992450931051837,0.987,0.987,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d70,rank_switch,fragment,simulation,1734,0,230,36,0,2000,0.9796610169491525,0.867,0.919893899204244,0.885,0.885,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d71,rank_switch,fragment,simulation,1733,0,236,31,0,2000,0.9824263038548753,0.8665,0.9208289054197661,0.882,0.882,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d80,rank_switch,fragment,simulation,1952,0,43,5,0,2000,0.9974450689831375,0.976,0.9866060146575689,0.9785,0.9785,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d81,rank_switch,fragment,simulation,1951,0,47,2,0,2000,0.9989759344598055,0.9755,0.9870984062737163,0.9765,0.9765,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d90,rank_switch,fragment,simulation,1621,0,323,56,0,2000,0.9666070363744782,0.8105,0.8816970356268697,0.8385,0.8385,,all
+genus,kraken2-rank-v1,ncbi,c8acb14845b6,d91,rank_switch,fragment,simulation,1490,0,420,90,0,2000,0.9430379746835443,0.745,0.8324022346368716,0.79,0.79,,all
