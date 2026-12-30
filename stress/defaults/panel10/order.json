@@ -1,0 +1,20 @@
+{
+  "full": [
+    "common-kraken2",
+    "common-blastn",
+    "common-krakenuniq",
+    "common-bowtie2",
+    "common-kaiju",
+    "common-metax"
+  ],
+  "scores": {
+    "common-blastn": "11629/12000",
+    "common-bowtie2": "6859/8000",
+    "common-kaiju": "1919/2400",
+    "common-kraken2": "7797/8000",
+    "common-krakenuniq": "22567/24000",
+    "common-metax": "2261/4800"
+  },
+  "rules": "ba6294824af5fea2d35b7fb272cf5bfe1b8cb15c901497f311ecea586da9904c",
+  "indexes": "6b3addd27da519c294b1e80e889451a92996e0a07e86cf17cc7d686769d20b7f"
+}
