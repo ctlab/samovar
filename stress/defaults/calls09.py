@@ -56,6 +56,33 @@ def verify(tag,folder):
     return len(runs)
 
 
+def assembly_ids(folder):
+    """Confirm intermediate assembly IDs against every underlying sequence."""
+    from score08 import uniq_map
+    leaves = uniq_map(folder)
+    assert leaves
+    hashes = pd.read_csv(BASE/'native-krakenuniq.hash.csv')
+    for f in ('taxDB', 'seqid2taxid.map', 'seqid2taxid.map.orig'):
+        expected, = hashes.loc[hashes.file.str.endswith('/'+f), 'sha256']
+        assert digest(folder/f) == expected
+    parents = {}
+    assemblies = {}
+    with (folder/'taxDB').open() as src:
+        for line in src:
+            key, parent, _, kind = line.rstrip('\n').split('\t', 3)
+            if kind == 'sequence' and int(key) in leaves:
+                parents[int(key)] = int(parent)
+            elif kind == 'assembly':
+                assemblies[int(key)] = int(parent)
+    assert set(parents) == set(leaves)
+    resolved = {}
+    for key, label in leaves.items():
+        parent = parents[key]
+        assert assemblies[parent] == label
+        resolved[parent] = label
+    return resolved
+
+
 def convert(group,tags):
     root = ROOT/group
     inp = root/'development'
@@ -80,6 +107,13 @@ def convert(group,tags):
             found = alignments(tag,path,ids,species)
         else:
             found = direct(tag,path,ids,folder)
+        if tag == 'native-krakenuniq':
+            assemblies = assembly_ids(folder)
+            changed = {k: assemblies[k] for k in set(found.values()) if k in assemblies}
+            print('validated assemblies', len(assemblies), 'mapped calls',
+                  sum(t in changed for t in found.values()), flush=True)
+            (path/'assemblies.json').write_text(json.dumps(changed, sort_keys=True))
+            found = {q: changed.get(t, t) for q, t in found.items()}
         assert set(found)<=ids
         x = pd.DataFrame(dict(seq=keys))
         x['sample'] = x.seq.str[:3]
